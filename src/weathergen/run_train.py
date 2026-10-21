@@ -99,7 +99,8 @@ def run_inference(args):
     cf.data_loading.rng_seed = 42
     cf.stage = args.stage
 
-    devices = Trainer.init_torch()
+    mp_method = cf.general.get("multiprocessing_method", "fork")
+    devices = Trainer.init_torch(multiprocessing_method=mp_method)
     cf = Trainer.init_ddp(cf)
 
     init_loggers(cf.general.run_id)
