@@ -223,13 +223,12 @@ class ItemKey:
     @staticmethod
     def _infer_forecast_offset(datasets: dict[str, typing.Any]) -> int:
         """
-        Infer forecast offset by the (non)presence of targets at fstep 0.
+        Infer forecast offset by the presence of targets or predictions at fstep 0.
 
         Args:
             datasets: Datasets found in a fstep 0 OutputItem.
         """
-        # forecast offset=1 should produce no targets at fstep 0
-        return 0 if "target" in datasets else 1
+        return 0 if "target" in datasets or "prediction" in datasets else 1
 
 
 @dataclasses.dataclass
@@ -341,11 +340,10 @@ class OutputItem:
     def __init__(
         self,
         key: ItemKey,
-        forecast_offset: int | None,
+        forecast_offset: int,
         target: OutputDataset | None = None,
         prediction: OutputDataset | None = None,
         source: OutputDataset | None = None,
-        latent: list[OutputDataset] | None = None,
     ):
         """Collection of possible datasets for one output item."""
         self.key = key
@@ -358,11 +356,9 @@ class OutputItem:
         if self.key.with_source:
             self._append_dataset(self.source, "source")
 
-        if forecast_offset is not None and self.key.with_target(forecast_offset):
+        if self.key.with_target(forecast_offset):
             self._append_dataset(self.target, "target")
             self._append_dataset(self.prediction, "prediction")
-        if latent is not None:
-            self._append_dataset(latent, "latent")
 
     def _append_dataset(self, dataset: OutputDataset | None, name: str) -> None:
         if dataset:
@@ -419,7 +415,58 @@ class ZarrIO:
         group = self._get_group(item.key, create=True)
         for dataset in item.datasets:
             if dataset is not None:
-                self._write_dataset(group, dataset)
+                self._write_dataset(group, dataset, auto_chunks=item.key.stream == LATENT_STREAM)
+
+    def write_latent(
+        self,
+        sample: int,
+        forecast_step: int,
+        latents: dict[str, NDArray],
+        *,
+        coords: NDArray,
+        source_interval: TimeRange,
+        valid_time: NPDT64,
+        num_register_tokens: int = 0,
+        num_class_tokens: int = 0,
+    ) -> None:
+        """Write spatial tokens as a prediction dataset with ``latent_<index>`` channels.
+
+        Read predictions with ``get_data(sample, LATENT_STREAM, forecast_step)``.
+        Packed register/class tokens are split off; explicit arrays take precedence.
+        Nonspatial tokens and head outputs remain auxiliary arrays in the item group.
+        Missing spatial coordinates, collisions and array write failures raise.
+        """
+        assert not self.read_only, "Cannot write to a read-only store."
+        arrays = {name: np.asarray(array) for name, array in latents.items()}
+        tokens = arrays.pop("tokens")
+        if coords is None or tokens.ndim != 2:
+            raise ValueError("Spatial latent output requires coordinates and 2D tokens.")
+        coords = np.asarray(coords, dtype=np.float32)
+        num_extra_tokens = num_register_tokens + num_class_tokens
+        if len(tokens) == len(coords) + num_extra_tokens:
+            if num_register_tokens:
+                arrays.setdefault("register_tokens", tokens[:num_register_tokens])
+            if num_class_tokens:
+                arrays.setdefault("class_token", tokens[num_register_tokens:num_extra_tokens])
+            tokens = tokens[num_extra_tokens:]
+        if coords.shape != (len(tokens), 2):
+            raise ValueError("Spatial latent tokens and coordinates must have matching lengths.")
+        key = ItemKey(sample, forecast_step, LATENT_STREAM)
+        prediction = OutputDataset(
+            "prediction",
+            key,
+            source_interval,
+            data=tokens[..., None],
+            times=np.full(len(tokens), valid_time, dtype="datetime64[ns]"),
+            coords=coords,
+            geoinfo=np.zeros((len(tokens), 0), dtype=np.float32),
+            channels=[f"latent_{i}" for i in range(tokens.shape[1])],
+            geoinfo_channels=[],
+        )
+        self.write_zarr(OutputItem(key, forecast_offset=0, prediction=prediction))
+        group = self._get_group(key, create=False)
+        for name, array in arrays.items():
+            self._create_dataset(group, name, array, auto_chunks=True)
 
     def get_data(self, sample: int, stream: str, forecast_step: int) -> OutputItem:
         """Get datasets for the output item matching the arguments."""
@@ -431,7 +478,8 @@ class ZarrIO:
         """Get datasets for a output item."""
         datasets = self._get_datasets(key)
 
-        return OutputItem(key=key, forecast_offset=self.forecast_offset, **datasets)
+        # Read every stored dataset, including target-free predictions at step 0.
+        return OutputItem(key=key, forecast_offset=0, **datasets)
 
     def _get_datasets(self, key: ItemKey):
         group = self._get_group(key, create=False)
@@ -467,19 +515,20 @@ class ZarrIO:
         assert group is not None, f"Zarr group: {item.path} does not exist."
         return group
 
-    def _write_dataset(self, item_group: zarr.Group, dataset: OutputDataset):
+    def _write_dataset(self, item_group: zarr.Group, dataset: OutputDataset, auto_chunks=False):
         assert dataset.name not in list(item_group.keys()), "No duplication allowed"
         dataset_group = item_group.create_group(dataset.name, attributes=dataset.metadata)
-        self._write_arrays(dataset_group, dataset)
+        self._write_arrays(dataset_group, dataset, auto_chunks=auto_chunks)
 
-    def _write_arrays(self, dataset_group: zarr.Group, dataset: OutputDataset):
+    def _write_arrays(self, dataset_group: zarr.Group, dataset: OutputDataset, auto_chunks=False):
         for array_name, array in dataset.arrays.items():  # suffix is eg. data or coords
-            self._create_dataset(dataset_group, array_name, array)
+            self._create_dataset(dataset_group, array_name, array, auto_chunks=auto_chunks)
 
-    def _create_dataset(self, group: zarr.Group, name: str, array: NDArray):
+    def _create_dataset(self, group: zarr.Group, name: str, array: NDArray, auto_chunks=False):
         assert is_ndarray(array), f"Expected ndarray but got: {type(array)}"
 
-        if array.size == 0:  # sometimes for geoinfo
+        # Wide latent vectors need smaller chunks than physical fields.
+        if auto_chunks or array.size == 0:  # sometimes for geoinfo
             chunks = "auto"
         else:
             chunks = _get_chunks(CHUNK_N_SAMPLES, array.shape)
@@ -512,8 +561,12 @@ class ZarrIO:
     def example_key(self) -> ItemKey:
         try:
             sample, example_sample = next(self.data_root.groups())
+            # latent pseudo-stream last: its fstep 0 holds the encoded state, not a target
+            stream_groups = sorted(
+                example_sample.groups(), key=lambda item: item[0] == LATENT_STREAM
+            )
             # Find the first stream that has prediction/target data (not just source)
-            for stream, example_stream in example_sample.groups():
+            for stream, example_stream in stream_groups:
                 fstep_keys = sorted(example_stream.group_keys(), key=int)
                 for fk in fstep_keys:
                     fstep_group = example_stream[fk]
@@ -522,7 +575,7 @@ class ZarrIO:
                         # Return fstep 0 of this stream for correct forecast_offset detection
                         return ItemKey(sample, 0, stream)
             # Fallback: use first stream / fstep 0
-            stream, example_stream = next(example_sample.groups())
+            stream, example_stream = stream_groups[0]
             # Use the lowest forecast step actually present, not a hard-coded 0.
             # Stores written with forecast_offset 1 start at 0 (a source-only
             # group); those written with offset 0 start at 1, and assuming 0
@@ -550,8 +603,7 @@ class ZarrIO:
     def forecast_steps(self) -> list[int]:
         """Query available forecast steps in this zarr store."""
         # assume stream/samples/forecast_steps are orthogonal
-        _, example_sample = next(self.data_root.groups())
-        _, example_stream = next(example_sample.groups())
+        example_stream = self.data_root[f"{self.example_key.sample}/{self.example_key.stream}"]
 
         all_steps = sorted(example_stream.group_keys(), key=int)
 
@@ -617,10 +669,6 @@ class OutputBatchData:
     source_channels: list[list[str]]
     geoinfo_channels: list[list[str]]
 
-    # latent outputs: outer list over forecast steps, inner list over samples.
-    # each entry is a dict mapping latent_name -> ndarray
-    latents: list[list[dict]]
-
     sample_start: int
     forecast_offset: int
     forecast_steps: list[int]
@@ -643,15 +691,6 @@ class OutputBatchData:
             self.samples, self.forecast_steps, self.streams.keys()
         ):
             yield self.extract(ItemKey(int(s), int(fo_s), fi_s))
-
-    def latent_items(self) -> typing.Generator[OutputItem, None, None]:
-        """Additionally yield latent output items if a latent stream name was provided"""
-        if self.latents:
-            for s, fo_s in itertools.product(self.samples, self.forecast_steps):
-                key = ItemKey(int(s), int(fo_s), LATENT_STREAM)
-                latent_item = self._make_latent_item(key)
-                if latent_item is not None:
-                    yield latent_item
 
     def extract(self, key: ItemKey) -> OutputItem:
         """Extract datasets from lists for one output item."""
@@ -818,53 +857,6 @@ class OutputBatchData:
         _logger.debug(f"source shape: {source_dataset.data.shape}")
 
         return source_dataset
-
-    def _make_latent_item(self, key: ItemKey) -> OutputItem | None:
-        """Create a lightweight output-like item for latent datasets.
-
-        Returns an object with attributes `key` and `datasets` suitable for
-        `ZarrIO.write_zarr`.
-        """
-        offset_key = self._offset_key(key)
-
-        # ensure latents were provided
-        if len(self.latents) <= offset_key.forecast_step:
-            return None
-        latents_for_fstep = self.latents[offset_key.forecast_step]
-
-        if len(latents_for_fstep) <= offset_key.sample:
-            return None
-        latents_for_sample = latents_for_fstep[offset_key.sample]
-
-        if not latents_for_sample:
-            return None
-
-        source_interval = self.source_intervals[offset_key.sample]
-
-        datasets: list[OutputDataset] = []
-        for lname, arr in latents_for_sample.items():
-            arr = np.asarray(arr)
-            # determine datapoints
-            n = arr.shape[0] if arr.ndim > 0 else 0
-            # times/coords placeholders
-            times = np.array([], dtype="datetime64[ns]")
-            coords = np.zeros((n, 2), dtype=np.float32)
-            geoinfo = np.empty((0, 0))
-
-            if arr.ndim == 1:
-                data = arr.reshape((n, 1))
-                channels = [lname]
-            else:
-                data = arr
-                channels = [f"{lname}_{i}" for i in range(data.shape[1])]
-
-            ds = OutputDataset(
-                lname, key, source_interval, data, times, coords, geoinfo, channels, []
-            )
-            datasets.append(ds)
-
-        # TODO: missing forecast offset
-        return OutputItem(key=key, forecast_offset=None, latent=datasets)
 
 
 def zarrio_reader(store_path: pathlib.Path) -> ZarrIO:

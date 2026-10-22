@@ -848,6 +848,14 @@ class Model(torch.nn.Module):
         # posteriors come from encoding the source window, so they exist only on the first chunk
         if posteriors is not None:
             output.add_latent_prediction(0, "posteriors", posteriors)
+        # at inference, the encoded initial state is latent state 0: it fills the leading empty
+        # slot of the first chunk, while later chunks resume from the previous chunk's last state
+        is_encoded = len(samples_or_output.latent) == 0
+        has_free_slot = output.forecast_steps[0] < forecast_offset
+        if self.cf.get("stage") == "inference" and is_encoded and has_free_slot:
+            output.add_latent_prediction(
+                0, "latent_state", self.tokens_to_latent_state(self.latent_pre_norm(tokens), tokens)
+            )
 
         # Allow for pushforward trick
         p_fwd = self.cf.training_config.get("forecast", {}).get("pushforward", False)
