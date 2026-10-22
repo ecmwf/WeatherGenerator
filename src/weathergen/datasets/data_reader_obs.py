@@ -311,7 +311,8 @@ class DataReaderObs(DataReaderBase):
         end_row = self.indices_end[idx]
 
         # One row slice: chunks are (nrows, all_columns), so three oindex calls
-        # would decompress the same chunks three times. Values match oindex.
+        # would decompress (and for remote stores download) the same chunks three
+        # times. Values match oindex.
         block = np.asarray(self.data[start_row:end_row])
         coords, geoinfos, data = _columns_from_block(
             block, self.coords_idx, self.geoinfo_idx, channels_idx
