@@ -106,6 +106,9 @@ def test_write_output_latents_over_chunks(tmp_path, monkeypatch, suffix):
             # the encoded state at the window start, step 1 at the window end
             assert set(np.asarray(pred.times)) == {source_start + step * SIX_HOURS}
             assert pred.source_interval.start == source_start
+            window_start = source_start + step * SIX_HOURS
+            interval = zio.data_root[f"0/{LATENT_STREAM}/{step}/valid_interval"][:]
+            np.testing.assert_array_equal(interval, [window_start, window_start + SIX_HOURS])
             registers = zio.data_root[f"0/{LATENT_STREAM}/{step}/register_tokens"][:]
             assert registers.shape == (NUM_REGISTERS, DIM)
 
