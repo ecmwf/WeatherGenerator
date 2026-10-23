@@ -243,12 +243,9 @@ def write_output(
             for subset in data.items():
                 zio.write_zarr(subset)
         if has_latents:
-            time_step = val_cfg.forecast.time_step
-            # latent states are listed per ModelOutput slot; a slot is valid for a global
-            # forecast step, and step k's target window starts at the source window start
-            # plus k time steps (step 1 at the source window end, the encoded state at its start)
-            for latent_step, latents_in_step in zip(
-                model_output.forecast_steps, latents_all, strict=True
+            time_step = val_cfg.get("forecast", {}).get("time_step", np.timedelta64(0, "h"))
+            for latent_step, latents_in_step in enumerate(
+                latents_all, model_output.forecast_steps[0]
             ):
                 for sample_idx, latents_in_sample in enumerate(latents_in_step):
                     if latents_in_sample:
