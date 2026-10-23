@@ -15,8 +15,10 @@
 #
 # Each task writes 8 samples x 41 latent states (encoded state 0 + 40 forecast steps).
 #
-# Submit from the WeatherGenerator root, with the first source window of task 0:
-#   FIRST_SOURCE_START=2023-06-01T00:00 sbatch --array=0-14 \
+# Submit from the WeatherGenerator root, with the first source window of task 0. Pass
+# settings with --export=ALL,...: the ECMWF sbatch wrapper adds its own --export, so
+# plain environment variables do not reach the job.
+#   sbatch --export=ALL,FIRST_SOURCE_START=2023-06-01T00:00 --array=0-14 \
 #       scripts/inference_sdnbfpve_latents_ag.sbatch
 
 #SBATCH --qos=ng
