@@ -210,12 +210,20 @@ class DataReaderObs(DataReaderBase):
                 self.indices_start = np.zeros(n, dtype=int)
                 self.indices_end = np.zeros(n, dtype=int)
             else:
+                # a window starting within len_hrs of the index end leaves these slices
+                # empty: pad from the last hourly index entry instead
+                last_start = (
+                    self.indices_start[-1] if len(self.indices_start) else self.hrly_index[-1]
+                )
+                last_end = (
+                    self.indices_end[-1] if len(self.indices_end) else self.hrly_index[-1] - 1
+                )
                 self.indices_start = np.append(
                     self.indices_start,
                     np.ones(
                         (diff_in_hours_end - (self.hrly_index.shape[0] - 1)) // step_hrs, dtype=int
                     )
-                    * self.indices_start[-1],
+                    * last_start,
                 )
 
                 self.indices_end = np.append(
@@ -226,7 +234,7 @@ class DataReaderObs(DataReaderBase):
                         // step_hrs,
                         dtype=int,
                     )
-                    * self.indices_end[-1],
+                    * last_end,
                 )
 
         # Prevent -1 in samples before we have data
