@@ -20,6 +20,8 @@
 # plain environment variables do not reach the job.
 #   sbatch --export=ALL,FIRST_SOURCE_START=2023-06-01T00:00 --array=0-14 \
 #       scripts/inference_sdnbfpve_latents_ag.sbatch
+# TASK_OFFSET is added to the array index (Slurm arrays stop at index 1000), and RUN_TAG
+# replaces the run-id suffix (production runs use sdnbv1, which the converter picks up).
 
 #SBATCH --qos=ng
 #SBATCH --account=ecwegen
@@ -50,14 +52,14 @@ PHYSICAL_STREAMS=${PHYSICAL_STREAMS:-}
 VENV=${VENV:-/ec/res4/scratch/ecm8347/real-time-data-download/gh200/venv_latent}
 RESULTS_ROOT=${RESULTS_ROOT:-/ec/res4/scratch/ecm8774/weathergen/shared_work/results}
 
-task_id=${SLURM_ARRAY_TASK_ID:?This script must run as a Slurm array task.}
+task_id=$(( ${SLURM_ARRAY_TASK_ID:?This script must run as a Slurm array task.} + ${TASK_OFFSET:-0} ))
 # Advance each task by exactly its own NUM_SAMPLES_PER_TASK windows
 # (INPUT_STEP_HOURS each) so consecutive tasks tile without overlap or grid drift.
 source_start=$(date -u --date="$FIRST_SOURCE_START UTC + $((task_id * INPUT_STEP_HOURS * NUM_SAMPLES_PER_TASK)) hours" '+%Y-%m-%dT%H:%M')
 source_end=$(date -u --date="$source_start UTC + $INPUT_STEP_HOURS hours" '+%Y-%m-%dT%H:%M')
 test_start=$(date -u --date="$source_start UTC - $INPUT_STEP_HOURS hours" '+%Y-%m-%dT%H:%M')
 test_end=$(date -u --date="$test_start UTC + $((LOCAL_TEST_RANGE_HOURS + NUM_SAMPLES_PER_TASK * INPUT_STEP_HOURS)) hours" '+%Y-%m-%dT%H:%M')
-run_id="lat$(date -u --date="$source_start UTC" '+%Y%m%dt%H%M')sdnb"
+run_id="lat$(date -u --date="$source_start UTC" '+%Y%m%dt%H%M')${RUN_TAG:-sdnb}"
 
 output_streams="latent"
 [[ -n "$PHYSICAL_STREAMS" ]] && output_streams="$PHYSICAL_STREAMS,latent"
