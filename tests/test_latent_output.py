@@ -5,11 +5,13 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from astropy_healpix.healpy import ang2pix
 from omegaconf import OmegaConf
 
 import weathergen.common.io as io
 import weathergen.utils.validation_io as validation_io
 from weathergen.common.io import LATENT_STREAM, ItemKey, OutputDataset, OutputItem, TimeRange
+from weathergen.datasets.tokenizer_utils import theta_phi_to_standard_coords
 from weathergen.model.engines import LatentState
 from weathergen.model.model import ModelOutput
 
@@ -122,6 +124,15 @@ def test_write_output_without_requested_latents_writes_nothing(tmp_path, monkeyp
     chunk.add_latent_prediction(1, "latent_state", _latent_state(1.0))
     validation_io.write_output(cf, val_cfg, 1, 0, 0, None, _batch([1], 0), chunk, {})
     assert not store.exists()
+
+
+@pytest.mark.parametrize("healpix_level", [HEALPIX_LEVEL, 5])
+def test_latent_coords_are_in_their_token_cells(healpix_level):
+    """The tokenizer puts the coords written for token c into cell c."""
+    coords = validation_io._get_healpix_coords(healpix_level)
+    thetas, phis = theta_phi_to_standard_coords(coords)
+    cells = ang2pix(2**healpix_level, thetas, phis, nest=True)
+    np.testing.assert_array_equal(cells, np.arange(12 * 4**healpix_level))
 
 
 def test_write_latent_rejects_mismatched_coords(tmp_path):
