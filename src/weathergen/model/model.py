@@ -52,6 +52,57 @@ logger = logging.getLogger(__name__)
 type StreamName = str
 
 
+def decode_target_tokens_in_cell_groups(
+    target_token_engine: torch.nn.Module,
+    pred_head: torch.nn.Module,
+    tc_embed: torch.nn.Module,
+    t_coords: torch.Tensor,
+    tokens_nbors: torch.Tensor,
+    tokens_nbors_lens: torch.Tensor,
+    tcls: torch.Tensor,
+    cells_per_pass: int,
+) -> torch.Tensor | None:
+    """Run the target-token-engine decoder over slices of ``cells_per_pass`` varlen groups.
+
+    The decoder runs one varlen group per (member, healpix cell): group g holds ``tcls[g]``
+    target points attending to the neighbourhood latent tokens of that group. Every block
+    modulates with a per-point AdaLayerNorm, so a full-resolution stream (O(1e6) target
+    points) makes a single block hold several multi-GiB temporaries at once. Groups are
+    independent under varlen attention and the coordinate embedding is point-wise, so
+    decoding them in slices (embedding only each slice's coords) bounds that peak without
+    changing the result. Empty slices are skipped (flash-attn needs > 0 queries).
+
+    Returns the prediction (ens, n_points, channels) with points concatenated on dim 1, or
+    ``None`` if a coordinate embedding contains NaN.
+    """
+    n_groups = tcls.shape[0]
+    nbors_per_group = tokens_nbors.shape[0] // n_groups
+    zero = torch.zeros(1, dtype=tcls.dtype, device=tcls.device)
+    # start offset of each group's target points; last entry is the total
+    point_offsets = torch.cumsum(torch.cat([zero, tcls]), 0).tolist()
+    preds = []
+    for g_start in range(0, n_groups, cells_per_pass):
+        g_end = min(g_start + cells_per_pass, n_groups)
+        p_start, p_end = point_offsets[g_start], point_offsets[g_end]
+        if p_end == p_start:
+            continue
+        group_coords = t_coords[p_start:p_end]
+        tc_tokens = checkpoint(tc_embed, group_coords, use_reentrant=False)
+        if torch.isnan(tc_tokens).any():
+            return None
+        tc_tokens = target_token_engine(
+            latent=tokens_nbors[g_start * nbors_per_group : g_end * nbors_per_group],
+            output=tc_tokens,
+            latent_lens=tokens_nbors_lens[: g_end - g_start + 1],
+            output_lens=torch.cat([zero, tcls[g_start:g_end]]),
+            coordinates=group_coords,
+        )
+        preds.append(pred_head(tc_tokens))
+    if not preds:
+        return torch.tensor([], device=t_coords.device)
+    return torch.cat(preds, dim=1)
+
+
 class ModelOutput:
     """
     Representation of model output
@@ -907,15 +958,15 @@ class Model(torch.nn.Module):
             decode_latent = decode_spec.decode_latent
             merge_ensemble = decode_spec.merge_ensemble
 
-        if decode_physical:
-            output = self.predict_decoders(model_params, step, tokens, batch, output)
         if merge_ensemble:
-            # fold the per-member batch dim into a single ensemble-dim tensor for this step
+            # decode the members (in groups of diffusion.decode.members_per_pass, optionally
+            # offloaded to CPU) and fold them into a single ensemble-dim tensor for this step
             idx = output.chunk_idx(step)
-            output.physical[idx] = {
-                sname: (torch.cat(list(pred), dim=0),)
-                for sname, pred in output.physical[idx].items()
-            }
+            member_preds = self._decode_ensemble_members(model_params, step, tokens, batch)
+            for sname, member_pred in member_preds.items():
+                output.add_physical_prediction(idx, sname, (member_pred,))
+        elif decode_physical:
+            output = self.predict_decoders(model_params, step, tokens, batch, output)
         if decode_latent:
             output = self.predict_latent(
                 model_params,
@@ -1024,6 +1075,53 @@ class Model(torch.nn.Module):
 
         return output
 
+    def _decode_ensemble_members(
+        self,
+        model_params: ModelParams,
+        step: int,
+        member_tokens: torch.Tensor,
+        source_samples: BatchSamples,
+    ) -> dict[str, torch.Tensor]:
+        """Decode the stacked diffusion members (N, T, D) into (N, n_points, channels) per stream.
+
+        The members are decoded in groups of ``diffusion.decode.members_per_pass`` (0 = all at
+        once). The decoder runs over (members * n_target_points) query tokens, so decoding all
+        members at once makes its peak activation scale with the ensemble size; grouping keeps
+        that peak bounded while the result has the same layout as a single pass.
+
+        With ``diffusion.decode.offload_predictions_to_cpu`` (inference/eval only) each group's
+        predictions are moved to CPU right after decoding, so the per-step full-map predictions
+        do not accumulate on the GPU over a long rollout. The copy is blocking on purpose: a
+        non_blocking device-to-host copy may still be in flight when the host reads it.
+        """
+        decode_cf = (self.cf.get("diffusion", None) or {}).get("decode", None) or {}
+        n_members = member_tokens.shape[0]
+        group = int(decode_cf.get("members_per_pass", 0) or 0) or n_members
+        assert group > 0, f"diffusion.decode.members_per_pass must be >= 0 (got {group})"
+        offload = bool(decode_cf.get("offload_predictions_to_cpu", False)) and not self.training
+
+        member_preds: dict[str, list[torch.Tensor]] = {}
+        for m_start in range(0, n_members, group):
+            # Single-slot ModelOutput as a temporary container; forecast_offset != step
+            # ensures base=step so chunk_idx(step)==0.
+            tmp_output = ModelOutput([step], step + 1, source_samples)
+            tmp_output = self.predict_decoders(
+                model_params,
+                step,
+                member_tokens[m_start : m_start + group],
+                source_samples,
+                tmp_output,
+                out_step=0,
+            )
+            # pred_tuple has one entry per member in this group.
+            for sname, pred_tuple in tmp_output.physical[0].items():
+                preds = list(pred_tuple)
+                if offload:
+                    preds = [p.cpu() for p in preds]
+                member_preds.setdefault(sname, []).extend(preds)
+        # Concatenate along dim 0: (N, n_points, channels).
+        return {sname: torch.cat(preds, dim=0) for sname, preds in member_preds.items()}
+
     def predict_decoders(
         self,
         model_params: ModelParams,
@@ -1101,17 +1199,24 @@ class Model(torch.nn.Module):
                 for i_b in range(batch_size)
             ]
             t_coords_lens = [len(t) for t in t_coords]
-            t_coords = torch.cat(t_coords)
+            # decoder coordinates may be kept on the host until needed (e.g. diffusion rollouts,
+            # see ModelBatch.to_device_for_diffusion_rollout); no-op when already on device
+            t_coords = torch.cat(t_coords).to(tokens.device, non_blocking=True)
 
             if len(t_coords) == 0:
                 continue
 
             # embed token coords
             tc_embed = self.embed_target_coords[stream_name]
-            tc_tokens = checkpoint(tc_embed, t_coords, use_reentrant=False)
+            # With decode_cells_per_pass > 0 the target-token-engine decoder embeds the
+            # coords per cell group (see decode_target_tokens_in_cell_groups) instead of
+            # materialising the full (n_target_points x D_embed) tensor up front.
+            cells_per_pass = int(self.cf.get("decode_cells_per_pass", 0) or 0)
+            chunk_cells = cells_per_pass > 0 and self.cf.decoder_type != "Linear"
+            tc_tokens = None if chunk_cells else checkpoint(tc_embed, t_coords, use_reentrant=False)
 
             # skip when coordinate embeddings yields nan (i.e. the coord embedding network diverged)
-            if torch.isnan(tc_tokens).any():
+            if tc_tokens is not None and torch.isnan(tc_tokens).any():
                 logger.warning(
                     (
                         f"Skipping prediction for {stream_name} because",
@@ -1121,7 +1226,7 @@ class Model(torch.nn.Module):
                 pred = torch.tensor([], device=tc_tokens.device)
 
             # skip empty lengths
-            elif tc_tokens.shape[0] == 0:
+            elif tc_tokens is not None and tc_tokens.shape[0] == 0:
                 pred = torch.tensor([], device=tc_tokens.device)
 
             else:
@@ -1133,7 +1238,7 @@ class Model(torch.nn.Module):
                         .target_coords_lens[fstep_idx]
                         for i_b in range(batch_size)
                     ]
-                )
+                ).to(tokens.device, non_blocking=True)
                 tcs_lens = torch.cat([torch.zeros(1, dtype=torch.int32, device=tcls.device), tcls])
 
                 if self.cf.decoder_type == "Linear":
@@ -1142,6 +1247,22 @@ class Model(torch.nn.Module):
                         tokens.reshape(-1, s[-1]),  # collapse the batch and token dimensions
                         tcs_lens,
                     ).unsqueeze(0)  # add ensemble dim: shape is then [1, preds_per_coord, channels]
+                elif chunk_cells:
+                    pred = decode_target_tokens_in_cell_groups(
+                        self.target_token_engines[stream_name],
+                        self.pred_heads[stream_name],
+                        tc_embed,
+                        t_coords,
+                        tokens_nbors,
+                        tokens_nbors_lens,
+                        tcls,
+                        cells_per_pass,
+                    )
+                    if pred is None:
+                        logger.warning(
+                            f"Skipping prediction for {stream_name} because of NaN in tc_tokens."
+                        )
+                        pred = torch.tensor([], device=t_coords.device)
                 else:
                     tc_tokens = self.target_token_engines[stream_name](
                         latent=tokens_nbors,

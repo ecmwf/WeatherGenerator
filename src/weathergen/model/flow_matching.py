@@ -467,6 +467,28 @@ class FlowMatchingForecastEngine(DiffusionForecastEngineBase):
         )
 
         use_sde = self.sampler == "sde" and self.sde_sigma > 0.0
+
+        # Particle guidance / CADS conditioning noise (see DiffusionForecastEngineBase).
+        # PG annealing: noise fraction of the state relative to the start of the path,
+        # beta_t / beta_start -- sigma / sigma_max for ve (as in EDM) and ~1 - t for condot
+        # (1 at pure noise, 0 at data). The repulsion is applied along the direction the
+        # integrator moves (sign of the step h): ve integrates sigma downwards, condot t upwards.
+        pg, cads_active = self._sampler_extras_setup(c, fstep, num_steps, batch_size)
+        cn = self.conditioning_noise
+        _, beta_start, _, _ = self.path.coeffs(t_steps[0].float())
+        beta_start = float(beta_start)
+        step_sign = -1.0 if float(t_steps[1] - t_steps[0]) < 0 else 1.0
+
+        def _anneal(t: torch.Tensor) -> float:
+            _, beta_t, _, _ = self.path.coeffs(t)
+            return float(beta_t) / beta_start
+
+        def _guided(drift, raw_pred, x_state, t):
+            if pg is None:
+                return drift, 0.0, 0.0
+            x0_hat = self.path.to_denoiser(raw_pred, x_state, t, self.prediction_type)
+            return pg.correct_drift(drift, x_state, x0_hat, _anneal(t), fstep, step_sign)
+
         logger.debug(
             f"Flow-matching inference: sampler={self.sampler} "
             f"(sde_sigma={self.sde_sigma}), prediction_type={self.prediction_type}, "
@@ -487,6 +509,9 @@ class FlowMatchingForecastEngine(DiffusionForecastEngineBase):
             "rmse_x0_hat": [],
             "vel_norm": [],
             "target_std": [],
+            "pg_alpha": [],
+            "pg_spread": [],
+            "cads_gamma": [],
         }
         intermediate_x: list[torch.Tensor] | None = [] if return_diffusion_steps else None
 
@@ -506,21 +531,30 @@ class FlowMatchingForecastEngine(DiffusionForecastEngineBase):
             h = t_next - t_cur
             x_cur = x_next
 
-            raw = self._predict(x_cur, t_cur, c, fstep, coords)
+            # CADS: one corrupted conditioning per sampling step, used by both Heun stages.
+            c_step = c
+            if cads_active:
+                gamma = cn.cads_gamma(i, num_steps)
+                c_step = cn.perturb(c, fstep, gamma=gamma)
+
+            raw = self._predict(x_cur, t_cur, c_step, fstep, coords)
             u = self.path.to_velocity(raw, x_cur, t_cur, self.prediction_type)
 
             if use_sde:
                 score = self.path.to_score(raw, x_cur, t_cur, self.prediction_type)
                 drift = u + 0.5 * self.sde_sigma**2 * score
+                drift, pg_alpha, pg_spread = _guided(drift, raw, x_cur, t_cur)
                 noise = self.sde_sigma * h.abs().sqrt() * torch.randn_like(x_cur)
                 x_next = x_cur + h * drift + noise
             else:
-                x_next = x_cur + h * u
+                u_step, pg_alpha, pg_spread = _guided(u, raw, x_cur, t_cur)
+                x_next = x_cur + h * u_step
                 # Heun 2nd-order correction (skip on the last step).
                 if i < num_steps - 1:
-                    raw2 = self._predict(x_next, t_next, c, fstep, coords)
+                    raw2 = self._predict(x_next, t_next, c_step, fstep, coords)
                     u2 = self.path.to_velocity(raw2, x_next, t_next, self.prediction_type)
-                    x_next = x_cur + h * 0.5 * (u + u2)
+                    u2, _, _ = _guided(u2, raw2, x_next, t_next)
+                    x_next = x_cur + h * 0.5 * (u_step + u2)
 
             if self.log_analytics:
                 with torch.no_grad():
@@ -530,6 +564,11 @@ class FlowMatchingForecastEngine(DiffusionForecastEngineBase):
                     track["x_t_std"].append(x_cur.std().item())
                     track["x0_hat_std"].append(x0_hat.std().item())
                     track["vel_norm"].append(u.norm().item())
+                    if pg is not None:
+                        track["pg_alpha"].append(pg_alpha)
+                        track["pg_spread"].append(pg_spread)
+                    if cads_active:
+                        track["cads_gamma"].append(gamma)
                     if target_cells is not None:
                         # RMSE = ||.|| / sqrt(numel), i.e. per-element error. Size-independent,
                         # so it is comparable across latent shapes and against sigma_data.

@@ -459,6 +459,25 @@ class ModelBatch:
 
         return self
 
+    def to_device_for_diffusion_rollout(self, device):
+        """Device placement for a single-chunk diffusion rollout (e.g. a long ensemble forecast).
+
+        Moves the source inputs and the target samples (their source view, which latent target
+        calculators encode, and their target values for the loss) but keeps the decoder
+        coordinates of all forecast steps on the host: Model.predict_decoders moves them per
+        step. The source samples' target values are never used by the model and stay on host.
+        """
+        self.source_samples.to_device(
+            device,
+            target_steps=[],
+            include_target_coords=False,
+            include_target_tokens=False,
+        )
+        self.target_samples.to_device(device, include_target_coords=False)
+        self.device = device
+
+        return self
+
     def to_device_for_output_chunk(self, device, target_steps: list[int]):
         """Move decoder coordinates for the active forecast chunk."""
         self.source_samples.to_device(

@@ -174,7 +174,12 @@ class DiffusionForecastConditioning:
 DIFFUSION_TYPES = ("edm", "flow_matching")
 # keys of diffusion.sampler shared by all diffusion types; the type-specific sampler options
 # are in diffusion.<type>.sampler
-_SHARED_SAMPLER_KEYS = ("num_steps", "num_ensemble_members")
+_SHARED_SAMPLER_KEYS = (
+    "num_steps",
+    "num_ensemble_members",
+    "particle_guidance",
+    "conditioning_noise",
+)
 
 
 def validate_diffusion_config(diff_cf: Config) -> str:
@@ -309,6 +314,397 @@ def rho_sigma_steps(
     return torch.cat([t_steps, torch.zeros_like(t_steps[:1])])  # t_N = 0
 
 
+def stage_forecast_offset(cf: Config) -> int:
+    """``forecast.offset`` of the stage this run is executing.
+
+    ``validation_config`` and ``test_config`` are overlays on ``training_config`` (see
+    ``Trainer.__init__``), so at inference the offset is whichever of them defines it, most
+    specific first -- reading ``training_config`` alone would report the training offset for a
+    run whose ``test_config.forecast.offset`` differs.
+    """
+    stage_keys = (
+        ["test_config", "validation_config", "training_config"]
+        if cf.get("stage", None) == "inference"
+        else ["training_config"]
+    )
+    for key in stage_keys:
+        offset = ((cf.get(key, None) or {}).get("forecast", None) or {}).get("offset", None)
+        if offset is not None:
+            return offset
+    return 0
+
+
+def fstep_fade(fstep: int, tau: float, fstep_offset: int) -> float:
+    """Across-rollout fade factor exp(-(fstep - fstep_offset) / tau); 1.0 when ``tau`` is 0.
+
+    Measured from ``fstep_offset`` (the rollout's first forecast step) and clamped at zero
+    below it, so the first generated step always receives the full strength even when
+    ``forecast.offset > 0``.
+    """
+    if not tau:
+        return 1.0
+    return math.exp(-max(0, fstep - fstep_offset) / tau)
+
+
+class ParticleGuidance:
+    """Repulsion-only diverse ensemble sampling (particle guidance), inference only.
+
+    Configured by ``diffusion.sampler.particle_guidance`` and only instantiated when its
+    ``enabled`` flag is set (see ``DiffusionForecastEngineBase.__init__``), so callers can treat
+    the engine's ``particle_guidance`` attribute itself as the enabled flag. The members are
+    denoised jointly with a repulsive force between them (see :meth:`correct_drift`); still a
+    no-op when only one member is sampled, since there is nothing to repel (guarded by the
+    caller via ``batch_size``).
+    """
+
+    def __init__(self, pg_cf, fstep_offset: int = 0, num_non_spatial_tokens: int = 0):
+        pg_cf = pg_cf or {}
+        # Repulsion magnitude as a fraction of the ODE drift at sigma_max.
+        self.strength = float(pg_cf.get("strength", 0.1))
+        # Annealing exponent p in alpha(sigma) = strength * (sigma / sigma_max_eff) ** p.
+        # Repulsion is strongest at high sigma, where the trajectory still decides which
+        # mode it falls into, and is annealed to zero so members land on-manifold.
+        self.sigma_power = float(pg_cf.get("sigma_power", 1.0))
+        # Space in which pairwise member distances are measured: "x0" (denoiser output,
+        # recommended) or "xt" (the noisy state itself).
+        self.kernel_space = pg_cf.get("kernel_space", "x0")
+        # Number of HEALPix cells whose particle systems are solved at once; 0 = all.
+        # Purely a memory/speed trade-off, the result is identical either way.
+        self.cell_chunk = int(pg_cf.get("cell_chunk", 4096) or 0)
+        # Time constant tau, in forecast steps, of the exponential fade applied across the
+        # rollout on top of the sigma schedule; 0 disables the fade.
+        self.fstep_decay = float(pg_cf.get("fstep_decay", 0.0))
+        # First forecast step of the rollout; the fade starts at 1.0 there.
+        self.fstep_offset = fstep_offset
+        # Leading tokens of the denoised state that are not HEALPix cells; they receive
+        # zero repulsive force.
+        self.n_special = num_non_spatial_tokens
+        assert self.kernel_space in {"x0", "xt"}, (
+            f"diffusion.sampler.particle_guidance.kernel_space must be 'x0' or 'xt' "
+            f"(got '{self.kernel_space}')"
+        )
+        assert self.strength >= 0.0, (
+            f"diffusion.sampler.particle_guidance.strength must be >= 0 (got {self.strength})"
+        )
+        assert self.cell_chunk >= 0, (
+            f"diffusion.sampler.particle_guidance.cell_chunk must be >= 0 (got {self.cell_chunk})"
+        )
+        assert self.fstep_decay >= 0.0, (
+            f"diffusion.sampler.particle_guidance.fstep_decay must be >= 0 (got {self.fstep_decay})"
+        )
+
+    def fstep_fade(self, fstep: int) -> float:
+        """Strength fade across the rollout; see :func:`fstep_fade`."""
+        return fstep_fade(fstep, self.fstep_decay, self.fstep_offset)
+
+    def log_once(self, batch_size: int, fstep: int) -> None:
+        """Log why guidance is (in)active; call once per ``_run_ode`` invocation."""
+        if batch_size == 1:
+            logger.warning(
+                "diffusion.sampler.particle_guidance is enabled but only one sample is being "
+                "denoised, so it is inactive; it requires "
+                "diffusion.sampler.num_ensemble_members > 1."
+            )
+        else:
+            logger.info(
+                f"Particle guidance active: strength={self.strength}, "
+                f"sigma_power={self.sigma_power}, kernel_space={self.kernel_space}, "
+                f"members={batch_size}, fstep={fstep}, tau={self.fstep_decay}, "
+                f"fstep_fade={self.fstep_fade(fstep):.4f}"
+            )
+
+    @staticmethod
+    def _scale(drift: torch.Tensor, force: torch.Tensor, alpha: float) -> torch.Tensor:
+        """Scale factor putting the repulsion at ``alpha`` times the ODE drift magnitude.
+
+        The raw potential gradient has no natural scale: it depends on the kernel
+        bandwidth, the latent width and the member spread, so a bare strength constant
+        would need re-tuning for every configuration (and, with the median bandwidth,
+        would sit several orders of magnitude away from 1). Rescaling the whole force by
+        one scalar per step leaves the *direction* of the potential gradient untouched --
+        it only fixes the overall magnitude, which is exactly what the alpha(sigma)
+        schedule is for -- while making the strength knob dimensionless: 0.1 means the
+        repulsion perturbs each ODE step by ~10%.
+        """
+        return alpha * drift.norm() / force.norm().clamp_min(1e-12)
+
+    def repulsion(
+        self,
+        x: torch.Tensor,
+        denoised: torch.Tensor,
+        anneal: float,
+        fstep: int,
+    ) -> "tuple[torch.Tensor, float, float]":
+        """Repulsive force between ensemble members, computed per HEALPix cell.
+
+        Implements the repulsion-only ("fixed potential") variant of particle guidance
+        (Corso et al., 2024). The N members are drawn from the joint distribution
+
+            p(x^1, ..., x^N)  ~  prod_i p_sigma(x^i) * exp(-alpha(sigma) * Phi(x^1..x^N))
+
+        instead of independently, with the similarity potential
+
+            Phi = sum_cells sum_{i<j} k(z^i, z^j),    k = RBF kernel
+
+        so each member picks up the extra drift -alpha * grad_{x^i} Phi, pushing it away
+        from the other members. Each member keeps its own score untouched (unlike SVGD), so
+        the members stay (approximately) marginal samples of p_sigma and with alpha -> 0 the
+        plain EDM ODE is recovered exactly.
+
+        The kernel acts *per HEALPix cell*: for each cell the N member latents form their
+        own independent N-particle system in R^D. One kernel over the whole flattened state
+        would either saturate or go flat at this dimensionality; the per-cell form also
+        produces *local* spread, which is what an ensemble forecast actually wants.
+
+        With kernel_space="x0" the kernel is evaluated on the denoiser output
+        x0_hat = D(x; sigma) while the force is applied to x, i.e. the Jacobian dx0_hat/dx is
+        approximated by the identity. x0-space is preferred because at high sigma the
+        pairwise distances between the x^i are dominated by their independent noise draws.
+
+        On top of the sigma schedule the strength is faded across the rollout as
+        exp(-(fstep - fstep_offset) / tau): members share identical conditioning only at
+        the first forecast step; afterwards the model's own dynamics grow the spread and
+        repeated repulsion would compound to a rollout-length dependent inflation.
+
+        Args:
+            x: Current noisy state, shape (N, T, D).
+            denoised: Denoiser output D(x; sigma) at this step, shape (N, T, D).
+            anneal: Noise fraction of the current state in [0, 1] (1 = pure noise), from
+                which the annealing factor alpha = strength * anneal**sigma_power is formed.
+                EDM / flow-matching ve: sigma / sigma_max_eff; flow-matching condot:
+                1 - t (see the engines' _run_sampler).
+            fstep: Global forecast step, used for the across-rollout fade.
+
+        Returns:
+            ``(force, alpha, spread)``. *force* has shape (N, T, D) and points away from
+            the other members (zero on the leading non-spatial tokens); it is unnormalised,
+            the caller sets its magnitude. *alpha* is the annealing factor at this sigma and
+            forecast step. *spread* is the RMS pairwise member distance in kernel space.
+        """
+        n_members = x.shape[0]
+        n_special = self.n_special
+
+        alpha = self.strength * anneal**self.sigma_power
+        alpha *= self.fstep_fade(fstep)
+
+        # Kernel coordinates (N, H, D) with the non-spatial tokens dropped, transposed to
+        # (H, N, D) so that each HEALPix cell is one independent particle system.
+        z_src = denoised if self.kernel_space == "x0" else x
+        z_all = z_src[:, n_special:, :].detach().transpose(0, 1)
+        n_cells = z_all.shape[0]
+
+        out = torch.zeros_like(x, dtype=torch.float32)
+        out_spatial = out[:, n_special:, :]  # view: writes below land in `out`
+        off_diag = ~torch.eye(n_members, dtype=torch.bool, device=x.device)
+
+        d2_sum = torch.zeros((), device=x.device, dtype=torch.float64)
+        d2_count = 0
+
+        # The cells are independent, so chunking over them is exact -- unlike chunking over
+        # members, which would drop the couplings this whole method is about.
+        chunk = self.cell_chunk or n_cells
+        for start in range(0, n_cells, chunk):
+            z = z_all[start : start + chunk].float()
+
+            # Pairwise squared distances per cell, (chunk, N, N). Expanded form rather than
+            # cdist, whose accurate mode would materialise a (chunk, N, N, D) tensor.
+            z_sq = z.pow(2).sum(dim=-1)
+            d2 = (
+                z_sq.unsqueeze(2) + z_sq.unsqueeze(1) - 2.0 * torch.bmm(z, z.transpose(1, 2))
+            ).clamp_min(0.0)
+
+            # Median heuristic on the off-diagonal entries: h = median(||zi - zj||^2) / log N,
+            # recomputed at every step and for every cell since the member spread changes by
+            # orders of magnitude along the trajectory and across cells.
+            med = d2[:, off_diag].median(dim=1).values  # (chunk,)
+            h = (med / math.log(n_members)).clamp_min(1e-12).view(-1, 1, 1)
+
+            k = torch.exp(-d2 / h)  # (chunk, N, N)
+
+            # -grad_{z_i} Phi = (2/h) * sum_j k_ij (z_i - z_j), pointing away from the other
+            # members. The i == j term vanishes, so leaving the diagonal of k in is harmless.
+            force = (2.0 / h) * (k.sum(dim=-1, keepdim=True) * z - torch.bmm(k, z))
+            out_spatial[:, start : start + chunk, :] = force.transpose(0, 1)
+
+            d2_sum += d2[:, off_diag].sum().double()
+            d2_count += d2.shape[0] * n_members * (n_members - 1)
+
+        spread = math.sqrt(d2_sum.item() / d2_count)
+        return out.to(x.dtype), alpha, spread
+
+    def correct_drift(
+        self,
+        drift: torch.Tensor,
+        x: torch.Tensor,
+        denoised: torch.Tensor,
+        anneal: float,
+        fstep: int,
+        step_sign: float = -1.0,
+    ) -> "tuple[torch.Tensor, float, float]":
+        """Adjust an ODE drift term by the repulsive force between ensemble members.
+
+        The integrator updates ``x_next = x + dt * drift`` with ``step_sign = sign(dt)``: -1 for
+        the EDM / ve samplers (sigma descending) and +1 for the condot sampler (t ascending).
+        The force is added so that the *step* moves each member away from the others, i.e.
+        ``drift + step_sign * scale * force``, which points along the force after the
+        multiplication by ``dt`` (``dt * step_sign > 0``).
+
+        Only meaningful when more than one member is being jointly sampled; callers are
+        expected to guard the call site accordingly (e.g. via ``batch_size > 1``).
+
+        Returns:
+            ``(corrected_drift, alpha, spread)`` -- see :meth:`repulsion` for *alpha*/*spread*.
+        """
+        if x.shape[0] < 2:
+            return drift, 0.0, 0.0
+        force, alpha, spread = self.repulsion(x, denoised, anneal, fstep)
+        scale = self._scale(drift, force, alpha)
+        if step_sign < 0:
+            return drift - scale * force, alpha, spread
+        return drift + scale * force, alpha, spread
+
+
+class ConditioningNoise:
+    """Per-member perturbation of the latent forecast conditioning (inference only).
+
+    Configured by ``diffusion.sampler.conditioning_noise``; ``std == 0`` (the default) disables
+    it, in which case the conditioning is returned unchanged and the RNG is not touched.
+
+    The ensemble's members are denoised from the *same* conditioning, so at the first forecast
+    step everything that separates them is the initial noise draw (plus particle guidance).
+    Perturbing the conditioning treats the analysis/previous state as uncertain: each member
+    forecasts from its own slightly different information. Two schedules:
+
+    ``"fixed"``: plain additive noise, drawn once per forecast step and held constant through
+    the whole ODE (``c_hat = c + s * scale * n``); the member carries a persistent perturbed
+    state, the latent analogue of an ensemble of initial conditions.
+
+    ``"cads"`` (Sadat et al., ICLR 2024, arXiv:2310.17347): the variance-preserving mix
+    ``c_hat = sqrt(gamma) * c + s * sqrt(1 - gamma) * scale * n``, redrawn at every denoising
+    step with ``gamma`` from :meth:`cads_gamma`, optionally renormalised to the clean
+    per-member mean/std and mixed back with ``rescale_psi`` (their Eq. 4-5).
+
+    The amplitude is relative to the token norm: ``norm_scope="token"`` uses each HEALPix
+    token's own RMS, ``"member"`` one RMS per member. Both schedules fade the amplitude across
+    the rollout as exp(-(fstep - fstep_offset) / fstep_decay). The leading non-spatial
+    (encoder register/class) tokens are left untouched.
+    """
+
+    def __init__(self, cn_cf, fstep_offset: int = 0, num_non_spatial_tokens: int = 0):
+        cn_cf = cn_cf or {}
+        self.std = float(cn_cf.get("std", 0.0))
+        self.fstep_decay = float(cn_cf.get("fstep_decay", 0.0))
+        self.norm_scope = cn_cf.get("norm_scope", "token")
+        self.schedule = cn_cf.get("schedule", "fixed")
+        self.tau1 = float(cn_cf.get("tau1", 0.6))
+        self.tau2 = float(cn_cf.get("tau2", 1.0))
+        self.rescale_psi = float(cn_cf.get("rescale_psi", 1.0))
+        self.fstep_offset = fstep_offset
+        self.n_special = num_non_spatial_tokens
+        assert self.std >= 0.0, (
+            f"diffusion.sampler.conditioning_noise.std must be >= 0 (got {self.std})"
+        )
+        assert self.fstep_decay >= 0.0, (
+            "diffusion.sampler.conditioning_noise.fstep_decay must be >= 0 "
+            f"(got {self.fstep_decay})"
+        )
+        assert self.norm_scope in {"token", "member"}, (
+            f"diffusion.sampler.conditioning_noise.norm_scope must be 'token' or 'member' "
+            f"(got '{self.norm_scope}')"
+        )
+        assert self.schedule in {"cads", "fixed"}, (
+            f"diffusion.sampler.conditioning_noise.schedule must be 'cads' or 'fixed' "
+            f"(got '{self.schedule}')"
+        )
+        assert 0.0 <= self.tau1 <= self.tau2 <= 1.0, (
+            "diffusion.sampler.conditioning_noise.tau1/tau2 must satisfy "
+            f"0 <= tau1 <= tau2 <= 1 (got tau1={self.tau1}, tau2={self.tau2})"
+        )
+        assert 0.0 <= self.rescale_psi <= 1.0, (
+            "diffusion.sampler.conditioning_noise.rescale_psi must be in [0, 1] "
+            f"(got {self.rescale_psi})"
+        )
+
+    @property
+    def enabled(self) -> bool:
+        return self.std > 0.0
+
+    def fstep_fade(self, fstep: int) -> float:
+        return fstep_fade(fstep, self.fstep_decay, self.fstep_offset)
+
+    def amplitude(self, fstep: int) -> float:
+        """Noise scale ``s`` at forecast step ``fstep``, after the across-rollout fade."""
+        return self.std * self.fstep_fade(fstep)
+
+    def cads_gamma(self, step_idx: int, num_steps: int) -> float:
+        """CADS conditioning-annealing factor at denoising step ``step_idx``.
+
+        ``t`` is the progress along the sampling trajectory, 1.0 at the first step (pure
+        noise) down to 0.0 at the last (Sadat et al., Eq. 3)::
+
+            gamma(t) = 1                        t <= tau1   (clean conditioning)
+                       (tau2 - t)/(tau2 - tau1) tau1 < t < tau2
+                       0                        t >= tau2   (conditioning destroyed)
+
+        Progress is measured in step index rather than sigma, since the Karras schedule
+        drops sigma by orders of magnitude over the first few steps.
+        """
+        t = 1.0 - step_idx / max(num_steps - 1, 1)
+        if t <= self.tau1:
+            return 1.0
+        if t >= self.tau2:
+            return 0.0
+        return (self.tau2 - t) / (self.tau2 - self.tau1)
+
+    def perturb(
+        self, c: torch.Tensor | None, fstep: int, gamma: float | None = None
+    ) -> torch.Tensor | None:
+        """Perturb the conditioning ``c`` (N, n_special + H, D) independently per member.
+
+        ``gamma is None`` selects the "fixed" form, otherwise the CADS mix. No-op -- returns
+        the *same object*, RNG untouched -- when disabled, when the fade has decayed the
+        amplitude to zero or when ``gamma >= 1``. A perturbed conditioning is materialised
+        (``c`` is typically a stride-0 ``expand`` view over the members).
+        """
+        if c is None or not self.enabled:
+            return c
+        if gamma is not None and gamma >= 1.0:
+            return c
+
+        s_eff = self.amplitude(fstep)
+        if s_eff <= 0.0:
+            return c
+
+        n_special = self.n_special
+        spatial = c[:, n_special:, :].float()
+        if self.norm_scope == "token":
+            # (N, H, 1): every token gets noise proportional to its own magnitude.
+            scale = spatial.pow(2).mean(dim=-1, keepdim=True).sqrt()
+        else:
+            # (N, 1, 1): one amplitude per member, uniform over the map.
+            scale = spatial.pow(2).mean(dim=(1, 2), keepdim=True).sqrt()
+
+        noise = torch.randn_like(spatial) * scale * s_eff
+        if gamma is None:
+            noised = spatial + noise
+        else:
+            noised = math.sqrt(gamma) * spatial + math.sqrt(1.0 - gamma) * noise
+            if self.rescale_psi > 0.0:
+                # Renormalise to the clean per-member statistics and mix back in with psi.
+                dims = (1, 2)
+                mean_c = spatial.mean(dim=dims, keepdim=True)
+                std_c = spatial.std(dim=dims, keepdim=True)
+                mean_n = noised.mean(dim=dims, keepdim=True)
+                std_n = noised.std(dim=dims, keepdim=True).clamp_min(1e-12)
+                rescaled = (noised - mean_n) / std_n * std_c + mean_c
+                psi = self.rescale_psi
+                noised = psi * rescaled + (1.0 - psi) * noised
+
+        perturbed = c.clone()
+        perturbed[:, n_special:, :] = noised.to(c.dtype)
+        return perturbed
+
+
 class DiffusionForecastEngineBase(ForecastEngineBase, abc.ABC):
     """
     Base of the latent diffusion forecast engines (EDMForecastEngine, FlowMatchingForecastEngine).
@@ -433,6 +829,28 @@ class DiffusionForecastEngineBase(ForecastEngineBase, abc.ABC):
             DiffusionRegisters(self.num_diffusion_registers, _lat_dim)
             if self.num_diffusion_registers > 0
             else None
+        )
+
+        # Ensemble sampling extras (inference only; both off by default), shared by all
+        # diffusion types. The first forecast step of the rollout is where the across-rollout
+        # fades of both start at 1.0.
+        self.fstep_offset = stage_forecast_offset(self.cf)
+        # Particle guidance; only instantiated when enabled, so its presence is the flag.
+        # The sampler state holds the HEALPix cells only (encoder aux tokens are stripped, the
+        # denoiser registers are added/dropped inside the network call), so every token of it
+        # is spatial.
+        pg_cf = sampler_cf.get("particle_guidance", None) or {}
+        self.particle_guidance = (
+            ParticleGuidance(pg_cf, self.fstep_offset, num_non_spatial_tokens=0)
+            if pg_cf.get("enabled", False)
+            else None
+        )
+        # Conditioning noise; the conditioning tokens still carry the encoder's aux tokens,
+        # which are left unperturbed.
+        self.conditioning_noise = ConditioningNoise(
+            sampler_cf.get("conditioning_noise", None) or {},
+            self.fstep_offset,
+            num_non_spatial_tokens=self.num_aux_tokens,
         )
 
         self.log_analytics = cf.get("inference_logging", {}).get(
@@ -915,6 +1333,8 @@ class DiffusionForecastEngineBase(ForecastEngineBase, abc.ABC):
             # (N, H, D) on subsequent steps (stored by model.py after the previous ensemble step).
             # expand() is a no-op when the leading dim already matches N, so this handles both.
             c_batched = c.expand(num_ensemble_members, *c.shape[1:]) if c is not None else None
+            # Perturb after expanding, so each member gets its own draw.
+            c_batched = self._store_perturbed_conditioning(c_batched, fstep, meta_info)
             final_x, _ = self._run_sampler(
                 c=c_batched,
                 fstep=fstep,
@@ -926,6 +1346,7 @@ class DiffusionForecastEngineBase(ForecastEngineBase, abc.ABC):
             return final_x
 
         # Default trajectory mode: return all intermediate ODE states (existing behaviour).
+        c = self._store_perturbed_conditioning(c, fstep, meta_info)
         _, intermediate_x = self._run_sampler(
             c=c,
             fstep=fstep,
@@ -935,8 +1356,70 @@ class DiffusionForecastEngineBase(ForecastEngineBase, abc.ABC):
         )
         return intermediate_x
 
+    # NOTE: Adapted from DiT codebase:
 
-# NOTE: Adapted from DiT codebase:
+    def _store_perturbed_conditioning(
+        self,
+        c: torch.Tensor | None,
+        fstep: int,
+        meta_info: dict | None,
+    ) -> torch.Tensor | None:
+        """Apply the "fixed" conditioning perturbation once, before the ODE starts.
+
+        Only for ``diffusion.sampler.conditioning_noise.schedule="fixed"``; the CADS schedule
+        re-corrupts the conditioning inside :meth:`_run_sampler` at every denoising step and ends
+        on the clean one, so there is nothing to apply (or to store) here.
+
+        The stored ``meta_info["conditioning_tokens"]`` is kept in sync because with
+        ``diffusion.predict_residual`` the caller (``model.py``) adds it back onto the network
+        output: it has to be the state the denoiser was actually conditioned on. Nothing is
+        written when the perturbation is a no-op.
+        """
+        cn = self.conditioning_noise
+        if self.conditioning != "forecast" or cn.schedule != "fixed":
+            return c
+        perturbed = cn.perturb(c, fstep)
+        if perturbed is not c:
+            if meta_info is not None:
+                meta_info["conditioning_tokens"] = perturbed
+            logger.info(
+                f"Conditioning noise (fixed): std={cn.std}, scope={cn.norm_scope}, "
+                f"tau={cn.fstep_decay}, fstep={fstep}, fstep_fade={cn.fstep_fade(fstep):.4f}, "
+                f"s_eff={cn.amplitude(fstep):.4g}, members={c.shape[0]}"
+            )
+        return perturbed
+
+    def _sampler_extras_setup(
+        self, c: torch.Tensor | None, fstep: int, num_steps: int, batch_size: int
+    ) -> "tuple[ParticleGuidance | None, bool]":
+        """Common setup of particle guidance and the CADS conditioning schedule for a sampler
+        run: returns ``(pg, cads_active)`` with ``pg`` None when particle guidance is off or only
+        one member is sampled (it couples the members). The "fixed" conditioning noise has
+        already been applied before the sampler (see _store_perturbed_conditioning).
+        """
+        pg = self.particle_guidance
+        if pg is not None:
+            pg.log_once(batch_size, fstep)
+        pg_active = pg if (pg is not None and batch_size > 1) else None
+        cn = self.conditioning_noise
+        cads_active = (
+            c is not None
+            and self.conditioning == "forecast"
+            and cn.schedule == "cads"
+            and cn.amplitude(fstep) > 0.0
+        )
+        if cads_active:
+            n_corrupted = sum(cn.cads_gamma(i, num_steps) < 1.0 for i in range(num_steps))
+            logger.info(
+                f"Conditioning noise (CADS): s={cn.std}, tau1={cn.tau1}, tau2={cn.tau2}, "
+                f"psi={cn.rescale_psi}, scope={cn.norm_scope}, rollout tau={cn.fstep_decay}, "
+                f"fstep={fstep}, fstep_fade={cn.fstep_fade(fstep):.4f}, "
+                f"s_eff={cn.amplitude(fstep):.4g}, corrupted steps={n_corrupted}/{num_steps}, "
+                f"members={batch_size}"
+            )
+        return pg_active, cads_active
+
+
 class NoiseEmbedder(torch.nn.Module):
     """
     Embeds the scalar noise level c_noise = ln(sigma) / 4 into a vector representation.

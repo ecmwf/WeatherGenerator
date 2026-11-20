@@ -237,6 +237,10 @@ class EDMForecastEngine(DiffusionForecastEngineBase):
             f"sigma_data={self.sigma_data}, rho={self.rho}, num_steps={num_steps}{_churn_msg}"
         )
 
+        # Particle guidance / CADS conditioning noise (see DiffusionForecastEngineBase).
+        pg, cads_active = self._sampler_extras_setup(c, fstep, num_steps, batch_size)
+        cn = self.conditioning_noise
+
         # --- Time step discretization (EDM Eq. 5) with training-aligned bounds ---
         t_steps = rho_sigma_steps(self.sigma_min, self.sigma_max, self.rho, num_steps, "cuda")
 
@@ -252,6 +256,9 @@ class EDMForecastEngine(DiffusionForecastEngineBase):
             "d_cur_norm": [],
             "d_cur_step_norm": [],
             "residual_std": [],
+            "pg_alpha": [],
+            "pg_spread": [],
+            "cads_gamma": [],
         }
 
         # Per-step intermediate denoised states (one per ODE step).
@@ -279,15 +286,33 @@ class EDMForecastEngine(DiffusionForecastEngineBase):
             # Increase noise temporarily (EDM Algorithm 2 churn).
             x_post, t_post = self._stochastic_churn(x_cur, t_cur, num_steps, sigma_max_eff)
 
+            # CADS: one corrupted conditioning per denoising step, used by *both* stages of
+            # the Heun step (the second-order correction assumes one vector field).
+            c_step = c
+            if cads_active:
+                gamma = cn.cads_gamma(i, num_steps)
+                c_step = cn.perturb(c, fstep, gamma=gamma)
+
             # Euler step.
-            denoised = self.denoise(x=x_post, c=c, sigma=t_post, fstep=fstep, coords=coords)
+            denoised = self.denoise(x=x_post, c=c_step, sigma=t_post, fstep=fstep, coords=coords)
             d_cur = (x_post - denoised) / t_post
+            if pg is not None:
+                # sigma descends: step_sign -1; annealed by sigma / sigma_max
+                d_cur, pg_alpha, pg_spread = pg.correct_drift(
+                    d_cur, x_post, denoised, float(t_post.item()) / sigma_max_eff, fstep
+                )
             x_next = x_post + (t_next - t_post) * d_cur
 
             # Apply 2nd order correction.
             if i < num_steps - 1:
-                denoised = self.denoise(x=x_next, c=c, sigma=t_next, fstep=fstep, coords=coords)
+                denoised = self.denoise(
+                    x=x_next, c=c_step, sigma=t_next, fstep=fstep, coords=coords
+                )
                 d_prime = (x_next - denoised) / t_next
+                if pg is not None:
+                    d_prime, _, _ = pg.correct_drift(
+                        d_prime, x_next, denoised, float(t_next.item()) / sigma_max_eff, fstep
+                    )
                 x_next = x_post + (t_next - t_post) * (0.5 * d_cur + 0.5 * d_prime)
 
             # --- Record diagnostics (only written when analytics logging is enabled) ---
@@ -302,6 +327,11 @@ class EDMForecastEngine(DiffusionForecastEngineBase):
                     track["d_cur_norm"].append(d_cur.norm().item())
                     track["d_cur_step_norm"].append(((t_next - t_post) * d_cur).norm().item())
                     track["residual_std"].append((x_post - denoised).std().item())
+                    if pg is not None:
+                        track["pg_alpha"].append(pg_alpha)
+                        track["pg_spread"].append(pg_spread)
+                    if cads_active:
+                        track["cads_gamma"].append(gamma)
                     if target_cells is not None:
                         track["l2_to_target"].append((x_next - target_cells).norm().item())
 

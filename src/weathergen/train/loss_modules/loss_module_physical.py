@@ -298,6 +298,9 @@ class LossPhysical(LossModuleBase):
                         # data/coords and remove token dimension if it exists.
                         # expected shape of pred is [ensemble_size, num_samples, num_channels].
                         pred = pred.reshape([pred.shape[0], *target.shape])
+                        # predictions may have been offloaded to CPU during a diffusion rollout
+                        # (diffusion.decode.offload_predictions_to_cpu); move one step at a time
+                        pred = pred.to(target.device)
                         assert pred.shape[1] > 0
 
                         losses_all[stream_name][str(timestep_idx)][loss_fct_name] = defaultdict(

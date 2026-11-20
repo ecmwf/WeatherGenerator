@@ -819,6 +819,9 @@ class Trainer(TrainerBase):
         self.model.eval()
 
         is_diffusion = cf.get("diffusion", {}).get("enabled", False)
+        # A diffusion rollout decodes one forecast step at a time; keep the decoder coordinates
+        # of all steps on the host instead of moving the full rollout's targets up front.
+        is_diffusion_rollout = is_diffusion and cf.diffusion.get("rollout", False)
 
         dataset_val_iter = iter(self.data_loader_validation)
 
@@ -832,7 +835,9 @@ class Trainer(TrainerBase):
             ) as pbar:
                 for bidx, batch in enumerate(dataset_val_iter):
                     compute_full_loss = mode_cfg.get("compute_full_validation_loss", True)
-                    if compute_full_loss or is_diffusion:
+                    if is_diffusion_rollout:
+                        batch.to_device_for_diffusion_rollout(self.device)
+                    elif compute_full_loss or is_diffusion:
                         batch.to_device(self.device)
                     else:
                         output_idxs = batch.get_output_idxs()

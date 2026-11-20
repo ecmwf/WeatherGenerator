@@ -49,6 +49,40 @@ pred_adapter_kv: False
 pred_self_attention: True
 pred_dyadic_dims: False
 pred_mlp_adaln: True
+# dropout in all decoder (target prediction engine) blocks; code default 0.1 when unset (older runs)
+pred_dropout_rate: 0.1
+# decode the target points in slices of this many (member, healpix cell) groups to bound the
+# decoder's peak memory for full-resolution targets (e.g. N320 ERA5); 0 = all cells at once.
+# Not used by decoder_type Linear. The result is identical up to floating point.
+decode_cells_per_pass: 0
+
+# Ensemble-inference options of the diffusion forecast engine (see model/diffusion.py), read from
+# the diffusion dict of diffusion configs; all default to off / the plain sampler when unset:
+# diffusion:
+#   sampler:
+#     # repulsion between the jointly sampled ensemble members (Corso et al. 2024);
+#     # only active with num_ensemble_members > 1
+#     particle_guidance:
+#       enabled: False
+#       strength: 0.1  # repulsion as a fraction of the ODE drift at sigma_max
+#       sigma_power: 1.0  # strength annealed as (sigma / sigma_max) ** sigma_power
+#       kernel_space: "x0"  # "x0" (denoiser output) or "xt" (noisy state)
+#       cell_chunk: 4096  # healpix cells per kernel evaluation (memory only); 0 = all
+#       fstep_decay: 0.0  # fade exp(-(fstep - forecast.offset) / tau) over the rollout; 0 = off
+#     # per-member perturbation of the forecast conditioning tokens; std 0 = off
+#     conditioning_noise:
+#       std: 0.0  # relative to the RMS of each token ("token") or member ("member")
+#       fstep_decay: 0.0  # fade exp(-(fstep - forecast.offset) / tau) over the rollout; 0 = off
+#       norm_scope: "token"  # "token" | "member"
+#       schedule: "fixed"  # "fixed": one draw per forecast step; "cads": CADS (Sadat et al. 2024)
+#       tau1: 0.6  # cads only: no corruption for trajectory progress t <= tau1
+#       tau2: 1.0  # cads only: full corruption for t >= tau2
+#       rescale_psi: 1.0  # cads only: mix of the renormalised corrupted conditioning
+#   decode:
+#     members_per_pass: 0  # rollout/ensemble decoding: members decoded at once; 0 = all
+#     # move decoded rollout predictions to CPU after each step (eval only) so that long ensemble
+#     # rollouts do not accumulate full-map predictions on the GPU
+#     offload_predictions_to_cpu: False
 
 # number of steps offset applied to first target window; if set to zero and forecast_steps=0 then
 # one is training an auto-encoder
