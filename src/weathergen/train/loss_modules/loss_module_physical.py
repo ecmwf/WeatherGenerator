@@ -265,8 +265,9 @@ class LossPhysical(LossModuleBase):
                     assert len(target_idx) == 1
                     target_idx = target_idx[0]
 
-                    # current target data
-                    target = targets_batch[target_idx]
+                    # current target data; may be kept on the host during a diffusion rollout
+                    # (ModelBatch.to_device_for_diffusion_rollout), moved one step at a time
+                    target = targets_batch[target_idx].to(self.device, non_blocking=True)
                     target_times = targets_times_batch[target_idx]
 
                     # get masks for sub-time steps

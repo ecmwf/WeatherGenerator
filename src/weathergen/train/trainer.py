@@ -290,6 +290,7 @@ class Trainer(TrainerBase):
     ) -> ModelOutput:
         """Run the rollout in chunks and assemble the predictions for the whole batch."""
         forecast_cfg = mode_cfg.get("forecast", {})
+        is_diffusion_rollout = is_diffusion and self.cf.diffusion.get("rollout", False)
 
         output_idxs = batch.get_output_idxs()
         # Diffusion consumes the output's fstep dimension for the ODE denoising trajectory,
@@ -330,7 +331,9 @@ class Trainer(TrainerBase):
             target_aux_chunk = copy.deepcopy(targets_and_auxs[physical_loss_names[0]])
 
         for chunk_idx, chunk in enumerate(chunks):
-            if not compute_full_loss:
+            # diffusion rollouts keep the decoder coordinates of all steps on the host
+            # (ModelBatch.to_device_for_diffusion_rollout); predict_decoders moves them per step
+            if not compute_full_loss and not is_diffusion_rollout:
                 batch.to_device_for_output_chunk(self.device, chunk)
 
             if self.ema_model is None:

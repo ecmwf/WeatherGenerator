@@ -240,7 +240,7 @@ class BatchSamples:
 
     def stack_sample_meta_info(self) -> dict[str, np.typing.NDArray]:
         """
-        Stack the stream-independent meta information (e.g. diffusion noise level, timestamp) 
+        Stack the stream-independent meta information (e.g. diffusion noise level, timestamp)
         of all samples along the sample dim.
         Returns one array of length num_samples per key; empty if there are no samples.
         """
@@ -462,10 +462,10 @@ class ModelBatch:
     def to_device_for_diffusion_rollout(self, device):
         """Device placement for a single-chunk diffusion rollout (e.g. a long ensemble forecast).
 
-        Moves the source inputs and the target samples (their source view, which latent target
-        calculators encode, and their target values for the loss) but keeps the decoder
-        coordinates of all forecast steps on the host: Model.predict_decoders moves them per
-        step. The source samples' target values are never used by the model and stay on host.
+        Moves the source inputs and the target samples' source view (which latent target
+        calculators encode), but keeps the decoder coordinates and the target values of all
+        forecast steps on the host (O(1 GB) per step for a full-resolution stream):
+        Model.predict_decoders moves the coordinates and LossPhysical the target values per step.
         """
         self.source_samples.to_device(
             device,
@@ -473,7 +473,9 @@ class ModelBatch:
             include_target_coords=False,
             include_target_tokens=False,
         )
-        self.target_samples.to_device(device, include_target_coords=False)
+        self.target_samples.to_device(
+            device, include_target_coords=False, include_target_tokens=False
+        )
         self.device = device
 
         return self
