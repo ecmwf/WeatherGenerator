@@ -1,0 +1,26 @@
+# Format: WeatherGenerator-private main branch launcher (hpc/launch-slurm.py --pipeline).
+#
+# cw2k17sh (Lessig, dense, from scratch, 2 nodes) with a mixture-of-experts MLP in the forecasting engine.
+#   - base config_cw2k17sh_base.yml: cw2k17sh's own base config, streams copied to config/streams/
+#   - overlay config_moe_fe.yml: 8 experts, top-2, first block dense
+#   - option: cw2k17sh's data seed, same data order
+# Code: branch ypd/dev-ssl-diff/1000-mixture-of-experts = develop-ssl-diffusion-v1 @ f358265f plus the MoE
+# layer (cw2k17sh ran the commit before; the differences don't affect this run).
+# Length: schedule of 82 mini-epochs as cw2k17sh (constant LR until the final cooldown), but only 3 chained
+# jobs of 12 h on 2 nodes, about 24 mini-epochs (cw2k17sh: 79 min per mini-epoch dense). Compare at matched
+# steps; continue the same run later if promising.
+#
+# Usage (from .claude/worktrees/moe; no dry run, submits immediately):
+#   /e/home/jusers/perugachidiaz1/jupiter/WeatherGenerator-private/hpc/launch-slurm.py --pipeline config/pipeline/moe/cw2k17sh_moe.yml --no-register --account e-ext-2025e01-128
+
+stages:
+  - name: cw2k17shmoe
+    stage: train
+    base_config: config/moe/config_cw2k17sh_base.yml
+    config_files:
+      - config/moe/config_moe_fe.yml
+    chain_jobs: 3
+    nodes: 2
+    wgen_dir: "."
+    options:
+      - data_loading.rng_seed=1785848061

@@ -1,0 +1,25 @@
+# Format: WeatherGenerator-private main branch launcher (hpc/launch-slurm.py --pipeline).
+#
+# trmfe6dg (Lessig, dense, from scratch) with a mixture-of-experts MLP in the forecasting engine.
+#   - base config_trmfe6dg_base.yml: trmfe6dg's own base config, streams copied to config/streams/
+#   - overlay config_moe_fe.yml: 8 experts, top-2, first block dense
+#   - option: trmfe6dg's data seed, same data order
+# Code: branch ypd/dev-ssl-diff/1000-mixture-of-experts = develop-ssl-diffusion-v1 @ f358265f
+# (trmfe6dg's code) plus the MoE layer.
+# Length: 82 mini-epochs on 8 nodes (32 GPUs) like trmfe6dg (23 min per mini-epoch dense),
+# 4 chained jobs of 12 h. trmfe6dg stopped at step 18.9k, so compare up to there.
+#
+# Usage (from .claude/worktrees/moe; no dry run, submits immediately):
+#   /e/home/jusers/perugachidiaz1/jupiter/WeatherGenerator-private/hpc/launch-slurm.py --pipeline config/pipeline/moe/trmfe6dg_moe.yml --no-register --account e-ext-2025e01-128
+
+stages:
+  - name: trmfe6dgmoe
+    stage: train
+    base_config: config/moe/config_trmfe6dg_base.yml
+    config_files:
+      - config/moe/config_moe_fe.yml
+    chain_jobs: 4
+    nodes: 8
+    wgen_dir: "."
+    options:
+      - data_loading.rng_seed=1785932563
