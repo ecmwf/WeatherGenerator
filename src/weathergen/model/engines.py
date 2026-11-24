@@ -30,7 +30,7 @@ from weathergen.model.embeddings import (
     StreamEmbedTransformer,
 )
 from weathergen.model.layers import MLP
-from weathergen.model.moe import MoEMLP
+from weathergen.model.moe import MoEMLP, create_moe_mlp
 from weathergen.model.utils import ActivationFactory
 from weathergen.utils.utils import get_dtype
 
@@ -73,6 +73,7 @@ class EmbeddingEngine(torch.nn.Module):
                     use_xsa=self.cf.get("use_xsa", False),
                     unembed_mode=self.cf.embed_unembed_mode,
                     stream_name=stream_name,
+                    moe_cf=self.cf,
                 )
             elif si["embed"]["net"] == "linear":
                 self.embeds[stream_name] = StreamEmbedLinear(
@@ -231,7 +232,7 @@ class LocalAssimilationEngine(torch.nn.Module):
         self.cf = cf
         self.ae_local_blocks = torch.nn.ModuleList()
 
-        for _ in range(self.cf.ae_local_num_blocks):
+        for i in range(self.cf.ae_local_num_blocks):
             self.ae_local_blocks.append(
                 MultiSelfAttentionHeadVarlen(
                     self.cf.ae_local_dim_embed,
@@ -246,8 +247,17 @@ class LocalAssimilationEngine(torch.nn.Module):
                     attention_dtype=get_dtype(self.cf.attention_dtype),
                 )
             )
-            self.ae_local_blocks.append(
-                MLP(
+            mlp = create_moe_mlp(
+                self.cf,
+                "ae_local",
+                i,
+                self.cf.ae_local_dim_embed,
+                self.cf.ae_local_dropout_rate,
+                norm_type=self.cf.norm_type,
+                norm_eps=self.cf.mlp_norm_eps,
+            )
+            if mlp is None:
+                mlp = MLP(
                     self.cf.ae_local_dim_embed,
                     self.cf.ae_local_dim_embed,
                     with_residual=True,
@@ -256,7 +266,7 @@ class LocalAssimilationEngine(torch.nn.Module):
                     norm_type=self.cf.norm_type,
                     norm_eps=self.cf.mlp_norm_eps,
                 )
-            )
+            self.ae_local_blocks.append(mlp)
 
     def forward(self, tokens_c, cell_lens_c, use_reentrant):
         for block in self.ae_local_blocks:
@@ -538,8 +548,17 @@ class GlobalAssimilationEngine(torch.nn.Module):
                     )
                 )
             # MLP block
-            self.ae_global_blocks.append(
-                MLP(
+            mlp = create_moe_mlp(
+                self.cf,
+                "ae_global",
+                i,
+                self.cf.ae_global_dim_embed,
+                self.cf.ae_global_dropout_rate,
+                norm_type=self.cf.norm_type,
+                norm_eps=self.cf.mlp_norm_eps,
+            )
+            if mlp is None:
+                mlp = MLP(
                     self.cf.ae_global_dim_embed,
                     self.cf.ae_global_dim_embed,
                     with_residual=True,
@@ -549,7 +568,7 @@ class GlobalAssimilationEngine(torch.nn.Module):
                     norm_type=self.cf.norm_type,
                     norm_eps=self.cf.mlp_norm_eps,
                 )
-            )
+            self.ae_global_blocks.append(mlp)
         if self.cf.get("ae_global_trailing_layer_norm", False):
             self.ae_global_blocks.append(
                 torch.nn.LayerNorm(self.cf.ae_global_dim_embed, elementwise_affine=False)
@@ -566,7 +585,7 @@ class GlobalAssimilationEngine(torch.nn.Module):
                 tokens = checkpoint(block, tokens, use_reentrant=False)
             else:
                 tokens = checkpoint(block, tokens, coords, aux_info, use_reentrant=False)
-            if isinstance(block, MLP):
+            if isinstance(block, MLP | MoEMLP):
                 if self.tap_global_layers and logical_layer in self.tap_global_layers:
                     intermediates.append(tokens)
                 logical_layer += 1
@@ -693,7 +712,7 @@ class ForecastingEngine(torch.nn.Module):
 
     def _create_mlp(self, block_idx: int, dim: int, dim_aux: int | None) -> MLP | MoEMLP:
         """
-        Dense MLP, or MoE MLP when fe_mlp_type is "moe".
+        Dense MLP, or MoE MLP when fe_mlp_type is "moe" (see moe.create_moe_mlp).
         The first fe_moe_num_dense_blocks blocks always stay dense.
         """
         kwargs = dict(
@@ -704,23 +723,20 @@ class ForecastingEngine(torch.nn.Module):
             norm_eps=self.cf.mlp_norm_eps,
         )
 
-        fe_mlp_type = self.cf.get("fe_mlp_type", "mlp")
-        if fe_mlp_type not in {"mlp", "moe"}:
-            raise ValueError(f"Unsupported fe_mlp_type: {fe_mlp_type}")
-
-        if fe_mlp_type == "moe":
-            # experts are plain GELU MLPs, so no DiT conditioning or SwiGLU
-            if self.cf.get("fe_diffusion_model", False) or self.cf.get("mlp_type", "mlp") != "mlp":
-                raise ValueError("fe_mlp_type moe needs fe_diffusion_model False and mlp_type mlp")
-            if block_idx >= self.cf.get("fe_moe_num_dense_blocks", 1):
-                return MoEMLP(
-                    dim,
-                    dim,
-                    num_experts=self.cf.get("fe_moe_num_experts", 8),
-                    top_k=self.cf.get("fe_moe_top_k", 2),
-                    hidden_factor=self.cf.get("fe_moe_hidden_factor", 1.0),
-                    **kwargs,
-                )
+        if self.cf.get("fe_mlp_type", "mlp") == "moe" and self.cf.get("fe_diffusion_model", False):
+            raise ValueError("fe_mlp_type moe needs fe_diffusion_model False")
+        moe = create_moe_mlp(
+            self.cf,
+            "fe",
+            block_idx,
+            dim,
+            self.cf.fe_dropout_rate,
+            dim_aux=dim_aux,
+            norm_type=self.cf.norm_type,
+            norm_eps=self.cf.mlp_norm_eps,
+        )
+        if moe is not None:
+            return moe
 
         return MLP(
             dim,

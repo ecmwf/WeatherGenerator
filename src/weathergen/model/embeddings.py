@@ -13,6 +13,7 @@ from torch.utils.checkpoint import checkpoint
 
 from weathergen.model.attention import MultiSelfAttentionHead
 from weathergen.model.layers import MLP
+from weathergen.model.moe import create_moe_mlp
 
 # from weathergen.model.mlp import MLP
 from weathergen.model.norms import RMSNorm
@@ -36,8 +37,11 @@ class StreamEmbedTransformer(torch.nn.Module):
         use_xsa=False,
         unembed_mode="full",
         stream_name="stream_embed",
+        moe_cf=None,
     ):
         """Constructor
+
+        moe_cf : model config with the embed_mlp_type / embed_moe_* keys, or None for dense MLPs
 
         unembed_mode : { 'full' , 'block'}
           full : monolithic (and correspondingly large) unembedding network that maps from
@@ -65,7 +69,7 @@ class StreamEmbedTransformer(torch.nn.Module):
         norm = torch.nn.LayerNorm if norm_type == "LayerNorm" else RMSNorm
 
         self.layers = torch.nn.ModuleList()
-        for _ in range(self.num_blocks):
+        for i in range(self.num_blocks):
             self.layers.append(
                 MultiSelfAttentionHead(
                     self.dim_embed,
@@ -76,8 +80,11 @@ class StreamEmbedTransformer(torch.nn.Module):
                     use_xsa=self.use_xsa,
                 )
             )
-            self.layers.append(
-                MLP(
+            mlp = None
+            if moe_cf is not None:
+                mlp = create_moe_mlp(moe_cf, "embed", i, self.dim_embed, dropout_rate)
+            if mlp is None:
+                mlp = MLP(
                     self.dim_embed,
                     self.dim_embed,
                     hidden_factor=2,
@@ -85,7 +92,7 @@ class StreamEmbedTransformer(torch.nn.Module):
                     mlp_type=self.mlp_type,
                     with_residual=True,
                 )
-            )
+            self.layers.append(mlp)
 
         if mode == "channels":
             self.embed = torch.nn.Linear(self.dim_in, self.dim_embed)

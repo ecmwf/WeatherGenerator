@@ -24,7 +24,14 @@ class MoEMLP(nn.Module):
 
     Each token goes to its top_k of num_experts small MLPs (sigmoid router as in DeepSeek-V3),
     no tokens are dropped. The routing bias only changes which experts are picked and is set by
-    update_moe_routing_biases() to keep the experts evenly used.
+    update_moe_routing_biases() to keep the experts evenly used, either with fixed-size steps
+    (bias_update "sign", DeepSeek-V3, bias added to the sigmoid scores) or by Exact Quantile
+    Balancing (bias_update "eqb", Kolibri / Neitemeier et al. 2026, bias added to the logits).
+
+    Optionally, num_shared_experts experts of the same size are applied to every token, as one
+    dense MLP of hidden size num_shared_experts * dim_hidden (DeepSeekMoE). Many small experts
+    (fine-grained MoE) only need a small hidden_factor and a larger num_experts / top_k.
+    Active hidden size per token: (top_k + num_shared_experts) * hidden_factor * dim_in.
     """
 
     def __init__(
@@ -34,6 +41,8 @@ class MoEMLP(nn.Module):
         num_experts=8,
         top_k=2,
         hidden_factor=1.0,
+        num_shared_experts=0,
+        bias_update="sign",
         pre_layer_norm=True,
         dropout_rate=0.0,
         nonlin=nn.GELU,
@@ -49,10 +58,14 @@ class MoEMLP(nn.Module):
             self.name = name
 
         assert 1 <= top_k <= num_experts, "top_k must be in [1, num_experts]"
+        if bias_update not in {"sign", "eqb"}:
+            raise ValueError(f"Unsupported bias_update: {bias_update}")
+        assert bias_update != "eqb" or top_k < num_experts, "eqb needs top_k < num_experts"
         assert not with_residual or dim_in == dim_out, "residual requires dim_in == dim_out"
 
         self.num_experts = num_experts
         self.top_k = top_k
+        self.bias_update = bias_update
         self.with_residual = with_residual
         self.with_aux = dim_aux is not None
         dim_hidden = int(dim_in * hidden_factor)
@@ -78,8 +91,21 @@ class MoEMLP(nn.Module):
         self.nonlin = nonlin()
         self.dropout = nn.Dropout(p=dropout_rate)
 
+        # shared experts, applied to every token
+        self.shared = None
+        if num_shared_experts > 0:
+            dim_shared = num_shared_experts * dim_hidden
+            self.shared = nn.Sequential(
+                nn.Linear(dim_in, dim_shared),
+                nonlin(),
+                nn.Dropout(p=dropout_rate),
+                nn.Linear(dim_shared, dim_out),
+            )
+
         # tokens per expert since the last bias update (plain attribute, so not saved or synced)
         self.tokens_per_expert = None
+        # eqb: token-bias adjusted logits [num_tokens, num_experts] in bf16 since the last update
+        self.adjusted_logits = []
 
         self.reset_parameters()
 
@@ -94,6 +120,7 @@ class MoEMLP(nn.Module):
         with torch.no_grad():
             self.routing_bias.zero_()
         self.tokens_per_expert = None
+        self.adjusted_logits = []
 
     def init_experts_normal(self, std):
         """Init expert weights from N(0, std), like the forecasting engine's MLPs."""
@@ -112,15 +139,27 @@ class MoEMLP(nn.Module):
         """
         # route in fp32 for stability
         with torch.autocast(device_type=x.device.type, enabled=False):
-            scores = torch.sigmoid(x.float() @ self.router.weight.float().t())
-            _, expert_idx = torch.topk(scores + self.routing_bias.float(), self.top_k, dim=-1)
+            logits = x.float() @ self.router.weight.float().t()
+            scores = torch.sigmoid(logits)
+            if self.bias_update == "sign":
+                _, expert_idx = torch.topk(scores + self.routing_bias.float(), self.top_k, dim=-1)
+            else:
+                # bias on the logits; the (top_k + 1)th largest gives the EQB token bias
+                biased, idx = torch.topk(logits + self.routing_bias.float(), self.top_k + 1, dim=-1)
+                expert_idx = idx[:, : self.top_k]
+                if self._is_counting():
+                    token_bias = -biased[:, self.top_k :]
+                    self.adjusted_logits.append((logits + token_bias).detach().bfloat16())
             weights = scores.gather(-1, expert_idx)
             weights = weights / weights.sum(dim=-1, keepdim=True)
         return expert_idx, weights
 
-    def _count_tokens(self, counts):
+    def _is_counting(self):
         # count only in training, and skip the recompute of activation checkpointing in backward
-        if not self.training or torch._C._current_graph_task_id() != -1:
+        return self.training and torch._C._current_graph_task_id() == -1
+
+    def _count_tokens(self, counts):
+        if not self._is_counting():
             return
         counts = counts.detach()
         if self.tokens_per_expert is None:
@@ -200,6 +239,8 @@ class MoEMLP(nn.Module):
         y[order] = y_sorted
         y = y.reshape(num_tokens, self.top_k, -1)
         y = (y * weights.unsqueeze(-1).to(y.dtype)).sum(dim=1)
+        if self.shared is not None:
+            y = y + self.shared(x).to(y.dtype)
         y = y.reshape(*shape[:-1], -1)
 
         if self.with_residual:
@@ -208,17 +249,172 @@ class MoEMLP(nn.Module):
         return y
 
 
+def create_moe_mlp(
+    cf,
+    prefix: str,
+    block_idx: int,
+    dim: int,
+    dropout_rate: float,
+    dim_aux: int | None = None,
+    norm_type: str = "LayerNorm",
+    norm_eps: float = 1e-5,
+) -> "MoEMLP | None":
+    """
+    MoE replacement for the residual MLP of block block_idx in the engine with config prefix
+    `prefix` ("fe", "ae_global", "ae_local", "embed"), or None if that block stays dense.
+
+    The block is an MoEMLP when <prefix>_mlp_type is "moe" and block_idx is at least
+    <prefix>_moe_num_dense_blocks (default 1). It is configured by <prefix>_moe_num_experts,
+    <prefix>_moe_top_k, <prefix>_moe_hidden_factor (expert hidden size / dim) and
+    <prefix>_moe_num_shared_experts. The bias balancing (moe_bias_update: "sign" or "eqb") is shared
+    by all engines. Callers build their usual dense MLP when this returns None.
+    """
+    mlp_type = cf.get(f"{prefix}_mlp_type", "mlp")
+    if mlp_type not in {"mlp", "moe"}:
+        raise ValueError(f"Unsupported {prefix}_mlp_type: {mlp_type}")
+    if mlp_type == "mlp" or block_idx < cf.get(f"{prefix}_moe_num_dense_blocks", 1):
+        return None
+    # experts are plain GELU MLPs
+    if cf.get("mlp_type", "mlp") != "mlp":
+        raise ValueError(f"{prefix}_mlp_type moe needs mlp_type mlp")
+
+    return MoEMLP(
+        dim,
+        dim,
+        num_experts=cf.get(f"{prefix}_moe_num_experts", 8),
+        top_k=cf.get(f"{prefix}_moe_top_k", 2),
+        hidden_factor=cf.get(f"{prefix}_moe_hidden_factor", 1.0),
+        num_shared_experts=cf.get(f"{prefix}_moe_num_shared_experts", 0),
+        bias_update=cf.get("moe_bias_update", "sign"),
+        dropout_rate=dropout_rate,
+        with_residual=True,
+        norm_type=norm_type,
+        dim_aux=dim_aux,
+        norm_eps=norm_eps,
+    )
+
+
+def _bf16_to_key(x):
+    """Map bf16 values to int32 keys in [0, 2^16) with the same order (larger value, larger key)."""
+    u = x.view(torch.int16).to(torch.int32) & 0xFFFF
+    return torch.where(u >= 0x8000, 0xFFFF - u, u | 0x8000)
+
+
+def _key_to_float(key):
+    """Inverse of _bf16_to_key, as float32."""
+    u = torch.where(key >= 0x8000, key & 0x7FFF, 0xFFFF - key)
+    u = torch.where(u >= 0x8000, u - 0x10000, u).to(torch.int16)
+    return u.view(torch.bfloat16).float()
+
+
+def _all_reduce_sum(tensors):
+    """Sum each tensor over ranks with a single all-reduce."""
+    flat = torch.cat([t.flatten() for t in tensors])
+    if dist.is_available() and dist.is_initialized():
+        dist.all_reduce(flat)
+    return list(flat.split([t.numel() for t in tensors]))
+
+
+def _byte_histograms(keys_list, num_experts, prefix_bins=None, chunk=1 << 16):
+    """
+    Per-expert 256-bin histogram of one byte of the keys [num_tokens, num_experts].
+
+    Without prefix_bins: of the high byte. With prefix_bins [num_experts]: of the low byte of the
+    keys whose high byte equals prefix_bins of their expert.
+    """
+    device = prefix_bins.device if prefix_bins is not None else None
+    hist = None
+    offs = None
+    for keys in keys_list:
+        if hist is None:
+            hist = torch.zeros(num_experts * 256, dtype=torch.int64, device=keys.device)
+            offs = torch.arange(num_experts, device=keys.device) * 256
+        for k in keys.split(chunk):  # bound the memory of the index tensors
+            if prefix_bins is None:
+                ones = torch.ones(k.numel(), dtype=torch.int64, device=k.device)
+                hist.scatter_add_(0, (offs + (k >> 8)).flatten(), ones)
+            else:
+                in_bin = ((k >> 8) == prefix_bins).to(torch.int64)
+                hist.scatter_add_(0, (offs + (k & 0xFF)).flatten(), in_bin.flatten())
+    if hist is None:
+        hist = torch.zeros(num_experts * 256, dtype=torch.int64, device=device)
+    return hist.view(num_experts, 256)
+
+
+def _select_bin(hist, rank):
+    """
+    Per expert, the bin holding the (rank + 1)th largest entry and its rank within that bin.
+
+    Args:
+        hist: counts [num_experts, 256], bins in increasing order.
+        rank: number of larger entries [num_experts] or scalar.
+    """
+    above_incl = hist.flip(-1).cumsum(-1)  # entries in bins >= 255 - j
+    j = (above_incl <= rank.unsqueeze(-1)).sum(-1).clamp_max(255)
+    bin_idx = 255 - j
+    above = above_incl.gather(-1, j.unsqueeze(-1)).squeeze(-1) - hist.gather(
+        -1, bin_idx.unsqueeze(-1)
+    ).squeeze(-1)
+    return bin_idx, rank - above
+
+
+@torch.no_grad()
+def _eqb_update(layers):
+    """
+    Exact Quantile Balancing of the expert biases (Neitemeier et al. 2026, as in Kolibri).
+
+    With adjusted logits Z_te + a_t (a_t = -(top_k + 1)th largest of Z_t + b, computed in route()),
+    sets b_e = -(r + 1)th largest of Z_:e + a over the global batch with r = T top_k / E, then
+    centres b. The quantile is exact for the bf16 values: two-pass radix selection over 16 bit
+    keys with 256-bin histograms summed over ranks, so communication is independent of T.
+    """
+    device = layers[0].routing_bias.device
+    keys = [[_bf16_to_key(z) for z in m.adjusted_logits] for m in layers]
+    for m in layers:
+        m.adjusted_logits = []
+
+    # pass 1: high byte
+    hists = _all_reduce_sum(
+        [_byte_histograms(k, m.num_experts).to(device) for k, m in zip(keys, layers, strict=True)]
+    )
+    hists = [h.view(m.num_experts, 256) for h, m in zip(hists, layers, strict=True)]
+    num_tokens = [h[0].sum() for h in hists]
+    ranks = [
+        (t * m.top_k // m.num_experts).expand(m.num_experts)
+        for t, m in zip(num_tokens, layers, strict=True)
+    ]
+    high, ranks = zip(*[_select_bin(h, r) for h, r in zip(hists, ranks, strict=True)], strict=True)
+
+    # pass 2: low byte within the selected bin
+    hists = _all_reduce_sum(
+        [
+            _byte_histograms(k, m.num_experts, prefix_bins=b).to(device)
+            for k, m, b in zip(keys, layers, high, strict=True)
+        ]
+    )
+    for m, h, b, r, t in zip(layers, hists, high, ranks, num_tokens, strict=True):
+        low, _ = _select_bin(h.view(m.num_experts, 256), r)
+        bias = -_key_to_float(b * 256 + low)
+        bias = bias - bias.mean()
+        current = m.routing_bias
+        current = current.full_tensor() if isinstance(current, DTensor) else current
+        # keep the bias if this layer saw no tokens on any rank
+        delta = torch.where(t > 0, bias - current.float(), torch.zeros_like(bias))
+        m.add_to_routing_bias(delta)
+
+
 @torch.no_grad()
 def update_moe_routing_biases(model: nn.Module, update_rate: float) -> dict[str, torch.Tensor]:
     """
     Update the routing bias of each MoEMLP so its experts are used evenly.
 
-    Call after every optimizer step. Experts above the mean token count (summed over ranks) get
-    their bias lowered by update_rate, the others raised.
+    Call after every optimizer step. Layers with bias_update "sign": experts above the mean token
+    count (summed over ranks) get their bias lowered by update_rate, the others raised. Layers
+    with bias_update "eqb": Exact Quantile Balancing (see _eqb_update), which has no step size.
 
     Args:
         model: model with MoEMLP layers.
-        update_rate: step size of the bias, 0 only returns the load.
+        update_rate: step size of the "sign" bias update, 0 only returns the load.
 
     Returns:
         Per MoE layer, busiest expert load / mean load (1.0 = even); empty without MoE layers.
@@ -227,18 +423,18 @@ def update_moe_routing_biases(model: nn.Module, update_rate: float) -> dict[str,
     if len(layers) == 0:
         return {}
 
-    counts = torch.stack([m.take_token_counts() for _, m in layers]).float()
-    if dist.is_available() and dist.is_initialized():
-        dist.all_reduce(counts)
+    # layers can have different numbers of experts, so reduce them flat
+    counts = _all_reduce_sum([m.take_token_counts().float() for _, m in layers])
 
-    mean = counts.mean(dim=-1, keepdim=True)
-    delta = update_rate * torch.sign(mean - counts)
-    delta = delta - delta.mean(dim=-1, keepdim=True)  # zero mean, so the biases don't drift
-
-    max_load = counts.max(dim=-1).values / mean.squeeze(-1).clamp_min(1.0)
     stats = {}
-    for (name, m), d, load in zip(layers, delta, max_load, strict=True):
-        if update_rate > 0.0:
-            m.add_to_routing_bias(d)
-        stats[f"moe.{name}.max_load"] = load
+    for (name, m), c in zip(layers, counts, strict=True):
+        mean = c.mean()
+        if m.bias_update == "sign" and update_rate > 0.0:
+            delta = update_rate * torch.sign(mean - c)
+            m.add_to_routing_bias(delta - delta.mean())  # zero mean, so the biases don't drift
+        stats[f"moe.{name}.max_load"] = c.max() / mean.clamp_min(1.0)
+
+    eqb_layers = [m for _, m in layers if m.bias_update == "eqb"]
+    if len(eqb_layers) > 0:
+        _eqb_update(eqb_layers)
     return stats

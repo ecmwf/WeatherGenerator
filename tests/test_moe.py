@@ -15,9 +15,20 @@ import torch.nn as nn
 from omegaconf import OmegaConf
 from torch.utils.checkpoint import checkpoint
 
-from weathergen.model.engines import ForecastingEngine
+from weathergen.model.embeddings import StreamEmbedTransformer
+from weathergen.model.engines import (
+    ForecastingEngine,
+    GlobalAssimilationEngine,
+    LocalAssimilationEngine,
+)
 from weathergen.model.layers import MLP
-from weathergen.model.moe import MoEMLP, update_moe_routing_biases
+from weathergen.model.moe import (
+    MoEMLP,
+    _bf16_to_key,
+    _key_to_float,
+    create_moe_mlp,
+    update_moe_routing_biases,
+)
 
 DIM = 16
 
@@ -42,6 +53,8 @@ def _per_token_reference(moe, x):
         for e, w in zip(expert_idx[t].tolist(), weights[t], strict=True):
             h = moe.nonlin(x_norm[t] @ moe.w1[e] + moe.b1[e])
             out = out + w * (h @ moe.w2[e] + moe.b2[e])
+        if moe.shared is not None:
+            out = out + moe.shared(x_norm[t])
         ref.append(out)
     return x + torch.stack(ref).reshape(x.shape)
 
@@ -65,6 +78,21 @@ def test_gradients_match_per_token_reference():
 
     for g, p in zip(grads, params, strict=True):
         torch.testing.assert_close(g, p.grad)
+
+
+def test_shared_experts_match_per_token_reference():
+    moe = _moe(num_experts=8, top_k=2, hidden_factor=0.5, num_shared_experts=2).eval()
+    x = torch.randn(3, 5, DIM)
+
+    assert moe.shared[0].out_features == 2 * DIM // 2
+    torch.testing.assert_close(moe(x), _per_token_reference(moe, x))
+
+
+def test_shared_experts_get_gradients():
+    moe = _moe(num_shared_experts=1).train()
+    moe(torch.randn(4, 6, DIM)).pow(2).sum().backward()
+
+    assert all(p.grad is not None for p in moe.shared.parameters())
 
 
 def test_single_expert_equals_dense_mlp():
@@ -223,3 +251,210 @@ def test_bf16_autocast_with_checkpointing_on_gpu():
 
     assert torch.isfinite(x.grad).all()
     assert moe.take_token_counts().sum().item() == 2 * 128 * 2
+
+
+def _cfg(**overrides):
+    cf = dict(norm_type="LayerNorm", mlp_norm_eps=1e-5)
+    return OmegaConf.create(cf | overrides)
+
+
+def test_create_moe_mlp_dense_by_default_and_for_first_blocks():
+    assert create_moe_mlp(_cfg(), "ae_global", 3, DIM, 0.0) is None
+    cf = _cfg(ae_global_mlp_type="moe", ae_global_moe_num_dense_blocks=2)
+    assert create_moe_mlp(cf, "ae_global", 1, DIM, 0.0) is None
+    assert isinstance(create_moe_mlp(cf, "ae_global", 2, DIM, 0.0), MoEMLP)
+
+
+def test_create_moe_mlp_reads_prefixed_keys():
+    cf = _cfg(
+        ae_local_mlp_type="moe",
+        ae_local_moe_num_dense_blocks=0,
+        ae_local_moe_num_experts=16,
+        ae_local_moe_top_k=4,
+        ae_local_moe_hidden_factor=0.25,
+        ae_local_moe_num_shared_experts=1,
+        fe_mlp_type="moe",
+    )
+    moe = create_moe_mlp(cf, "ae_local", 0, DIM, 0.0)
+
+    assert (moe.num_experts, moe.top_k) == (16, 4)
+    assert moe.w1.shape == (16, DIM, DIM // 4)
+    assert moe.shared[0].out_features == DIM // 4
+    # other engines are unaffected
+    assert create_moe_mlp(cf, "ae_global", 0, DIM, 0.0) is None
+
+
+def test_create_moe_mlp_rejects_unknown_type_and_swiglu():
+    with pytest.raises(ValueError, match="ae_global_mlp_type"):
+        create_moe_mlp(_cfg(ae_global_mlp_type="dense"), "ae_global", 1, DIM, 0.0)
+    with pytest.raises(ValueError, match="mlp_type mlp"):
+        create_moe_mlp(_cfg(embed_mlp_type="moe", mlp_type="swiglu"), "embed", 1, DIM, 0.0)
+
+
+def _encoder_cfg(**overrides):
+    cf = dict(
+        ae_local_num_blocks=3,
+        ae_local_dim_embed=DIM,
+        ae_local_num_heads=2,
+        ae_local_dropout_rate=0.0,
+        ae_local_with_qk_lnorm=True,
+        ae_local_num_queries=1,
+        ae_global_num_blocks=3,
+        ae_global_dim_embed=DIM,
+        ae_global_num_heads=2,
+        ae_global_dropout_rate=0.0,
+        ae_global_with_qk_lnorm=True,
+        ae_global_att_dense_rate=1.0,
+        ae_global_block_factor=4,
+        ae_global_mlp_hidden_factor=2,
+        with_flash_attention=True,
+        norm_type="LayerNorm",
+        norm_eps=1e-5,
+        mlp_norm_eps=1e-5,
+        attention_dtype="fp32",
+    )
+    return OmegaConf.create(cf | overrides)
+
+
+def _mlp_types(blocks):
+    return [type(b) for b in blocks if isinstance(b, MLP | MoEMLP)]
+
+
+@pytest.mark.parametrize("mlp_type", ["mlp", "moe"])
+def test_global_engine_mlp_type(mlp_type):
+    cf = _encoder_cfg(ae_global_mlp_type=mlp_type, ae_global_moe_num_dense_blocks=1)
+    engine = GlobalAssimilationEngine(cf, num_healpix_cells=12, tap_global_layers={0, 2})
+
+    expected = [MLP, MLP, MLP] if mlp_type == "mlp" else [MLP, MoEMLP, MoEMLP]
+    assert _mlp_types(engine.ae_global_blocks) == expected
+
+
+@pytest.mark.parametrize("mlp_type", ["mlp", "moe"])
+def test_local_engine_mlp_type(mlp_type):
+    cf = _encoder_cfg(ae_local_mlp_type=mlp_type, ae_local_moe_num_dense_blocks=0)
+    engine = LocalAssimilationEngine(cf)
+
+    expected = [MLP] * 3 if mlp_type == "mlp" else [MoEMLP] * 3
+    assert _mlp_types(engine.ae_local_blocks) == expected
+
+
+@pytest.mark.parametrize("mlp_type", ["mlp", "moe"])
+def test_stream_embed_mlp_type(mlp_type):
+    cf = _cfg(embed_mlp_type=mlp_type, embed_moe_num_dense_blocks=1)
+    embed = StreamEmbedTransformer(
+        mode="channels",
+        num_tokens=1,
+        token_size=8,
+        num_channels=3,
+        dim_embed=DIM,
+        dim_out=DIM,
+        num_blocks=2,
+        num_heads=2,
+        unembed_mode="block",
+        moe_cf=cf,
+    )
+
+    expected = [MLP, MLP] if mlp_type == "mlp" else [MLP, MoEMLP]
+    assert _mlp_types(embed.layers) == expected
+    if mlp_type == "moe":
+        assert embed.layers[3].norm.eps == 1e-5  # same norm as the dense MLP
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_global_engine_moe_forward_taps_moe_layers_on_gpu():
+    cf = _encoder_cfg(
+        ae_global_mlp_type="moe", ae_global_moe_num_dense_blocks=0, attention_dtype="bf16"
+    )
+    engine = GlobalAssimilationEngine(cf, num_healpix_cells=12, tap_global_layers={0, 2})
+    engine = engine.cuda().eval()
+
+    x = torch.randn(2, 12, DIM, device="cuda")
+    with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+        y, intermediates = engine(x)
+
+    assert y.shape == x.shape and torch.isfinite(y).all()
+    assert len(intermediates) == 2
+
+
+def test_bf16_keys_round_trip_and_keep_order():
+    x = torch.cat([torch.randn(1000) * 10, torch.tensor([0.0, -0.0, 1e-30, -1e-30])]).bfloat16()
+    keys = _bf16_to_key(x)
+
+    assert keys.min() >= 0 and keys.max() < 2**16
+    torch.testing.assert_close(_key_to_float(keys), x.float())
+    order = torch.argsort(keys, stable=True)
+    assert (x.float()[order].diff() >= 0).all()
+
+
+def _eqb_reference(moe, x):
+    """EQB expert bias by sorting: b_e = -(r + 1)th largest of Z_:e + a, centred."""
+    with torch.no_grad():
+        logits = moe.norm(x) @ moe.router.weight.t()
+        biased = logits + moe.routing_bias
+        token_bias = -biased.topk(moe.top_k + 1, dim=-1).values[:, -1:]
+        z = (logits + token_bias).bfloat16().float()
+        r = z.shape[0] * moe.top_k // moe.num_experts
+        bias = -z.sort(dim=0, descending=True).values[r]
+        return bias - bias.mean()
+
+
+@pytest.mark.parametrize("num_experts,top_k", [(8, 2), (64, 6)])
+def test_eqb_bias_is_exact_quantile(num_experts, top_k):
+    moe = _moe(num_experts=num_experts, top_k=top_k, bias_update="eqb").train()
+    with torch.no_grad():
+        moe.routing_bias.normal_(0.0, 0.1)
+    x = torch.randn(3000, DIM)
+    expected = _eqb_reference(moe, x)
+
+    moe(x[:1000])  # several calls per step, as with forecast steps
+    moe(x[1000:])
+    update_moe_routing_biases(moe, 1e-3)
+
+    torch.testing.assert_close(moe.routing_bias.detach(), expected)
+    assert moe.adjusted_logits == []
+
+
+def test_eqb_balances_skewed_router_in_few_steps():
+    moe = _skewed_moe(num_experts=8, top_k=2)
+    moe.bias_update = "eqb"
+    x = torch.randn(4096, DIM) + 2.0
+
+    loads = []
+    for _ in range(6):
+        moe(x)
+        loads.append(update_moe_routing_biases(moe, 0.0)["moe..max_load"].item())
+
+    # one quantile alternation per step, no step size to tune
+    assert loads[0] > 2.0 and loads[1] < 1.5 and loads[-1] < 1.1, loads
+
+
+def test_eqb_keeps_bias_without_tokens():
+    moe = _moe(bias_update="eqb").train()
+    with torch.no_grad():
+        moe.routing_bias.copy_(torch.tensor([0.1, -0.1, 0.2, -0.2]))
+
+    update_moe_routing_biases(moe, 1e-3)
+
+    torch.testing.assert_close(moe.routing_bias.detach(), torch.tensor([0.1, -0.1, 0.2, -0.2]))
+
+
+def test_bias_update_with_different_expert_counts():
+    model = nn.ModuleList([_moe(num_experts=4), _moe(num_experts=16, top_k=4, bias_update="eqb")])
+    model.train()
+    for m in model:
+        m(torch.randn(64, DIM))
+
+    stats = update_moe_routing_biases(model, 1e-3)
+
+    assert len(stats) == 2
+
+
+def test_eqb_skips_recompute_and_eval():
+    moe = _moe(bias_update="eqb").train()
+    x = torch.randn(2, 10, DIM, requires_grad=True)
+    checkpoint(moe, x, None, None, use_reentrant=False).sum().backward()
+    assert len(moe.adjusted_logits) == 1
+
+    moe.eval()
+    moe(torch.randn(4, DIM))
+    assert len(moe.adjusted_logits) == 1

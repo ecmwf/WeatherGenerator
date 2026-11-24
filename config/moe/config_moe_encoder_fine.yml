@@ -1,0 +1,38 @@
+# Fine-grained MoE MLP with shared experts in the encoder (stream embedders, local and global
+# assimilation engines), dense FE.
+# Fine-grained DeepSeekMoE recipe: 64 experts of hidden size 0.25 x dim, top-6, plus 2 shared experts
+# of the same size, so per-token compute equals the dense MLP ((6 + 2) x 0.25 = 2 x dim); the first
+# block of each engine stays dense.
+# Balancing: Exact Quantile Balancing (moe_bias_update eqb, Kolibri) instead of fjnwohq1's sign steps.
+# Keys per engine prefix (embed, ae_local, ae_global, fe):
+#   <prefix>_mlp_type: "mlp" | "moe"
+#   <prefix>_moe_num_experts, <prefix>_moe_top_k, <prefix>_moe_hidden_factor (expert hidden / dim),
+#   <prefix>_moe_num_shared_experts (always-on experts of the same size), <prefix>_moe_num_dense_blocks
+# Active hidden per token = (top_k + num_shared_experts) * hidden_factor * dim. A fine-grained
+# variant with the same compute: num_experts 64, top_k 6, hidden_factor 0.25, num_shared_experts 2.
+
+# stream embedders (embed.net: transformer streams only, 2 blocks, dim 256)
+embed_mlp_type: "moe"
+embed_moe_num_experts: 64
+embed_moe_top_k: 6
+embed_moe_hidden_factor: 0.25
+embed_moe_num_shared_experts: 2
+embed_moe_num_dense_blocks: 1
+
+# local assimilation engine (2 blocks, dim 2048, all local tokens: the largest activations)
+ae_local_mlp_type: "moe"
+ae_local_moe_num_experts: 64
+ae_local_moe_top_k: 6
+ae_local_moe_hidden_factor: 0.25
+ae_local_moe_num_shared_experts: 2
+ae_local_moe_num_dense_blocks: 1
+
+# global assimilation engine (4 blocks, dim 2048, one token per healpix cell)
+ae_global_mlp_type: "moe"
+ae_global_moe_num_experts: 64
+ae_global_moe_top_k: 6
+ae_global_moe_hidden_factor: 0.25
+ae_global_moe_num_shared_experts: 2
+ae_global_moe_num_dense_blocks: 1
+
+moe_bias_update: "eqb"
