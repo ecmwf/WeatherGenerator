@@ -8,6 +8,7 @@
 # In applying this licence, ECMWF does not waive the privileges and immunities
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
+import contextlib
 import copy
 import json
 import logging
@@ -635,12 +636,17 @@ class Trainer(TrainerBase):
                 )
             )
 
+        # time windows (over all ranks) consumed so far, one per rank and step; it is persisted in
+        # the checkpoint config and, unlike istep, independent of the world size. Checkpoints
+        # without it come from runs that used the original world size throughout.
+        if cf.general.get("windows_seen", None) is None:
+            cf.general.windows_seen = cf.general.istep * self.world_size_original
+
         if self.dataset.exact_epochs:
-            # every mini-epoch is the same number of steps; the sampler maps the global
-            # mini-epoch to its positions in the passes over the data, so it must start there
-            mini_epoch_base = self.cf.general.istep // (
-                len(self.dataset) // self.batch_size_per_gpu
-            )
+            # the sampler maps global positions (= windows consumed) to the passes over the data:
+            # continue exactly there, whatever the world size of the earlier run was
+            self.dataset.position = cf.general.windows_seen
+            mini_epoch_base = cf.general.windows_seen // self.dataset.positions_per_mini_epoch
             self.dataset.mini_epoch = mini_epoch_base
 
         if is_root():
@@ -677,22 +683,35 @@ class Trainer(TrainerBase):
     def _log_optimizer_groups(self, built, lr_steps: int):
         """
         Log once each optimizer group's size, lr multiplier, effective (peak) lr_max, torch wd and
-        the resulting weight decay per step at peak lr (lr_max * wd), with its timescale.
+        the resulting weight decay per step at peak lr (lr_max * wd), with its timescale 1 / (wd
+        per step) in steps, relative to the planned steps lr_steps and in epochs over the unique
+        windows. The same numbers of the first decayed group are logged as scaling/wd_timescale_*,
+        to make a misspecified weight decay visible (see weight_decay_per_step in
+        config/scaling_laws/base_scaling.yml).
         """
         group_meta = getattr(built, "group_meta", None)
         if group_meta is None:
             return
+        metrics = {}
         for name, meta, scheduler in zip(
             self.optimizer_names, group_meta, self.lr_schedulers, strict=True
         ):
             wd = meta["weight_decay"]
             per_step = scheduler.lr_max_scaled * wd
-            timescale = (
-                f"{1.0 / per_step:.4g} steps = {1.0 / per_step / lr_steps:.3g} of {lr_steps} "
-                "planned steps"
-                if per_step > 0
-                else "inf"
-            )
+            timescale = "inf"
+            if per_step > 0:
+                steps = 1.0 / per_step
+                epochs = steps * self.cf.world_size / self.dataset.unique_time_windows
+                timescale = (
+                    f"{steps:.4g} steps = {steps / lr_steps:.3g} of {lr_steps} planned steps = "
+                    f"{epochs:.3g} epochs"
+                )
+                if not metrics:
+                    metrics = {
+                        "scaling/wd_timescale_steps": steps,
+                        "scaling/wd_timescale_over_total_steps": steps / lr_steps,
+                        "scaling/wd_timescale_epochs": epochs,
+                    }
             logger.info(
                 f"optimizer group {name}: {meta['num_tensors']} tensors, "
                 f"{meta['num_params']:,d} params, lr_mult={meta['lr_mult']:.6g}, "
@@ -700,6 +719,8 @@ class Trainer(TrainerBase):
                 f"wd per step at peak lr (lambda)={per_step:.6g}, decay timescale 1/lambda="
                 f"{timescale}, classes={meta['classes']}"
             )
+        if metrics:
+            self.train_logger.log_metrics(TRAIN, metrics, step=self.cf.general.istep)
 
     def _num_global_tokens(self) -> int:
         cf = self.cf
@@ -744,13 +765,17 @@ class Trainer(TrainerBase):
     def _scaling_metrics(self) -> dict[str, float]:
         """Per metrics-step data/compute accounting (time windows, see sampler)."""
         unique = self.dataset.unique_time_windows
-        # each rank consumes one time window (batch_size_per_gpu views) per step
-        world_size = self.get_batch_size_total(self.batch_size_per_gpu) // self.batch_size_per_gpu
-        samples_seen = self.cf.general.istep * world_size
+        # time windows consumed by all ranks (batch_size_per_gpu views each), see run()
+        samples_seen = self.cf.general.windows_seen
         metrics = {
             "scaling/unique_samples": unique,
             "scaling/samples_seen": samples_seen,
             "scaling/epochs": samples_seen / unique,
+            # global tokens seen per trainable parameter (see weight_decay_per_step in
+            # config/scaling_laws/base_scaling.yml)
+            "scaling/tokens_per_param": (
+                samples_seen * self._num_global_tokens() / self.num_trainable_params
+            ),
         }
         if self.flops_per_sample is not None:
             metrics["scaling/flops_cumulative"] = self.flops_per_sample * samples_seen
@@ -794,90 +819,104 @@ class Trainer(TrainerBase):
 
         # training loop
         self.t_start = time.time()
+        # windows consumed before this mini-epoch, to check the sampler's positions against
+        windows_start = cf.general.windows_seen
         for bidx, batch in enumerate(dataset_iter):
+            if self.dataset.exact_epochs:
+                # the sampler (in its loader workers) and the trainer count positions separately
+                assert (
+                    windows_start
+                    <= batch.window_position
+                    < windows_start + self.dataset.positions_per_mini_epoch
+                ), (
+                    f"sampler position {batch.window_position} outside the mini-epoch "
+                    f"[{windows_start}, {windows_start + self.dataset.positions_per_mini_epoch})"
+                )
+            cf.general.windows_seen += cf.world_size
+
             if cf.data_loading.get("memory_pinning", False):
                 # pin memory for faster CPU-GPU transfer
                 batch = batch.pin_memory()
 
             batch.to_device(self.device)
 
-            # measure FLOPs of the first training step (forward + loss + backward) on root
-            flop_ctx = None
-            if self._measure_flops and is_root():
-                flop_ctx = measure_train_step_flops(self.model)
-                flop_result = flop_ctx.__enter__()
+            # measure FLOPs of the first training step (forward + loss + backward) on root; the
+            # context restores the patched attention functions however the step is left
+            measure_flops = self._measure_flops and is_root()
             self._measure_flops = False
+            flop_ctx = (
+                measure_train_step_flops(self.model) if measure_flops else contextlib.nullcontext()
+            )
 
-            with torch.autocast(
-                device_type=f"cuda:{cf.local_rank}",
-                dtype=self.mixed_precision_dtype,
-                enabled=cf.with_mixed_precision,
-            ):
-                preds = self.model(
-                    model_params=self.model_params,
-                    samples_or_output=batch.get_source_samples(),
-                    forecast_steps=batch.get_output_idxs(),
-                )
-
-                targets_and_auxs = {}
-                for loss_name, target_aux in self.target_and_aux_calculators.items():
-                    # find targets for this target-aux calculator
-                    target_idxs = get_target_idxs_from_cfg(self.training_cfg, loss_name)
-                    # apply target-aux calculator
-                    targets_and_auxs[loss_name] = target_aux.compute(
-                        self.cf.general.istep,
-                        batch.get_target_samples(target_idxs),
-                        self.model_params,
-                        self.model,
+            with flop_ctx as flop_result:
+                with torch.autocast(
+                    device_type=f"cuda:{cf.local_rank}",
+                    dtype=self.mixed_precision_dtype,
+                    enabled=cf.with_mixed_precision,
+                ):
+                    preds = self.model(
+                        model_params=self.model_params,
+                        samples_or_output=batch.get_source_samples(),
+                        forecast_steps=batch.get_output_idxs(),
                     )
 
-            loss = self.loss_calculator.compute_loss(
-                preds=preds,
-                targets_and_aux=targets_and_auxs,
-                metadata=extract_batch_metadata(batch),
-                istep=self.cf.general.istep,
-            )
-            loss_value = self._get_tensor_item(loss.detach())
-            if self._maybe_log_loss_spike(loss_value, batch, mini_epoch, bidx):
-                if flop_ctx is not None:
-                    # step skipped: discard the measurement and measure the next step instead
-                    flop_ctx.__exit__(None, None, None)
-                    self._measure_flops = True
-                self._drop_latest_loss_record()
+                    targets_and_auxs = {}
+                    for loss_name, target_aux in self.target_and_aux_calculators.items():
+                        # find targets for this target-aux calculator
+                        target_idxs = get_target_idxs_from_cfg(self.training_cfg, loss_name)
+                        # apply target-aux calculator
+                        targets_and_auxs[loss_name] = target_aux.compute(
+                            self.cf.general.istep,
+                            batch.get_target_samples(target_idxs),
+                            self.model_params,
+                            self.model,
+                        )
+
+                loss = self.loss_calculator.compute_loss(
+                    preds=preds,
+                    targets_and_aux=targets_and_auxs,
+                    metadata=extract_batch_metadata(batch),
+                    istep=self.cf.general.istep,
+                )
+                loss_value = self._get_tensor_item(loss.detach())
+                if self._maybe_log_loss_spike(loss_value, batch, mini_epoch, bidx):
+                    if measure_flops:
+                        # step skipped: discard the measurement and measure the next step instead
+                        self._measure_flops = True
+                    self._drop_latest_loss_record()
+                    for optimizer in self.optimizers:
+                        optimizer.zero_grad()
+                    if is_root():
+                        logger.warning(
+                            "Skipping batch %s in mini_epoch %s due to loss spike: %.8E",
+                            bidx,
+                            mini_epoch,
+                            loss_value,
+                        )
+                    continue
+
+                # TODO re-enable this, need to think on how to make it compatible with
+                # student-teacher training
+                # if cf.latent_noise_kl_weight > 0.0:
+                #     kl = torch.cat([posterior.kl() for posterior in output.latent["posteriors"]])
+                #     loss_values.loss += cf.latent_noise_kl_weight * kl.mean()
+
+                [
+                    target_aux.update_state_pre_backward(self.cf.general.istep, batch, self.model)
+                    for _, target_aux in self.target_and_aux_calculators.items()
+                ]
+                [
+                    target_aux.update_state_pre_backward(self.cf.general.istep, batch, self.model)
+                    for _, target_aux in self.target_and_aux_calculators_val.items()
+                ]
+
+                # backward pass
                 for optimizer in self.optimizers:
                     optimizer.zero_grad()
-                if is_root():
-                    logger.warning(
-                        "Skipping batch %s in mini_epoch %s due to loss spike: %.8E",
-                        bidx,
-                        mini_epoch,
-                        loss_value,
-                    )
-                continue
 
-            # TODO re-enable this, need to think on how to make it compatible with
-            # student-teacher training
-            # if cf.latent_noise_kl_weight > 0.0:
-            #     kl = torch.cat([posterior.kl() for posterior in output.latent["posteriors"]])
-            #     loss_values.loss += cf.latent_noise_kl_weight * kl.mean()
+                self.grad_scaler.scale(loss).backward()
 
-            [
-                target_aux.update_state_pre_backward(self.cf.general.istep, batch, self.model)
-                for _, target_aux in self.target_and_aux_calculators.items()
-            ]
-            [
-                target_aux.update_state_pre_backward(self.cf.general.istep, batch, self.model)
-                for _, target_aux in self.target_and_aux_calculators_val.items()
-            ]
-
-            # backward pass
-            for optimizer in self.optimizers:
-                optimizer.zero_grad()
-
-            self.grad_scaler.scale(loss).backward()
-
-            if flop_ctx is not None:
-                flop_ctx.__exit__(None, None, None)
+            if measure_flops:
                 self._log_step_flops(flop_result)
 
             # gradient clipping
@@ -951,6 +990,11 @@ class Trainer(TrainerBase):
             self.cf.general.istep += 1
 
         self.dataset.advance()
+        if self.dataset.exact_epochs:
+            assert self.dataset.position == cf.general.windows_seen, (
+                f"sampler position {self.dataset.position} != windows consumed "
+                f"{cf.general.windows_seen}"
+            )
 
     def validate(self, mini_epoch, mode_cfg, batch_size):
         """

@@ -8,8 +8,8 @@
 # nor does it submit to any jurisdiction.
 
 """data_loading.exact_epochs: every pass over the data reads each time window exactly once,
-across ranks, loader workers (persistent or not), mini-epochs and restarts. Runs on CPU with a
-sampler whose data access is replaced by window ids."""
+across ranks, loader workers, mini-epochs and restarts, also at another world size. Runs on CPU
+with a sampler whose data access is replaced by window ids."""
 
 import copy
 import types
@@ -41,7 +41,7 @@ class _Sampler(MultiStreamDataSampler):
     def __init__(self, rank, world_size, spme, num_windows, seed=7, batch_size=1, invalid=()):
         self.exact_epochs = True
         self.mini_epoch = 0
-        self._passes_since_advance = 0
+        self.position = 0
         self._pass_cache = {}
         self.rank, self.world_size, self.batch_size = rank, world_size, batch_size
         self.samples_per_mini_epoch = spme
@@ -68,55 +68,92 @@ class _Sampler(MultiStreamDataSampler):
 def _iterate(sampler, worker_id, num_workers, monkeypatch):
     info = types.SimpleNamespace(id=worker_id, num_workers=num_workers)
     monkeypatch.setattr(torch.utils.data, "get_worker_info", lambda: info)
-    positions = sampler.exact_epoch_positions(
-        sampler.mini_epoch + sampler._passes_since_advance, worker_id, num_workers
-    )
-    return dict(zip(positions, [b.idx for b in sampler._iter_exact_epochs()], strict=True))
+    positions = sampler.exact_epoch_positions(worker_id, num_workers)
+    batches = list(sampler._iter_exact_epochs())
+    assert [b.window_position for b in batches] == list(positions)
+    return dict(zip(positions, [b.idx for b in batches], strict=True))
 
 
-def _run(monkeypatch, ranks, workers, spme, num_windows, epochs, persistent, start=0, seed=7):
-    """{global position: window} read by all ranks/workers over mini-epochs [start, epochs)."""
+def _run(monkeypatch, ranks, workers, spme, num_windows, epochs, position=0, seed=7):
+    """
+    {global position: window} read by all ranks/workers over `epochs` mini-epochs starting at
+    global position `position` (as set by the trainer on resume).
+    """
     read = {}
     mains = [_Sampler(r, ranks, spme, num_windows, seed) for r in range(ranks)]
     for main in mains:
-        main.mini_epoch = start  # as set by the trainer on resume
-    # persistent workers: copies made once, at the first epoch
-    copies = {(r, w): copy.deepcopy(mains[r]) for r in range(ranks) for w in range(workers)}
-    for _ in range(start, epochs):
+        main.position = position
+    for _ in range(epochs):
         for r in range(ranks):
             for w in range(workers):
-                sampler = copies[(r, w)] if persistent else copy.deepcopy(mains[r])
-                got = _iterate(sampler, w, workers, monkeypatch)
+                # loader workers are not persistent: a fresh copy of the main sampler per epoch
+                got = _iterate(copy.deepcopy(mains[r]), w, workers, monkeypatch)
                 assert not set(got) & set(read), "position read twice"
                 read |= got
         for main in mains:
             main.advance()
+    assert len({m.position for m in mains}) == 1
     return read
 
 
-@pytest.mark.parametrize("spme", [7, 10, 25])  # S < U, S = U, S > U (not dividing U)
-@pytest.mark.parametrize("persistent", [False, True])
-def test_every_pass_covers_all_windows(monkeypatch, spme, persistent):
-    num_windows, ranks, workers, epochs = 10, 2, 3, 7
-    read = _run(monkeypatch, ranks, workers, spme, num_windows, epochs, persistent)
-    per_epoch = (spme // ranks) * ranks
-    assert sorted(read) == list(range(epochs * per_epoch))  # contiguous, nothing skipped
-    for k in range(len(read) // num_windows):
+def _assert_passes_exact(read, num_windows, first=0, last=None):
+    """positions [first, last) are contiguous and every complete pass has each window once."""
+    last = max(read) + 1 if last is None else last
+    assert sorted(read) == list(range(first, last))  # contiguous, nothing skipped
+    for k in range(first // num_windows, last // num_windows):
         windows = [read[g] for g in range(k * num_windows, (k + 1) * num_windows)]
         assert sorted(windows) == list(range(100, 100 + num_windows)), k
+
+
+@pytest.mark.parametrize("spme", [7, 10, 25])  # S < U, S = U, S > U (not dividing U)
+def test_every_pass_covers_all_windows(monkeypatch, spme):
+    num_windows, ranks, workers, epochs = 10, 2, 3, 7
+    read = _run(monkeypatch, ranks, workers, spme, num_windows, epochs)
+    assert len(read) == epochs * (spme // ranks) * ranks
+    _assert_passes_exact(read, num_windows)
     # passes are shuffled differently
     assert [read[g] for g in range(10)] != [read[g] for g in range(10, 20)]
 
 
-def test_persistent_equals_non_persistent_and_restart(monkeypatch):
-    args = (2, 3, 7, 10, 6)
-    ref = _run(monkeypatch, *args, persistent=False)
-    assert _run(monkeypatch, *args, persistent=True) == ref
-    # resume at mini-epoch 4 in a new process: same positions and windows
-    resumed = _run(monkeypatch, *args, persistent=True, start=4)
+def test_restart_and_seed(monkeypatch):
+    args = (2, 3, 7, 10)
+    ref = _run(monkeypatch, *args, epochs=6)
+    # resume after 4 mini-epochs (positions consumed: 4 * 6) in a new process: same windows
+    resumed = _run(monkeypatch, *args, epochs=2, position=4 * 6)
     assert resumed == {g: w for g, w in ref.items() if g >= 4 * 6}
     # a different seed gives a different order
-    assert _run(monkeypatch, *args, persistent=False, seed=8) != ref
+    assert _run(monkeypatch, *args, epochs=6, seed=8) != ref
+
+
+@pytest.mark.parametrize("ranks_after", [1, 4, 5])
+def test_resume_at_other_world_size(monkeypatch, ranks_after):
+    """Positions consumed so far, not steps, define where a resumed run continues: the passes stay
+    exact when the number of ranks (and with it the positions per mini-epoch) changes."""
+    num_windows, workers = 10, 2
+    before = _run(monkeypatch, 2, workers, 7, num_windows, epochs=5)  # 5 * (3 * 2) = 30 positions
+    consumed = len(before)
+    after = _run(monkeypatch, ranks_after, workers, 20, num_windows, epochs=4, position=consumed)
+    assert min(after) == consumed
+    assert not set(before) & set(after)
+    _assert_passes_exact(before | after, num_windows)
+
+
+def test_forecast_steps_must_be_constant():
+    """the number of unique windows depends on the max forecast steps (see _calc_baseperms)"""
+    s = object.__new__(MultiStreamDataSampler)
+    for policy, steps, ok in [
+        ("fixed", [2], True),
+        ("sequential", [1, 2], False),
+        ("fixed", [1, 2], False),
+        ("fixed", [2, 2], True),
+        ("random", [1, 2], True),  # window set from the max, which is constant
+    ]:
+        s.forecast_policy, s.list_num_forecast_steps = policy, np.array(steps, dtype=np.int32)
+        if ok:
+            s.check_constant_forecast_steps()
+        else:
+            with pytest.raises(ValueError, match="constant maximum number of forecast steps"):
+                s.check_constant_forecast_steps()
 
 
 def test_invalid_window_replaced_without_consuming_positions(monkeypatch):
