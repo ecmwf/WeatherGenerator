@@ -246,9 +246,141 @@ def test_derive_width_scale():
         derive_width_scale(_cfg(2.0, ae_local_dim_embed=32), mup)
     # without base_dims the config is the base
     assert derive_width_scale(_cfg(2.0), {}) == 1.0
-    # a set width key without base value
-    with pytest.raises(ValueError, match="no base value"):
-        derive_width_scale(_cfg(2.0), {"base_dims": {"ae_global_dim_embed": 64}})
+    # the width keys are the keys of base_dims: a dim without base value is not scaled
+    only_global = {"base_dims": {"ae_global_dim_embed": 64}}
+    assert derive_width_scale(_cfg(2.0, ae_local_dim_embed=32), only_global) == 2.0
+
+
+def test_width_keys_nested_and_streams():
+    from weathergen.train.optimizer.mup import derive_width_scale, width_keys
+
+    mup = {"base_dims": {"a": 1, "diffusion": {"latent_dim": 2}, "streams": {"*": {"e": {"d": 3}}}}}
+    assert width_keys(mup) == {"a": 1, "diffusion.latent_dim": 2, "streams.*.e.d": 3}
+    cf = _cfg(1.0, diffusion={"latent_dim": 4})
+    mup = {"base_dims": {"ae_global_dim_embed": 64, "diffusion": {"latent_dim": 2}}}
+    with pytest.raises(ValueError, match="common factor"):  # 64 / 64 vs 4 / 2
+        derive_width_scale(cf, mup)
+
+
+def test_canonical_param_name():
+    from weathergen.train.optimizer.mup import canonical_param_name
+
+    assert canonical_param_name("module.encoder.q_cells") == "encoder.q_cells"
+    assert canonical_param_name("encoder.q_cells") == "encoder.q_cells"
+    # "module" inside real components is not a wrapper
+    for name in (
+        "encoder.my_module.weight",
+        "encoder.module_list.0.weight",
+        "encoder.modules.weight",
+        "submodule.weight",
+        "encoder.module.weight",  # only a leading component is a wrapper
+    ):
+        assert canonical_param_name(name) == name
+        assert canonical_param_name(f"module.{name}") == name
+    # a single component is never stripped away
+    assert canonical_param_name("module") == "module"
+
+
+def _fixed_dims(cf):
+    """the shape-affecting keys of cf (outside the width keys) with their values"""
+    from weathergen.train.optimizer.mup import shape_affecting_keys, width_keys
+
+    mup = cf.training_config.optimizer.mup
+    scaled = {k for k in width_keys(mup)}
+    return shape_affecting_keys(cf, DATASET_SIZES, exclude=scaled)
+
+
+def test_width_key_probe_and_fixed_dims():
+    from weathergen.train.optimizer.mup import check_fixed_dims
+
+    cf = _cfg(1.0)
+    found = _fixed_dims(cf)
+    # dimensions that do not scale with the width are found ...
+    assert found["ae_global_mlp_hidden_factor"] == cf.ae_global_mlp_hidden_factor
+    assert found["streams.ERA5.embed.dim_embed"] == cf.streams.ERA5.embed.dim_embed
+    # ... counts of layers, tokens and heads (no parameter changes shape) are not
+    assert not {"ae_global_num_blocks", "fe_num_blocks", "num_register_tokens"} & found.keys()
+    assert not any(k.endswith("num_heads") for k in found)
+    # and neither are the width keys themselves
+    assert "ae_global_dim_embed" not in found
+
+    mup = cf.training_config.optimizer.mup
+    # undeclared: the error names the key
+    with pytest.raises(ValueError, match="ae_global_mlp_hidden_factor=2 changes parameter shapes"):
+        check_fixed_dims(cf, DATASET_SIZES, mup)
+    # declared with the run's values: passes (at another width as well)
+    declared = {"training_config": {"optimizer": {"mup": {"fixed_dims": found}}}}
+    for s in (1.0, 2.0):
+        cf_s = _cfg(s, **declared)
+        assert check_fixed_dims(cf_s, DATASET_SIZES, cf_s.training_config.optimizer.mup) == found
+    # a width overlay that also changes a dim outside base_dims is caught, naming the key
+    cf_bad = _cfg(2.0, **declared, streams={"ERA5": {"embed": {"dim_embed": 2 * 256}}})
+    cf_bad.training_config.optimizer.mup.fixed_dims["streams.ERA5.embed.dim_embed"] = 256
+    with pytest.raises(ValueError, match="streams.ERA5.embed.dim_embed=512 but .* declares 256"):
+        check_fixed_dims(cf_bad, DATASET_SIZES, cf_bad.training_config.optimizer.mup)
+    # unless the key is declared as scaled
+    cf_ok = _cfg(2.0, **declared, streams={"ERA5": {"embed": {"dim_embed": 512}}})
+    base = cf_ok.training_config.optimizer.mup.base_dims
+    base.streams = {"ERA5": {"embed": {"dim_embed": 256}}}
+    del cf_ok.training_config.optimizer.mup.fixed_dims["streams.ERA5.embed.dim_embed"]
+    check_fixed_dims(cf_ok, DATASET_SIZES, cf_ok.training_config.optimizer.mup)
+
+
+def test_probe_does_not_touch_rng_or_config():
+    cf = _cfg(1.0)
+    before = OmegaConf.to_container(cf)
+    torch.manual_seed(3)
+    state = torch.random.get_rng_state()
+    _fixed_dims(cf)
+    assert torch.equal(state, torch.random.get_rng_state())
+    assert OmegaConf.to_container(cf) == before
+
+
+def test_mup_init_keeps_structural_parameters():
+    """Frozen (structural), zero-initialised and finite-class tensors are not re-drawn; learned
+    vectors are."""
+    from weathergen.train.optimizer.mup import ParamInfo, apply_mup_init
+
+    model = torch.nn.Module()
+    pe = torch.arange(12.0).reshape(3, 4)  # e.g. a sinusoidal / geometry derived table
+    model.pe = torch.nn.Parameter(pe.clone(), requires_grad=False)
+    model.pos_embed = torch.nn.Parameter(torch.zeros(1, 3, 4))  # zero init, learnable
+    model.tokens = torch.nn.Parameter(torch.ones(1, 3, 4))  # learned tokens: re-drawn
+    model.fixed_table = torch.nn.Parameter(torch.ones(5))
+    info = {
+        name: ParamInfo(name, tuple(p.shape), cls, (), None, None, 1.0, False, False)
+        for (name, p), cls in zip(
+            model.named_parameters(), ("vector", "vector", "vector", "finite"), strict=True
+        )
+    }
+    before = {n: p.detach().clone() for n, p in model.named_parameters()}
+    counts, actions = apply_mup_init(model, info)
+    after = dict(model.named_parameters())
+    for name in ("pe", "pos_embed", "fixed_table"):
+        assert torch.equal(after[name], before[name]), name
+    assert not torch.equal(after["tokens"], before["tokens"])
+    assert actions == {
+        "pe": ("vector", "kept_frozen"),
+        "pos_embed": ("vector", "kept_zero"),
+        "tokens": ("vector", "normal"),
+        "fixed_table": ("finite", "kept"),
+    }
+
+
+def test_mup_init_real_model_frozen_and_buffers_kept():
+    from weathergen.train.optimizer.mup import apply_mup_init
+
+    cf = _cfg(2.0)
+    infos, model = _infos(cf), _model(cf)
+    frozen = {n: p.detach().clone() for n, p in model.named_parameters() if not p.requires_grad}
+    buffers = {n: b.detach().clone() for n, b in model.named_buffers()}
+    _, actions = apply_mup_init(model, infos)
+    for n, p in model.named_parameters():
+        if n in frozen:
+            assert actions[n][1] in ("kept", "kept_frozen"), n
+            assert torch.equal(p, frozen[n]), n
+    for n, b in model.named_buffers():
+        assert torch.equal(b, buffers[n]), n
 
 
 def test_lr_independent_weight_decay():
@@ -334,7 +466,7 @@ def test_mup_init():
         with torch.no_grad():
             dict(model.named_parameters())[zeroed].zero_()
         before = {n: p.detach().clone() for n, p in model.named_parameters()}
-        counts = apply_mup_init(model, infos, init_std=0.5, vector_init_std=0.02)
+        counts, _ = apply_mup_init(model, infos, init_std=0.5, vector_init_std=0.02)
         assert counts[("hidden", "kept_zero")] == 1
         assert counts[("vector", "normal")] > 0 and counts[("vector", "zero")] > 0  # q_cells, bias
         input_values[s] = _check_mup_init(model, infos, before, {zeroed}, 0.5, 0.02)

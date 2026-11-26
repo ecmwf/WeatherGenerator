@@ -208,16 +208,19 @@ training_config:
     batch_size_scaling: True
     mup:
       # width keys' values at width factor s = 1 (required for mup), e.g.
-      # {ae_global_dim_embed: 2048, ae_local_dim_embed: 1024}; s = value / base value
+      # {ae_global_dim_embed: 2048, ae_local_dim_embed: 1024}; s = value / base value. These are
+      # exactly the config keys scaled with s ("streams: {'*': {<key>: ...}}" for stream keys)
       base_dims: null
+      # every other integer config key that changes a parameter shape (found at startup by a meta
+      # build per key, see check_fixed_dims) must be declared here with its value, as
+      # {"streams.ERA5.embed.dim_embed": 256, ...}; the run fails otherwise
+      fixed_dims: null
       # muP init on fresh runs: hidden/input N(0, init_std^2 / fan_in), output std
       # init_std * sqrt(base fan_in) / fan_in ("scaled") or "zero", vectors N(0, vector_init_std^2),
       # biases zero; all-zero inits, norm and finite parameters keep their init
       init_std: 1.0
       vector_init_std: 0.02
       output_init: "scaled"
-      # config keys scaled together with s; "streams.*.<key>" for stream keys
-      width_keys: ["ae_global_dim_embed", "ae_local_dim_embed", "diffusion.latent_dim"]
     adamw :
       # parameters are scaled by number of DDP workers
       beta1 : 0.975
