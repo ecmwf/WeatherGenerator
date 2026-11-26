@@ -34,8 +34,15 @@ from weathergen.model.model_output import ModelOutput
 from weathergen.model.utils import apply_fct_to_blocks, set_to_eval
 from weathergen.train.collapse_monitor import CollapseMonitor
 from weathergen.train.loss_calculator import LossCalculator
-from weathergen.train.lr_scheduler import LearningRateScheduler
-from weathergen.train.optimizer import build_optimizer
+from weathergen.train.lr_scheduler import LearningRateScheduler, parallel_lr_scale
+from weathergen.train.optimizer import build_optimizer, needs_param_groups
+from weathergen.train.optimizer.mup import (
+    MUP_CLASSES,
+    apply_mup_init,
+    classify_model_params,
+    derive_width_scale,
+    summarize_classes,
+)
 from weathergen.train.target_and_aux_ssl_teacher import EMATeacher
 from weathergen.train.target_and_aux_utils import get_target_aux_calculator
 from weathergen.train.trainer_base import TrainerBase
@@ -53,6 +60,7 @@ from weathergen.train.utils import (
 from weathergen.utils.distributed import is_root
 from weathergen.utils.inference_logger import EXTRA_INFERENCE_WRITERS
 from weathergen.utils.performance import NullThroughputTracker, ThroughputTracker
+from weathergen.utils.scaling import measure_train_step_flops, naive_train_flops_per_sample
 from weathergen.utils.train_logger import (
     ScalarMetricsJSONLWriter,
     TrainLogger,
@@ -145,6 +153,9 @@ class Trainer(TrainerBase):
         self.loss_spike_cfg = None
         self.loss_spike_file = None
         self.loss_spike_history = deque()
+        self.param_infos = None
+        self.flops_per_sample: float | None = None
+        self._measure_flops = False
 
     def get_batch_size_total(self, batch_size_per_gpu) -> int:
         """
@@ -502,6 +513,10 @@ class Trainer(TrainerBase):
             cf.with_fsdp,
         )
 
+        # muP / per-group weight decay: classify parameters by width scaling (meta builds), and
+        # rescale the readout init of a fresh run before EMA / teacher copies are made
+        self._init_param_classification(run_id_contd)
+
         validate_with_ema_cfg = self.validation_cfg.get("validate_with_ema")
         if validate_with_ema_cfg is not None:
             # if the config is specified and enabled not specified, then assume it is to be used
@@ -545,7 +560,16 @@ class Trainer(TrainerBase):
         kappa = self.get_batch_size_total(self.batch_size_per_gpu)
         shared_lr_cfg = self.training_cfg.learning_rate_scheduling
 
-        built = build_optimizer(self.model, self.training_cfg.optimizer, shared_lr_cfg, kappa)
+        built = build_optimizer(
+            self.model,
+            self.training_cfg.optimizer,
+            shared_lr_cfg,
+            kappa,
+            param_infos=self.param_infos,
+            lr_peak_scale=parallel_lr_scale(
+                shared_lr_cfg.parallel_scaling_policy, self.batch_size_per_gpu, cf.world_size
+            ),
+        )
         self.optimizers = built.optimizers
         self.optimizer_names = built.optimizer_names
         self._muon_effective_lr_factor = built.muon_effective_lr_factor
@@ -570,6 +594,11 @@ class Trainer(TrainerBase):
             )
             for optimizer, lr_cfg in zip(self.optimizers, lr_cfgs, strict=True)
         ]
+
+        if is_root():
+            self._log_optimizer_groups(built, lr_steps)
+            self._log_scaling_params()
+        self._measure_flops = bool(cf.train_logging.get("measure_flops", False))
 
         # Restore optimizer momentum buffers when continuing from a checkpoint
         if run_id_contd is not None and self.cf.general.istep != 0:
@@ -629,6 +658,141 @@ class Trainer(TrainerBase):
         # log final model
         self.save_model(self.training_cfg.num_mini_epochs)
 
+    def _init_param_classification(self, run_id_contd):
+        """
+        Classify parameters for muP / weight_decay_exclude_vectors (see optimizer/mup.py) and,
+        for a fresh muP run, apply mup.readout_init to the output-class weights.
+
+        The classification is also used for the scaling/params split; when the optimizer does not
+        need it, a failure is only logged.
+        """
+        optimizer_cfg = self.training_cfg.optimizer
+        required = needs_param_groups(optimizer_cfg)
+        mup_cfg = optimizer_cfg.get("mup", {}) or {}
+        dataset_sizes = (
+            self.dataset.get_sources_size(),
+            self.dataset.get_targets_num_channels(),
+            self.dataset.get_targets_coords_size(),
+        )
+        use_mup = optimizer_cfg.get("parametrization", "sp") == "mup"
+        if use_mup and not mup_cfg.get("base_dims", None) and mup_cfg.get("width_scale") is None:
+            raise ValueError(
+                "parametrization mup needs training_config.optimizer.mup.base_dims (the width "
+                "keys' values at width factor 1) to derive the width factor."
+            )
+        # init_model_and_shard's FSDP path builds on meta and re-initialises via reset_parameters
+        fsdp_init = bool(self.cf.with_ddp and self.cf.with_fsdp)
+        try:
+            self.param_infos = classify_model_params(
+                self.cf, dataset_sizes, mup_cfg, fsdp_init=fsdp_init
+            )
+        except Exception as e:
+            if required:
+                raise
+            logger.warning(f"Parameter width classification failed (only used for logging): {e}")
+            self.param_infos = None
+            return
+
+        if is_root():
+            logger.info(
+                "Parameter classification by width scaling "
+                f"(width factor s={derive_width_scale(self.cf, mup_cfg):.6g}, "
+                f"base_width_scale={mup_cfg.get('base_width_scale', 1.0)}):\n"
+                + summarize_classes(self.param_infos)
+            )
+
+        is_fresh = run_id_contd is None and not self.cf.get("load_chkpt", {}).get("run_id", None)
+        if use_mup and is_fresh:
+            init_mode = mup_cfg.get("init", "mup")
+            readout_mode = mup_cfg.get("readout_init", "mup")
+            counts = apply_mup_init(self.model, self.param_infos, init_mode, readout_mode)
+            if is_root():
+                logger.info(f"muP init={init_mode}, readout_init={readout_mode} (tensors):")
+                for (cls, rule, action), n in sorted(counts.items()):
+                    logger.info(f"  {cls:7s} {rule:16s} {action:14s} {n}")
+
+    def _log_optimizer_groups(self, built, lr_steps: int):
+        """
+        Log once each optimizer group's size, lr multiplier, effective (peak) lr_max, torch wd and
+        the resulting weight decay per step at peak lr (lr_max * wd), with its timescale.
+        """
+        group_meta = getattr(built, "group_meta", None)
+        if group_meta is None:
+            return
+        for name, meta, scheduler in zip(
+            self.optimizer_names, group_meta, self.lr_schedulers, strict=True
+        ):
+            wd = meta["weight_decay"]
+            per_step = scheduler.lr_max_scaled * wd
+            timescale = (
+                f"{1.0 / per_step:.4g} steps = {1.0 / per_step / lr_steps:.3g} of {lr_steps} "
+                "planned steps"
+                if per_step > 0
+                else "inf"
+            )
+            logger.info(
+                f"optimizer group {name}: {meta['num_tensors']} tensors, "
+                f"{meta['num_params']:,d} params, lr_mult={meta['lr_mult']:.6g}, "
+                f"effective lr_max={scheduler.lr_max_scaled:.6g}, torch wd={wd:.6g}, "
+                f"wd per step at peak lr (lambda)={per_step:.6g}, decay timescale 1/lambda="
+                f"{timescale}, classes={meta['classes']}"
+            )
+
+    def _num_global_tokens(self) -> int:
+        cf = self.cf
+        num_cells = 12 * 4**cf.healpix_level
+        return num_cells * cf.ae_local_num_queries + cf.num_register_tokens + cf.num_class_tokens
+
+    def _log_scaling_params(self):
+        """Log once scaling/params: trainable params in total and per width class."""
+        trainable = [p for p in self.model.parameters() if p.requires_grad]
+        self.num_trainable_params = int(sum(p.numel() for p in trainable))
+        metrics = {"scaling/params": self.num_trainable_params}
+        if self.param_infos is not None:
+            for c in MUP_CLASSES:
+                metrics[f"scaling/params_{c}"] = sum(
+                    i.numel for i in self.param_infos.values() if i.cls == c
+                )
+        metrics["scaling/unique_samples"] = self.dataset.unique_time_windows
+        metrics["scaling/global_tokens_per_sample"] = self._num_global_tokens()
+        logger.info(f"scaling: {metrics}")
+        self.train_logger.log_metrics(TRAIN, metrics, step=self.cf.general.istep)
+
+    def _log_step_flops(self, flops: dict):
+        """Log the measured FLOPs of one training step on this rank (one time window)."""
+        self.flops_per_sample = flops["corrected"]
+        naive = naive_train_flops_per_sample(self.num_trainable_params, self._num_global_tokens())
+        metrics = {
+            "scaling/flops_per_sample": flops["corrected"],
+            "scaling/flops_per_sample_measured": flops["measured"],
+            "scaling/flops_per_sample_attn_uncounted": flops["attn_uncounted"],
+            "scaling/flops_per_sample_naive_6NT": naive,
+        }
+        logger.info(
+            f"scaling: FLOPs per training sample (fwd+bwd, one time window x "
+            f"{self.batch_size_per_gpu} views): corrected={flops['corrected']:.4e} = "
+            f"FlopCounterMode {flops['measured']:.4e} + analytic flash/flex attention "
+            f"{flops['attn_uncounted']:.4e} (calls: {flops['attn_calls']}); "
+            f"naive 6*N*T={naive:.4e} (N={self.num_trainable_params:,d}, "
+            f"T={self._num_global_tokens()} global tokens)"
+        )
+        self.train_logger.log_metrics(TRAIN, metrics, step=self.cf.general.istep)
+
+    def _scaling_metrics(self) -> dict[str, float]:
+        """Per metrics-step data/compute accounting (time windows, see sampler)."""
+        unique = self.dataset.unique_time_windows
+        # each rank consumes one time window (batch_size_per_gpu views) per step
+        world_size = self.get_batch_size_total(self.batch_size_per_gpu) // self.batch_size_per_gpu
+        samples_seen = self.cf.general.istep * world_size
+        metrics = {
+            "scaling/unique_samples": unique,
+            "scaling/samples_seen": samples_seen,
+            "scaling/epochs": samples_seen / unique,
+        }
+        if self.flops_per_sample is not None:
+            metrics["scaling/flops_cumulative"] = self.flops_per_sample * samples_seen
+        return metrics
+
     def validate_before_training(self):
         """
         Perform validation before training (eg. to check validation pipeline or data normalization)
@@ -674,6 +838,13 @@ class Trainer(TrainerBase):
 
             batch.to_device(self.device)
 
+            # measure FLOPs of the first training step (forward + loss + backward) on root
+            flop_ctx = None
+            if self._measure_flops and is_root():
+                flop_ctx = measure_train_step_flops(self.model)
+                flop_result = flop_ctx.__enter__()
+            self._measure_flops = False
+
             with torch.autocast(
                 device_type=f"cuda:{cf.local_rank}",
                 dtype=self.mixed_precision_dtype,
@@ -705,6 +876,10 @@ class Trainer(TrainerBase):
             )
             loss_value = self._get_tensor_item(loss.detach())
             if self._maybe_log_loss_spike(loss_value, batch, mini_epoch, bidx):
+                if flop_ctx is not None:
+                    # step skipped: discard the measurement and measure the next step instead
+                    flop_ctx.__exit__(None, None, None)
+                    self._measure_flops = True
                 self._drop_latest_loss_record()
                 for optimizer in self.optimizers:
                     optimizer.zero_grad()
@@ -737,6 +912,10 @@ class Trainer(TrainerBase):
                 optimizer.zero_grad()
 
             self.grad_scaler.scale(loss).backward()
+
+            if flop_ctx is not None:
+                flop_ctx.__exit__(None, None, None)
+                self._log_step_flops(flop_result)
 
             # gradient clipping
             for optimizer in self.optimizers:
@@ -1193,6 +1372,10 @@ class Trainer(TrainerBase):
                     avg_loss=avg_loss,
                     lr=self.lr_schedulers[0].get_lr(),
                 )
+                extra = self._scaling_metrics()
+                if len(self.lr_schedulers) > 1:
+                    extra |= {f"lr/{name}": lr for name, lr in self._current_lrs().items()}
+                self.train_logger.log_metrics(stage, extra, step=self.cf.general.istep)
 
         loss_calculator.loss_hist = []
         loss_calculator.losses_unweighted_hist = []

@@ -101,6 +101,10 @@ load_chkpt: {}
 
 norm_type: "LayerNorm"
 qk_norm_type: null  # if null, defaults to norm_type
+# False: no learnable gain/bias in any LayerNorm/RMSNorm (needed for muP scaling runs)
+norm_affine: True
+# if set: q/k norms without affine, output multiplied by this fixed scale
+qk_norm_scale: null
 
 #####################################
 
@@ -136,6 +140,8 @@ train_logging:
   metrics: 20
   checkpoint: 250
   log_grad_norms: False
+  # measure FLOPs of the first training step (scaling/flops_* metrics, see utils/scaling.py)
+  measure_flops: False
 
 # parameters for data loading
 data_loading :
@@ -184,6 +190,29 @@ training_config:
     grad_clip: 1.0
     weight_decay: 0.1
     log_grad_norms: False
+    # "sp" | "mup" (Tensor Programs V, Table 3, Adam; see train/optimizer/mup.py)
+    parametrization: "sp"
+    # "coupled": torch AdamW (shrink lr*wd) | "independent": per group wd / lr_mult |
+    # "lr_independent": per group wd = weight_decay_per_step / peak lr (needs the key below)
+    weight_decay_mode: "coupled"
+    # per-step shrink at peak lr, only for weight_decay_mode "lr_independent"
+    weight_decay_per_step: null
+    # True: no weight decay on norm params, biases and learned vectors/tokens
+    weight_decay_exclude_vectors: False
+    mup:
+      # width keys' values at width factor s = 1 (required for mup), e.g.
+      # {ae_global_dim_embed: 2048, ae_local_dim_embed: 1024}; s = value / base value
+      base_dims: null
+      # optional explicit s, must match the one derived from base_dims
+      width_scale: null
+      # width factor at which all multipliers are 1 and the init is unchanged
+      base_width_scale: 1.0
+      # init of input/hidden matrices on fresh runs: "mup" (width-independent / ~1/sqrt(fan_in)) | "sp"
+      init: "mup"
+      # "sp" | "mup" (output weights std ~ 1/fan_in) | "zero"
+      readout_init: "mup"
+      # config keys scaled together with s; "streams.*.<key>" for stream keys
+      width_keys: ["ae_global_dim_embed", "ae_local_dim_embed", "diffusion.latent_dim"]
     adamw :
       # parameters are scaled by number of DDP workers
       beta1 : 0.975
