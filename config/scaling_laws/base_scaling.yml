@@ -28,12 +28,11 @@
 # Unique data U: training_config.start_date / end_date (year subsets of 1979-2022). The number of
 #   unique 6h windows is logged as scaling/unique_samples.
 #
-# Epochs e: with data_loading.repeat_data_in_mini_epoch True, set
-#   training_config.samples_per_mini_epoch = U (number of windows) and num_mini_epochs = e, or keep
-#   mini-epochs short and set num_mini_epochs = e * U / samples_per_mini_epoch. The logged
-#   scaling/epochs = samples_seen / unique_samples is the value to fit with. NOTE: every loader
-#   worker and DDP rank draws its slice from its own random permutation, so a "mini-epoch" of U
-#   samples is not an exact pass over the data (repetitions are close to random sampling).
+# Epochs e: data_loading.exact_epochs makes every pass over the U windows read each window exactly
+#   once (shared shuffle across ranks/workers; mini-epochs continue the passes, S need not divide
+#   U). Set num_mini_epochs = e * U / samples_per_mini_epoch (samples_per_mini_epoch in time
+#   windows, rounded down to a multiple of the number of GPUs). The logged
+#   scaling/epochs = samples_seen / unique_samples is the value to fit with.
 
 # heads from head dims (see weathergen.model.utils.resolve_num_heads)
 ae_local_num_heads: null
@@ -55,7 +54,7 @@ train_logging:
   measure_flops: True
 
 data_loading:
-  repeat_data_in_mini_epoch: True
+  exact_epochs: True
 
 training_config:
   optimizer:

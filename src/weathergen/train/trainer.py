@@ -627,6 +627,14 @@ class Trainer(TrainerBase):
                 )
             )
 
+        if self.dataset.exact_epochs:
+            # every mini-epoch is the same number of steps; the sampler maps the global
+            # mini-epoch to its positions in the passes over the data, so it must start there
+            mini_epoch_base = self.cf.general.istep // (
+                len(self.dataset) // self.batch_size_per_gpu
+            )
+            self.dataset.mini_epoch = mini_epoch_base
+
         if is_root():
             config.save(self.cf, None)
             logger.info(config.format_cf(self.cf))

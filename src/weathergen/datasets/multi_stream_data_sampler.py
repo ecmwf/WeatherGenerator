@@ -33,7 +33,7 @@ from weathergen.datasets.utils import (
     get_tokens_lens,
 )
 from weathergen.readers_extra.registry import get_extra_reader
-from weathergen.train.utils import Stage, get_batch_size_from_config
+from weathergen.train.utils import TRAIN, Stage, get_batch_size_from_config
 from weathergen.utils.distributed import is_root
 from weathergen.utils.utils import is_stream_diagnostic, is_stream_forcing
 
@@ -105,6 +105,13 @@ class MultiStreamDataSampler(torch.utils.data.IterableDataset):
         self.world_size = cf.world_size
         self.diffusion_model_conditioning = cf.get("diffusion", {}).get("conditioning", None)
         self.repeat_data = cf.data_loading.get("repeat_data_in_mini_epoch", False)
+        # exact passes over the data (training only), see _iter_exact_epochs
+        self.exact_epochs = bool(cf.data_loading.get("exact_epochs", False)) and stage == TRAIN
+        # __iter__ calls since the last advance(): persistent loader workers keep the mini_epoch
+        # of the dataset copy they were created with, so the global mini-epoch of a pass is
+        # mini_epoch + _passes_since_advance (advance() is only called on the main-process copy)
+        self._passes_since_advance = 0
+        self._pass_cache: dict[int, np.typing.NDArray] = {}
 
         # initialise healpix
         self.healpix_level = cf.healpix_level
@@ -194,6 +201,14 @@ class MultiStreamDataSampler(torch.utils.data.IterableDataset):
             "There is an insufficient date range to \
 accomodate any number of samples or forecast steps"
         )
+
+        if self.exact_epochs:
+            # samples_per_mini_epoch counts time windows (global); each rank reads an equal share
+            # and every window yields batch_size samples; no capping, repetition comes from
+            # crossing passes (see _iter_exact_epochs)
+            self.len = (self.samples_per_mini_epoch // self.world_size) * self.batch_size
+            assert self.len > 0, "samples_per_mini_epoch must be >= world_size with exact_epochs"
+            return
 
         # choose correct num samples
         if not self.repeat_data and self.samples_per_mini_epoch:
@@ -348,8 +363,14 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
         if self.shuffle:
             perms = self.rng.permutation(perms)
 
-        len_dt = len(self) // self.batch_size
+        fs = self._draw_forecast_steps(fsm, len(self) // self.batch_size)
 
+        # reset tokenizer RNG
+        self.tokenizer.reset_rng(self.rng)
+        return (perms, fs)
+
+    def _draw_forecast_steps(self, fsm: int, len_dt: int) -> np.typing.NDArray:
+        """Number of forecast steps for each of len_dt batches (uses self.rng)."""
         if self.forecast_policy is None:
             fs = np.zeros(len_dt, dtype=np.int64)
 
@@ -365,16 +386,14 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
             )
         else:
             raise ValueError(f"Unknown forecast policy {self.forecast_policy}")
+        return fs
 
-        # reset tokenizer RNG
-        self.tokenizer.reset_rng(self.rng)
-        return (perms, fs)
-
-    def _get_fsm(self) -> int:
-        """Obtain maximum number of forecast steps for current mini epoch."""
+    def _get_fsm(self, mini_epoch: int | None = None) -> int:
+        """Obtain maximum number of forecast steps for (the current) mini epoch."""
+        mini_epoch = self.mini_epoch if mini_epoch is None else mini_epoch
         # fixed number of forecast steps for this run
         if self.forecast_policy != "random":
-            idx = min(self.mini_epoch, len(self.list_num_forecast_steps) - 1)
+            idx = min(mini_epoch, len(self.list_num_forecast_steps) - 1)
             fsm = self.list_num_forecast_steps[idx]
         else:
             fsm = self.list_num_forecast_steps.max()
@@ -388,6 +407,7 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
         Advance mini_epoch (this is applied to the template for the worker processes)
         """
         self.mini_epoch += 1
+        self._passes_since_advance = 0
 
     def get_sources_size(self):
         return [
@@ -885,6 +905,10 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
         Return :
             batch of data
         """
+        if self.exact_epochs:
+            yield from self._iter_exact_epochs()
+            return
+
         iter_start, iter_end = self.worker_workset()
         logger.info(f"iter_start={iter_start}, iter_end={iter_end}, len={self.len}")
 
@@ -921,6 +945,76 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
                     break
 
             yield batch
+
+    def _windows_of_pass(self, k: int, windows: np.typing.NDArray) -> np.typing.NDArray:
+        """Shuffled windows of pass k over the data, identical on every rank and worker."""
+        if k not in self._pass_cache:
+            seed = np.random.SeedSequence([int(self.data_loader_rng_seed), k, 0x6578616374])
+            self._pass_cache = {key: val for key, val in self._pass_cache.items() if key >= k - 1}
+            self._pass_cache[k] = np.random.default_rng(seed).permutation(windows)
+        return self._pass_cache[k]
+
+    def exact_epoch_positions(self, mini_epoch: int, worker_id: int, num_workers: int):
+        """
+        Global positions g read by this rank/worker in mini_epoch; position g is window
+        g % U of pass g // U. Every mini-epoch consumes the next per_epoch positions, split into
+        equal contiguous shares per rank and near-equal shares per worker.
+        """
+        n_rank = self.len // self.batch_size
+        per_epoch = n_rank * self.world_size
+        lo = self.rank * n_rank + (worker_id * n_rank) // num_workers
+        hi = self.rank * n_rank + ((worker_id + 1) * n_rank) // num_workers
+        return range(mini_epoch * per_epoch + lo, mini_epoch * per_epoch + hi)
+
+    def _iter_exact_epochs(self):
+        """
+        Exact passes over the data: global positions 0, 1, 2, ... (consecutive over mini-epochs)
+        are mapped to windows by a per-pass shuffle shared by all ranks and workers, so each
+        pass of U positions reads every window exactly once. Masking and forecast steps keep the
+        per-worker rng. An invalid (empty/NaN) window is replaced by a random window, without
+        consuming other positions, so that all ranks keep the same number of batches.
+        """
+        mini_epoch = self.mini_epoch + self._passes_since_advance
+        self._passes_since_advance += 1
+
+        self.rng = self._reset_rng()
+        fsm = self._get_fsm(mini_epoch)
+        windows = self._calc_baseperms(fsm)
+        self.unique_time_windows = len(windows)
+
+        worker_info = torch.utils.data.get_worker_info()
+        worker_id, num_workers = (0, 1)
+        if worker_info is not None:
+            worker_id, num_workers = worker_info.id, worker_info.num_workers
+        positions = self.exact_epoch_positions(mini_epoch, worker_id, num_workers)
+        fs = self._draw_forecast_steps(fsm, len(positions))
+        self.tokenizer.reset_rng(self.rng)
+        logger.info(
+            f"exact epochs: mini_epoch={mini_epoch} rank={self.rank} worker={worker_id} "
+            f"positions=[{positions.start},{positions.stop}) windows={len(windows)}"
+        )
+
+        mode = self.mode_cfg.get("training_mode")
+        num_replaced = 0
+        for g, num_forecast_steps in zip(positions, fs, strict=True):
+            k, i = divmod(g, len(windows))
+            idx = self._windows_of_pass(k, windows)[i]
+            while True:
+                batch = self._get_batch(idx, num_forecast_steps)
+                not_valid = batch.sources_empty() or batch.is_nan()
+                not_valid = not_valid or (batch.targets_empty() if "masking" in mode else False)
+                if not not_valid:
+                    break
+                logger.warning(f"Replacing empty/invalid window idx={idx} by a random one.")
+                num_replaced += 1
+                idx = self.rng.choice(windows)
+            yield batch
+
+        if num_replaced > 0:
+            logger.warning(
+                f"exact epochs: replaced {num_replaced} invalid windows in mini_epoch "
+                f"{mini_epoch} (rank {self.rank}, worker {worker_id})"
+            )
 
     def __len__(self):
         return self.len

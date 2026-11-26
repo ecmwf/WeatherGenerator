@@ -149,6 +149,10 @@ data_loading :
   num_workers: 12
   rng_seed: ???
   repeat_data_in_mini_epoch : False
+  # training only: exact passes over the data (each pass reads every time window once across
+  # ranks/workers, consecutive mini-epochs continue the passes); samples_per_mini_epoch then
+  # counts time windows and repeat_data_in_mini_epoch is ignored
+  exact_epochs: False
 
   # pin GPU memory for faster transfer; it is possible that enabling memory_pinning with 
   # FSDP2 + DINOv2 can cause the job to hang and trigger a PyTorch timeout error.
