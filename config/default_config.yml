@@ -215,6 +215,8 @@ training_config:
       init: "mup"
       # "sp" | "mup" (output weights std ~ 1/fan_in) | "zero"
       readout_init: "mup"
+      # regexes of parameter names whose non-rescalable init is width-independent (logged)
+      init_allowlist: []
       # config keys scaled together with s; "streams.*.<key>" for stream keys
       width_keys: ["ae_global_dim_embed", "ae_local_dim_embed", "diffusion.latent_dim"]
     adamw :

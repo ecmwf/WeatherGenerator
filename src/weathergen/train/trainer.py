@@ -713,7 +713,15 @@ class Trainer(TrainerBase):
         if use_mup and is_fresh:
             init_mode = mup_cfg.get("init", "mup")
             readout_mode = mup_cfg.get("readout_init", "mup")
-            counts = apply_mup_init(self.model, self.param_infos, init_mode, readout_mode)
+            if self.cf.ae_local_queries_per_cell and init_mode == "mup":
+                raise NotImplementedError(
+                    "muP init with ae_local_queries_per_cell would rescale the cell metadata "
+                    "stored in q_cells"
+                )
+            allowlist = tuple(mup_cfg.get("init_allowlist", None) or ())
+            counts = apply_mup_init(
+                self.model, self.param_infos, init_mode, readout_mode, allowlist
+            )
             if is_root():
                 logger.info(f"muP init={init_mode}, readout_init={readout_mode} (tensors):")
                 for (cls, rule, action), n in sorted(counts.items()):

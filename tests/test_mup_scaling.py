@@ -315,13 +315,17 @@ def _std_ratio_ok(a, b, expected, tol=0.15):
 
 
 def test_mup_init():
-    from weathergen.train.optimizer.mup import apply_mup_init, mup_init_factor
+    from weathergen.train.optimizer.mup import MUP_INIT_CLASSES, apply_mup_init, mup_init_factor
 
-    # init rules are recorded from the model code
+    # inits are recorded from the model code; with mup the forecast engine has the standard
+    # Linear init, with sp N(0, 0.001)
     infos1 = _infos(_cfg(1.0))
     fe = [i for n, i in infos1.items() if n.startswith("forecast_engine") and i.cls == "hidden"]
-    assert fe and all(i.init_rule == ("normal_", None) for i in fe)  # fixed std 0.001
-    assert any(i.init_rule == ("kaiming_uniform_", "fan_in") for i in infos1.values())
+    assert fe and all(i.init_fn == "kaiming_uniform_" for i in fe)
+    sp_infos = _infos(_cfg(1.0, training_config={"optimizer": {"parametrization": "sp"}}))
+    assert all(sp_infos[i.name].init_fn == "normal_" for i in fe)
+    assert infos1["encoder.q_cells"].init_fn == "uniform_div_"
+    assert all(i.init_fn is not None for i in infos1.values())
 
     # bit-identical to sp at the base width
     model1 = _model(_cfg(1.0))
@@ -331,32 +335,55 @@ def test_mup_init():
     for name, p in model1.named_parameters():
         assert torch.equal(p, ref1[name]), name
 
-    # 2x width: applied factor per parameter, and std vs the base model follows the class rule
+    # 2x width: the factor is applied to every parameter, and the init scale relative to the base
+    # model follows the class rule (analytically for all, empirically for large tensors)
     cf2 = _cfg(2.0)
     infos2 = _infos(cf2)
     model2 = _model(cf2)
     before2 = {n: p.detach().clone() for n, p in model2.named_parameters()}
     counts = apply_mup_init(model2, infos2, "mup", "mup")
-    assert counts[("hidden", "normal_", "rescaled")] == len(fe)
-    expected = {"input": 1.0, "hidden": math.sqrt(0.5), "output": 0.5}
+    assert counts[("vector", "uniform_div_", "rescaled")] == 1  # q_cells
+    assert counts[("vector", "uniform_", "rescaled")] > 0  # Linear biases
     checked = Counter()
     for name, p in model2.named_parameters():
-        info = infos2[name]
+        info, info1 = infos2[name], infos1[name]
         factor = mup_init_factor(info)
         torch.testing.assert_close(p.detach(), before2[name] * (factor or 1.0))
-        if info.cls not in expected or factor is None:
+        if info.cls not in MUP_INIT_CLASSES or not info.init_scale:
             continue
-        p1 = ref1[name]
-        if p.numel() < 256 or float(p1.float().std()) == 0.0:
-            continue
-        assert _std_ratio_ok(p.detach(), p1, expected[info.cls]), (name, info.init_rule)
+        expected = {
+            "input": 1.0,
+            "vector": 1.0,
+            "hidden": math.sqrt(info1.fan_in / info.fan_in) if info.fan_in else None,
+            "output": info1.fan_in / info.fan_in if info.fan_in else None,
+        }[info.cls]
+        assert info.init_scale * factor / info1.init_scale == pytest.approx(expected), name
         checked[info.cls] += 1
-    assert checked["input"] > 0 and checked["hidden"] > 0 and checked["output"] > 0
+        p1 = ref1[name]
+        if p.numel() >= 256 and float(p1.float().std()) > 0.0:
+            assert _std_ratio_ok(p.detach(), p1, expected), (name, info.init_fn)
+    assert all(checked[c] > 0 for c in MUP_INIT_CLASSES)
 
-    # init "sp" leaves input/hidden alone
+    # init "sp" leaves everything alone
     model2 = _model(cf2)
     counts = apply_mup_init(model2, infos2, "sp", "sp")
     assert sum(counts.values()) == 0
+
+
+def test_mup_init_guard():
+    import dataclasses
+
+    from weathergen.train.optimizer.mup import apply_mup_init
+
+    cf2 = _cfg(2.0)
+    infos = _infos(cf2)
+    infos["encoder.q_cells"] = dataclasses.replace(
+        infos["encoder.q_cells"], init_fn=None, init_scale=None, init_scale_base=None
+    )
+    with pytest.raises(ValueError, match="encoder.q_cells"):
+        apply_mup_init(_model(cf2), infos)
+    counts = apply_mup_init(_model(cf2), infos, allowlist=(r"^encoder\.q_cells$",))
+    assert counts[("vector", "unknown", "allowlisted")] == 1
 
 
 def test_attention_flop_counter(monkeypatch):

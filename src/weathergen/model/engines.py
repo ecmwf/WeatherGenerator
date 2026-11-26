@@ -794,7 +794,15 @@ class ForecastingEngine(ForecastEngineBase):
         )
 
     def reset_parameters(self):
-        """All Linear layers of the blocks N(0, 0.001)."""
+        """
+        sp: all Linear layers of the blocks N(0, 0.001). With parametrization mup the blocks keep
+        their own (standard) init, so that they are ordinary hidden layers.
+        """
+        parametrization = OmegaConf.select(
+            self.cf, "training_config.optimizer.parametrization", default="sp"
+        )
+        if parametrization == "mup":
+            return
 
         def init_weights_final(m):
             if isinstance(m, torch.nn.Linear):
