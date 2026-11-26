@@ -52,6 +52,21 @@ def _attn_fwd_flops(n_q_times_n_k: int, num_heads: int, d_qk: int, d_v: int) -> 
     return 2 * n_q_times_n_k * num_heads * (d_qk + d_v)
 
 
+def _attention_module_types():
+    """(flex attention module types, flash attention module types), see AttentionFlopCounter."""
+    # local import: weathergen.model.attention imports flash_attn
+    from weathergen.model import attention as att
+
+    flex = (att.MultiSelfAttentionHeadVarlenFlex, att.MultiSelfAttentionHeadLocal)
+    flash = (
+        att.MultiSelfAttentionHeadVarlen,
+        att.MultiCrossAttentionHeadVarlen,
+        att.MultiCrossAttentionHeadVarlenSlicedQ,
+        att.MultiSelfAttentionHead,
+    )
+    return flex, flash
+
+
 class AttentionFlopCounter:
     """
     Counts forward FLOPs of attention kernels that FlopCounterMode does not see, by temporarily
@@ -71,6 +86,7 @@ class AttentionFlopCounter:
         self.fwd_flops_grad = 0  # calls made with grad enabled outside backward (have a backward)
         self.fwd_flops_recompute = 0  # activation-checkpoint recomputation inside backward
         self.num_calls = Counter()
+        self.num_counted_modules = 0  # attention modules whose calls are counted here
         self._restore = []
 
     def _add(self, flops: int, kind: str):
@@ -112,6 +128,8 @@ class AttentionFlopCounter:
         self._restore.append(lambda: setattr(att_mod, "flash_attn_func", orig_func))
         self._restore.append(lambda: setattr(att_mod, "flash_attn_varlen_func", orig_varlen))
 
+        flex_types, flash_types = _attention_module_types()
+        num_flex = 0
         for module in self.model.modules():
             for attr in ("flex_attention", "compiled_flex_attention"):
                 fn = module.__dict__.get(attr, None)
@@ -119,6 +137,18 @@ class AttentionFlopCounter:
                     continue
                 block_mask = getattr(module, "block_mask", None)
                 self._wrap_flex(module, attr, fn, block_mask)
+                num_flex += 1
+        # every flex attention module must have been found (a renamed attribute would otherwise
+        # silently drop its FLOPs)
+        num_flex_modules = sum(isinstance(m, flex_types) for m in self.model.modules())
+        assert num_flex == num_flex_modules, (
+            f"wrapped {num_flex} flex attention functions but the model has {num_flex_modules} "
+            f"flex attention modules ({[t.__name__ for t in flex_types]})"
+        )
+        # modules whose calls are counted here (flash functions are patched globally)
+        self.num_counted_modules = num_flex_modules + sum(
+            isinstance(m, flash_types) for m in self.model.modules()
+        )
         return self
 
     def _wrap_flex(self, module, attr, fn, block_mask):
@@ -127,8 +157,11 @@ class AttentionFlopCounter:
             b, h, n_q, d_qk = q.shape
             density = 1.0
             mask = kwargs.get("block_mask", block_mask)
-            if mask is not None and hasattr(mask, "sparsity"):
-                density = 1.0 - float(mask.sparsity()) / 100.0
+            if mask is not None:
+                # BlockMask.sparsity(): percentage (0-100) of the blocks that are not computed
+                sparsity = float(mask.sparsity())
+                assert 0.0 <= sparsity <= 100.0, f"unexpected BlockMask.sparsity() {sparsity}"
+                density = 1.0 - sparsity / 100.0
             flops = _attn_fwd_flops(b * n_q * k.shape[2], h, d_qk, v.shape[-1]) * density
             self._add(int(flops), "flex")
             return fn(q, k, v, *args, **kwargs)
@@ -163,3 +196,8 @@ def measure_train_step_flops(model: torch.nn.Module):
     result["attn_uncounted"] = float(attn.train_flops)
     result["corrected"] = result["measured"] + result["attn_uncounted"]
     result["attn_calls"] = dict(attn.num_calls)
+    # a model with flash/flex attention modules must have had calls counted
+    assert attn.num_counted_modules == 0 or sum(attn.num_calls.values()) > 0, (
+        f"{attn.num_counted_modules} flash/flex attention modules but no attention call was "
+        "counted: the FLOP counter does not see them"
+    )

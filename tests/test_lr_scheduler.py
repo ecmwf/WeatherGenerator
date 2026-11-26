@@ -66,3 +66,23 @@ def test_muon_momentum_stays_as_configured_after_warmup():
     optimizer = torch.optim.Muon([torch.nn.Parameter(torch.zeros(4, 4))], lr=1e-6, momentum=0.95)
     _run_past_warmup(optimizer, _lr_cfg())
     assert optimizer.param_groups[0]["momentum"] == 0.95
+
+
+def test_rewritten_schedule_is_logged(caplog):
+    # warmup + cooldown leave less than 20% of the steps for the decay: schedule is rewritten
+    lr_cfg = _lr_cfg(num_steps_warmup=50, num_steps_cooldown=40)
+    with caplog.at_level("WARNING", logger="weathergen.train.lr_scheduler"):
+        scheduler = LearningRateScheduler(_adamw(), 1, 1, 0, 100, lr_cfg)
+    assert (scheduler.n_steps_warmup, scheduler.n_steps_decay, scheduler.n_steps_cooldown) == (
+        10,
+        85,
+        5,
+    )
+    message = "\n".join(r.getMessage() for r in caplog.records)
+    assert "50/10/40" in message and "10/85/5" in message
+
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="weathergen.train.lr_scheduler"):
+        scheduler = LearningRateScheduler(_adamw(), 1, 1, 0, 1000, _lr_cfg())
+    assert scheduler.n_steps_warmup == NUM_STEPS_WARMUP  # configured values kept
+    assert not [r for r in caplog.records if "rewritten" in r.getMessage()]

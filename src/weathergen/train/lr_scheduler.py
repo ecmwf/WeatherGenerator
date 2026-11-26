@@ -66,19 +66,18 @@ class LearningRateScheduler:
             logger.debug(f"steps_decay={self.n_steps_decay} lr_steps={lr_steps}")
         # ensure that steps_decay has a reasonable value
         if self.n_steps_decay < int(0.2 * lr_steps):
+            configured = (self.n_steps_warmup, self.n_steps_decay, self.n_steps_cooldown)
             self.n_steps_warmup = int(0.1 * lr_steps)
             self.n_steps_cooldown = int(0.05 * lr_steps)
             self.n_steps_decay = lr_steps - self.n_steps_warmup - self.n_steps_cooldown
-            s = (
-                "cf.lr_steps_warmup and cf.lr_steps_cooldown",
-                f" were larger than cf.lr_steps={lr_steps}",
-            )
-            s += (f". The value have been adjusted to lr_steps_warmup={self.n_steps_warmup} and ",)
-            s += (
-                f" lr_steps_cooldown={self.n_steps_cooldown} so steps_decay={self.n_steps_decay}.",
-            )
             if is_root():
-                logger.warning(s)
+                logger.warning(
+                    "Learning rate schedule rewritten: the configured warmup/decay/cooldown "
+                    f"steps {configured[0]}/{configured[1]}/{configured[2]} leave less than 20% "
+                    f"of the lr_steps={lr_steps} for the decay. Using "
+                    f"{self.n_steps_warmup}/{self.n_steps_decay}/{self.n_steps_cooldown} "
+                    "(10% warmup, 5% cooldown) instead."
+                )
 
         assert lr_cfg.lr_final_decay >= lr_cfg.lr_final
 
