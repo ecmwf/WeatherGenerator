@@ -19,14 +19,19 @@ from weathergen.utils.distributed import is_root
 logger = logging.getLogger(__name__)
 
 
-def _adamw_betas_eps(optimizer_cfg, kappa: float) -> dict:
+def _adamw_betas_eps(optimizer_cfg, kappa: float | None) -> dict:
     """
     DDP-scaled adamw betas/eps, shared by AdamW and Muon (muon falls back to adamw for
-    non-2D parameters).
+    non-2D parameters). kappa None: no batch-size scaling, betas/eps as configured.
 
     https://www.cs.princeton.edu/~smalladi/blog/2024/01/22/SDEs-ScalingRules/
     aiming for beta1=0.9 and beta2=0.95 following the MAE paper https://arxiv.org/pdf/2111.06377
     """
+    if kappa is None:
+        return {
+            "betas": (optimizer_cfg.adamw.beta1, optimizer_cfg.adamw.beta2),
+            "eps": optimizer_cfg.adamw.get("eps", 2e-08),
+        }
     # aiming for beta1 = 0.9 at one node, ie kappa=B=4
     beta1 = max(0.5, 1.0 - kappa * (1.0 - optimizer_cfg.adamw.beta1))
     # aiming for beta2 = 0.95 at one node, ie B=4
@@ -140,20 +145,21 @@ class GroupedAdamW:
     """
     One torch.optim.AdamW per (lr multiplier, weight decay) group, for muP and/or per-group
     weight decay. Each group's lr config is the shared one rescaled by its multiplier
-    (_scale_lr_cfg), so the scheduler (which applies kappa) keeps the schedule shape and only the
-    peak differs. kappa-scaled betas/eps are the same as for AdamW.
+    (_scale_lr_cfg), so the scheduler (which applies the batch-size scale) keeps the schedule shape
+    and only the peak differs. kappa-scaled betas/eps are the same as for AdamW.
 
-    infos: canonical parameter name -> mup.ParamInfo (see mup.classify_model_params).
+    infos: canonical parameter name -> mup.ParamInfo (see mup.setup_mup), None without muP: all lr
+    multipliers are then 1.
 
     weight_decay_mode (torch AdamW shrinks a weight by lr_t * wd per step):
       coupled:        wd = weight_decay for every group
-      independent:    wd = weight_decay / lr_mult, so lr * wd is the same for all groups/widths
-                      (but still proportional to lr_max and kappa)
       lr_independent: wd = weight_decay_per_step / peak_lr of the group, where
                       peak_lr = lr_peak_scale * lr_max * lr_mult as the scheduler applies it; the
                       shrink per step is weight_decay_per_step * lr_t / peak_lr for every group,
                       width and lr_max (Wang & Aitchison 2024, Kosson et al. 2025).
-    lr_peak_scale: the scheduler's parallel lr scale (lr_scheduler.parallel_lr_scale).
+    weight_decay_exclude: wd = 0 for these kinds of parameters: "norm" (owned by a norm module),
+      "bias" (name ends with bias), "vector" (muP vector class, needs infos).
+    lr_peak_scale: the scheduler's lr scale (the trainer's lr_scale).
     """
 
     def __init__(
@@ -161,11 +167,11 @@ class GroupedAdamW:
         model,
         optimizer_cfg,
         shared_lr_cfg,
-        kappa: float,
-        infos: dict,
+        kappa: float | None,
+        infos: dict | None,
         lr_peak_scale: float | None = None,
     ):
-        from weathergen.train.optimizer.mup import lookup_infos
+        from weathergen.train.optimizer.mup import canonical_param_name, norm_types
 
         base_wd = float(optimizer_cfg.weight_decay)
         wd_mode = optimizer_cfg.get("weight_decay_mode", "coupled")
@@ -173,17 +179,24 @@ class GroupedAdamW:
             wd_per_step = optimizer_cfg.get("weight_decay_per_step", None)
             assert wd_per_step is not None, "lr_independent needs weight_decay_per_step"
             assert lr_peak_scale is not None, "lr_independent needs lr_peak_scale"
-        exclude_vectors = bool(optimizer_cfg.get("weight_decay_exclude_vectors", False))
-        use_mup = optimizer_cfg.get("parametrization", "sp") == "mup"
+        exclude = set(optimizer_cfg.get("weight_decay_exclude", None) or [])
+        norm_ids = {
+            id(p)
+            for m in model.modules()
+            if isinstance(m, norm_types())
+            for p in m.parameters(recurse=False)
+        }
 
         groups: dict[tuple[float, float], list] = {}
-        for p, info in lookup_infos(model, infos):
-            lr_mult = info.lr_mult if use_mup else 1.0
-            if exclude_vectors and (info.cls == "vector" or info.is_norm or info.is_bias):
+        for name, p in model.named_parameters():
+            info = None if infos is None else infos[canonical_param_name(name)]
+            lr_mult = 1.0 if info is None else info.lr_mult
+            if (
+                ("norm" in exclude and id(p) in norm_ids)
+                or ("bias" in exclude and name.endswith("bias"))
+                or ("vector" in exclude and info.cls == "vector")
+            ):
                 wd = 0.0
-            elif wd_mode == "independent":
-                # torch AdamW shrinks by lr * wd per step, keep lr * wd equal across groups/widths
-                wd = base_wd / lr_mult
             elif wd_mode == "lr_independent":
                 # same expression as the group's lr_cfg.lr_max (_scale_lr_cfg) times the
                 # scheduler's scale, so that peak_lr * wd == weight_decay_per_step
@@ -224,7 +237,7 @@ class GroupedAdamW:
                     "lr_mult": lr_mult,
                     "weight_decay": wd,
                     "num_tensors": len(members),
-                    "num_params": sum(info.numel for _, info in members),
-                    "classes": dict(Counter(info.cls for _, info in members)),
+                    "num_params": sum(p.numel() for p, _ in members),
+                    "classes": dict(Counter(i.cls for _, i in members if i is not None)),
                 }
             )

@@ -60,11 +60,7 @@ def _cfg(s: float = 1.0, **overrides):
         "training_config": {
             "optimizer": {
                 "parametrization": "mup",
-                "weight_decay_mode": "independent",
-                "mup": {
-                    "base_dims": {"ae_global_dim_embed": 64, "ae_local_dim_embed": 32},
-                    "base_width_scale": 1.0,
-                },
+                "mup": {"base_dims": {"ae_global_dim_embed": 64, "ae_local_dim_embed": 32}},
             }
         },
     }
@@ -125,9 +121,6 @@ def test_sp_path_unchanged():
     assert group["betas"] == (1.0 - KAPPA * (1.0 - 0.975), max(0.9, 1.0 - KAPPA * (1.0 - 0.9875)))
     assert group["eps"] == pytest.approx(2e-08 / 2.0)
     assert group["fused"] is True
-    # sp + independent wd is identical too (all lr multipliers are 1)
-    opt_cfg.weight_decay_mode = "independent"
-    assert type(build_optimizer(model, opt_cfg, lr_cfg, KAPPA)) is AdamW
 
 
 def test_muon_mup_not_implemented():
@@ -184,17 +177,9 @@ def test_classification_at_2x():
             assert i2.lr_mult == 1.0, name
 
 
-def _wd_lr_products(built):
-    return [
-        lr_cfg.lr_max * opt.param_groups[0]["weight_decay"]
-        for opt, lr_cfg in zip(built.optimizers, built.lr_cfgs, strict=True)
-    ]
-
-
-def test_grouped_adamw_and_independent_wd():
-    products = []
-    for s in (1.0, 2.0):
-        cf = _cfg(s)
+def test_grouped_adamw_groups():
+    for s_ in (1.0, 2.0):
+        cf = _cfg(s_)
         model = _model(cf)
         built = _build(model, cf, _infos(cf))
         assert type(built) is GroupedAdamW
@@ -206,12 +191,8 @@ def test_grouped_adamw_and_independent_wd():
         lr_max = cf.training_config.learning_rate_scheduling.lr_max
         for meta, lr_cfg in zip(built.group_meta, built.lr_cfgs, strict=True):
             assert lr_cfg.lr_max == pytest.approx(lr_max * meta["lr_mult"])
-        if s == 2.0:
+        if s_ == 2.0:
             assert sorted({m["lr_mult"] for m in built.group_meta}) == [0.5, 1.0]
-        products += _wd_lr_products(built)
-    # lr * wd equal across groups and widths
-    wd = 0.1
-    assert products == pytest.approx([lr_max * wd] * len(products))
 
 
 def test_coupled_wd_mup_lrs():
@@ -221,7 +202,9 @@ def test_coupled_wd_mup_lrs():
 
 
 def test_exclude_vectors_norm_and_bias_wd_zero():
-    cf = _cfg(2.0, training_config={"optimizer": {"weight_decay_exclude_vectors": True}})
+    cf = _cfg(
+        2.0, training_config={"optimizer": {"weight_decay_exclude": ["norm", "bias", "vector"]}}
+    )
     infos = _infos(cf)
     assert any(i.is_norm for i in infos.values())  # norm_affine default True: norms have gains
     model = _model(cf)
@@ -261,10 +244,8 @@ def test_derive_width_scale():
     # width dims not scaled together
     with pytest.raises(ValueError, match="common factor"):
         derive_width_scale(_cfg(2.0, ae_local_dim_embed=32), mup)
-    # explicit width_scale must match
-    assert derive_width_scale(_cfg(2.0), OmegaConf.merge(mup, {"width_scale": 2.0})) == 2.0
-    with pytest.raises(ValueError, match="does not match"):
-        derive_width_scale(_cfg(2.0), OmegaConf.merge(mup, {"width_scale": 1.0}))
+    # without base_dims the config is the base
+    assert derive_width_scale(_cfg(2.0), {}) == 1.0
     # a set width key without base value
     with pytest.raises(ValueError, match="no base value"):
         derive_width_scale(_cfg(2.0), {"base_dims": {"ae_global_dim_embed": 64}})
@@ -284,7 +265,7 @@ def test_lr_independent_weight_decay():
                     "optimizer": {
                         "weight_decay_mode": "lr_independent",
                         "weight_decay_per_step": per_step,
-                        "weight_decay_exclude_vectors": True,
+                        "weight_decay_exclude": ["norm", "bias", "vector"],
                     },
                 },
             )
@@ -374,6 +355,83 @@ def test_mup_init():
         assert torch.equal(p, q), name
         if infos[name].cls == "output":
             assert not p.any(), name
+
+
+def _sp_model():
+    return torch.nn.Sequential(
+        torch.nn.Linear(8, 16), torch.nn.LayerNorm(16), torch.nn.Linear(16, 4)
+    )
+
+
+def _sp_cfg(**optimizer):
+    cf = OmegaConf.load(CONFIG_DIR / "default_config.yml")
+    return OmegaConf.merge(cf.training_config, {"optimizer": optimizer})
+
+
+def _wd_by_name(built, model):
+    wd_of = {
+        id(p): opt.param_groups[0]["weight_decay"]
+        for opt in built.optimizers
+        for p in opt.param_groups[0]["params"]
+    }
+    return {name: wd_of[id(p)] for name, p in model.named_parameters()}
+
+
+def test_weight_decay_exclude_sp_without_classification():
+    model = _sp_model()
+    for exclude, zero in (
+        (["norm", "bias"], {"0.bias", "1.weight", "1.bias", "2.bias"}),
+        (["norm"], {"1.weight", "1.bias"}),
+        (["bias"], {"0.bias", "1.bias", "2.bias"}),
+    ):
+        cfg = _sp_cfg(weight_decay_exclude=exclude)
+        built = build_optimizer(model, cfg.optimizer, cfg.learning_rate_scheduling, KAPPA)
+        assert type(built) is GroupedAdamW and built.group_meta[0]["classes"] == {}
+        wds = _wd_by_name(built, model)
+        assert {n for n, wd in wds.items() if wd == 0.0} == zero, exclude
+        assert {wd for n, wd in wds.items() if n not in zero} == {0.1}
+
+
+def test_weight_decay_exclude_validation():
+    lr = _sp_cfg().learning_rate_scheduling
+    with pytest.raises(AssertionError, match="vector"):
+        build_optimizer(_sp_model(), _sp_cfg(weight_decay_exclude=["vector"]).optimizer, lr, KAPPA)
+    with pytest.raises(AssertionError, match="subset"):
+        build_optimizer(_sp_model(), _sp_cfg(weight_decay_exclude=["foo"]).optimizer, lr, KAPPA)
+    with pytest.raises(AssertionError, match="weight_decay_mode"):
+        build_optimizer(_sp_model(), _sp_cfg(weight_decay_mode="independent").optimizer, lr, KAPPA)
+
+
+def test_batch_size_scaling_off():
+    from weathergen.train.lr_scheduler import LearningRateScheduler
+
+    per_step = 1e-5
+    cf = _cfg(
+        2.0,
+        training_config={
+            "learning_rate_scheduling": {"lr_max": 1e-4},
+            "optimizer": {
+                "batch_size_scaling": False,
+                "weight_decay_mode": "lr_independent",
+                "weight_decay_per_step": per_step,
+                "adamw": {"beta1": 0.9, "beta2": 0.8, "eps": 1e-6},
+            },
+        },
+    )
+    infos, model = _infos(cf), _model(cf)
+    lr_cfg = cf.training_config.learning_rate_scheduling
+    # what the trainer passes for batch_size_scaling False: kappa None, lr scale 1
+    built = build_optimizer(
+        model, cf.training_config.optimizer, lr_cfg, None, infos, lr_peak_scale=1.0
+    )
+    for opt, g_lr_cfg, meta in zip(built.optimizers, built.lr_cfgs, built.group_meta, strict=True):
+        group = opt.param_groups[0]
+        assert group["betas"] == (0.9, 0.8) and group["eps"] == 1e-6  # as configured, no clamping
+        sched = LearningRateScheduler(opt, 1, 4, 0, 10_000, g_lr_cfg, lr_scale=1.0)
+        peak = lr_cfg.lr_max * meta["lr_mult"]
+        assert sched.lr_max_scaled == pytest.approx(peak)
+        assert group["weight_decay"] == pytest.approx(per_step / peak)
+    assert {m["lr_mult"] for m in built.group_meta} == {0.5, 1.0}
 
 
 def test_attention_flop_counter(monkeypatch):

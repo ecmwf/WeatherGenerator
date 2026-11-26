@@ -15,32 +15,34 @@ _OPTIMIZER_CLASSES = {"adamw": AdamW, "muon": Muon}
 
 
 PARAMETRIZATIONS = ("sp", "mup")
-WEIGHT_DECAY_MODES = ("coupled", "independent", "lr_independent")
+WEIGHT_DECAY_MODES = ("coupled", "lr_independent")
+WEIGHT_DECAY_EXCLUDE = ("norm", "bias", "vector")
 
 
 def needs_param_groups(optimizer_cfg) -> bool:
     """
-    True if the optimizer needs per-parameter classification (mup.classify_model_params).
-
-    sp with weight_decay_mode "independent" needs none: all lr multipliers are 1, so wd / 1 == wd.
-    "lr_independent" always needs groups (wd 0 for excluded params, and wd depends on the peak lr).
+    True if the optimizer needs per-group lr / weight decay (GroupedAdamW): muP, weight decay
+    exclusions or weight_decay_mode "lr_independent". Also validates the related options.
     """
     parametrization = optimizer_cfg.get("parametrization", "sp")
     wd_mode = optimizer_cfg.get("weight_decay_mode", "coupled")
+    exclude = list(optimizer_cfg.get("weight_decay_exclude", None) or [])
     assert parametrization in PARAMETRIZATIONS, f"unknown parametrization {parametrization}"
     assert wd_mode in WEIGHT_DECAY_MODES, f"unknown weight_decay_mode {wd_mode}"
-    return (
-        parametrization == "mup"
-        or wd_mode == "lr_independent"
-        or bool(optimizer_cfg.get("weight_decay_exclude_vectors", False))
+    assert all(k in WEIGHT_DECAY_EXCLUDE for k in exclude), (
+        f"weight_decay_exclude {exclude} must be a subset of {WEIGHT_DECAY_EXCLUDE}"
     )
+    assert "vector" not in exclude or parametrization == "mup", (
+        'weight_decay_exclude "vector" needs parametrization "mup"'
+    )
+    return parametrization == "mup" or wd_mode == "lr_independent" or bool(exclude)
 
 
 def build_optimizer(
     model: torch.nn.Module,
     optimizer_cfg,
     shared_lr_cfg,
-    kappa: float,
+    kappa: float | None,
     param_infos=None,
     lr_peak_scale: float | None = None,
 ):
@@ -49,10 +51,11 @@ def build_optimizer(
     Returns an AdamW, Muon or GroupedAdamW instance, exposing .optimizers, .optimizer_names,
     .lr_cfgs and .muon_effective_lr_factor.
 
-    With parametrization "mup", weight_decay_mode "lr_independent" or weight_decay_exclude_vectors,
-    param_infos (from mup.classify_model_params) is required and a GroupedAdamW (one AdamW per
-    (lr multiplier, weight decay)) is built; otherwise the optimizer is exactly the previous single
-    one. lr_peak_scale (the scheduler's parallel lr scale) is required for "lr_independent".
+    kappa scales adamw betas/eps with the batch size (None: as configured, see the
+    batch_size_scaling option). With parametrization "mup", weight_decay_mode "lr_independent" or
+    weight_decay_exclude, a GroupedAdamW (one AdamW per (lr multiplier, weight decay)) is built;
+    param_infos (from mup.setup_mup) is required for muP. lr_peak_scale (the scheduler's lr scale)
+    is required for "lr_independent". Otherwise the optimizer is the single AdamW / Muon.
     """
     optimizer_name = optimizer_cfg.get("name", "adamw").lower()
     assert optimizer_name in _OPTIMIZER_CLASSES, (
@@ -61,11 +64,11 @@ def build_optimizer(
     if needs_param_groups(optimizer_cfg):
         if optimizer_name != "adamw":
             raise NotImplementedError(
-                f"parametrization={optimizer_cfg.get('parametrization', 'sp')} / "
-                "weight_decay_exclude_vectors are only implemented for adamw, "
-                f"not {optimizer_name}"
+                "parametrization mup, weight_decay_exclude and weight_decay_mode lr_independent "
+                f"are only implemented for adamw, not {optimizer_name}"
             )
-        assert param_infos is not None, "mup / weight_decay_exclude_vectors need param_infos"
+        if optimizer_cfg.get("parametrization", "sp") == "mup":
+            assert param_infos is not None, "parametrization mup needs param_infos"
         return GroupedAdamW(
             model, optimizer_cfg, shared_lr_cfg, kappa, param_infos, lr_peak_scale=lr_peak_scale
         )

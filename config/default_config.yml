@@ -101,10 +101,8 @@ load_chkpt: {}
 
 norm_type: "LayerNorm"
 qk_norm_type: null  # if null, defaults to norm_type
-# False: no learnable gain/bias in any LayerNorm/RMSNorm (needed for muP scaling runs)
+# False: no learnable gain/bias in any LayerNorm/RMSNorm (set at construction; used for muP runs)
 norm_affine: True
-# if set: q/k norms without affine, output multiplied by this fixed scale
-qk_norm_scale: null
 
 #####################################
 
@@ -196,21 +194,22 @@ training_config:
     log_grad_norms: False
     # "sp" | "mup" (Tensor Programs V, Table 3, Adam; see train/optimizer/mup.py)
     parametrization: "sp"
-    # "coupled": torch AdamW (shrink lr*wd) | "independent": per group wd / lr_mult |
+    # "coupled": torch AdamW (shrink lr*wd) |
     # "lr_independent": per group wd = weight_decay_per_step / peak lr (needs the key below)
     weight_decay_mode: "coupled"
     # per-step shrink at peak lr, only for weight_decay_mode "lr_independent"
     weight_decay_per_step: null
-    # True: no weight decay on norm params, biases and learned vectors/tokens
-    weight_decay_exclude_vectors: False
+    # parameter kinds without weight decay, any of: "norm" (parameters of norm modules), "bias"
+    # (names ending in bias), "vector" (muP vector class: learned tokens/embeddings, only with
+    # parametrization "mup")
+    weight_decay_exclude: []
+    # False: no batch-size scaling (kappa = 1): adamw betas/eps are used as configured and the
+    # peak lr is lr_max, independent of learning_rate_scheduling.parallel_scaling_policy
+    batch_size_scaling: True
     mup:
       # width keys' values at width factor s = 1 (required for mup), e.g.
       # {ae_global_dim_embed: 2048, ae_local_dim_embed: 1024}; s = value / base value
       base_dims: null
-      # optional explicit s, must match the one derived from base_dims
-      width_scale: null
-      # width factor at which all multipliers are 1 and the init is unchanged
-      base_width_scale: 1.0
       # muP init on fresh runs: hidden/input N(0, init_std^2 / fan_in), output std
       # init_std * sqrt(base fan_in) / fan_in ("scaled") or "zero", vectors N(0, vector_init_std^2),
       # biases zero; all-zero inits, norm and finite parameters keep their init

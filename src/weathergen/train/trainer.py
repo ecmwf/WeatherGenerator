@@ -35,14 +35,8 @@ from weathergen.model.utils import apply_fct_to_blocks, set_to_eval
 from weathergen.train.collapse_monitor import CollapseMonitor
 from weathergen.train.loss_calculator import LossCalculator
 from weathergen.train.lr_scheduler import LearningRateScheduler, parallel_lr_scale
-from weathergen.train.optimizer import build_optimizer, needs_param_groups
-from weathergen.train.optimizer.mup import (
-    MUP_CLASSES,
-    apply_mup_init,
-    classify_model_params,
-    derive_width_scale,
-    summarize_classes,
-)
+from weathergen.train.optimizer import build_optimizer
+from weathergen.train.optimizer.mup import MUP_CLASSES, setup_mup
 from weathergen.train.target_and_aux_ssl_teacher import EMATeacher
 from weathergen.train.target_and_aux_utils import get_target_aux_calculator
 from weathergen.train.trainer_base import TrainerBase
@@ -513,9 +507,16 @@ class Trainer(TrainerBase):
             cf.with_fsdp,
         )
 
-        # muP / per-group weight decay: classify parameters by width scaling (meta builds), and
-        # rescale the readout init of a fresh run before EMA / teacher copies are made
-        self._init_param_classification(run_id_contd)
+        # muP: classify parameters by width scaling and init a fresh run, before EMA / teacher
+        # copies are made
+        if self.training_cfg.optimizer.get("parametrization", "sp") == "mup":
+            is_fresh = run_id_contd is None and not cf.get("load_chkpt", {}).get("run_id", None)
+            dataset_sizes = (
+                self.dataset.get_sources_size(),
+                self.dataset.get_targets_num_channels(),
+                self.dataset.get_targets_coords_size(),
+            )
+            self.param_infos = setup_mup(self.model, cf, dataset_sizes, is_fresh)
 
         validate_with_ema_cfg = self.validation_cfg.get("validate_with_ema")
         if validate_with_ema_cfg is not None:
@@ -557,8 +558,16 @@ class Trainer(TrainerBase):
             if not cf.with_ddp:
                 self.model.print_num_parameters()
 
-        kappa = self.get_batch_size_total(self.batch_size_per_gpu)
         shared_lr_cfg = self.training_cfg.learning_rate_scheduling
+        # batch-size scaling, computed once for the optimizers (betas/eps: kappa, None = as
+        # configured) and the schedulers (lr_scale: factor on lr_max)
+        if self.training_cfg.optimizer.get("batch_size_scaling", True):
+            kappa = self.get_batch_size_total(self.batch_size_per_gpu)
+            lr_scale = parallel_lr_scale(
+                shared_lr_cfg.parallel_scaling_policy, self.batch_size_per_gpu, cf.world_size
+            )
+        else:
+            kappa, lr_scale = None, 1.0
 
         built = build_optimizer(
             self.model,
@@ -566,9 +575,7 @@ class Trainer(TrainerBase):
             shared_lr_cfg,
             kappa,
             param_infos=self.param_infos,
-            lr_peak_scale=parallel_lr_scale(
-                shared_lr_cfg.parallel_scaling_policy, self.batch_size_per_gpu, cf.world_size
-            ),
+            lr_peak_scale=lr_scale,
         )
         self.optimizers = built.optimizers
         self.optimizer_names = built.optimizer_names
@@ -591,6 +598,7 @@ class Trainer(TrainerBase):
                 cf.general.istep,
                 lr_steps,
                 lr_cfg,
+                lr_scale=lr_scale,
             )
             for optimizer, lr_cfg in zip(self.optimizers, lr_cfgs, strict=True)
         ]
@@ -665,65 +673,6 @@ class Trainer(TrainerBase):
 
         # log final model
         self.save_model(self.training_cfg.num_mini_epochs)
-
-    def _init_param_classification(self, run_id_contd):
-        """
-        Classify parameters for muP / weight_decay_exclude_vectors (see optimizer/mup.py) and,
-        for a fresh muP run, apply mup.readout_init to the output-class weights.
-
-        The classification is also used for the scaling/params split; when the optimizer does not
-        need it, a failure is only logged.
-        """
-        optimizer_cfg = self.training_cfg.optimizer
-        required = needs_param_groups(optimizer_cfg)
-        mup_cfg = optimizer_cfg.get("mup", {}) or {}
-        dataset_sizes = (
-            self.dataset.get_sources_size(),
-            self.dataset.get_targets_num_channels(),
-            self.dataset.get_targets_coords_size(),
-        )
-        use_mup = optimizer_cfg.get("parametrization", "sp") == "mup"
-        if use_mup and not mup_cfg.get("base_dims", None) and mup_cfg.get("width_scale") is None:
-            raise ValueError(
-                "parametrization mup needs training_config.optimizer.mup.base_dims (the width "
-                "keys' values at width factor 1) to derive the width factor."
-            )
-        try:
-            self.param_infos = classify_model_params(self.cf, dataset_sizes, mup_cfg)
-        except Exception as e:
-            if required:
-                raise
-            logger.warning(f"Parameter width classification failed (only used for logging): {e}")
-            self.param_infos = None
-            return
-
-        if is_root():
-            logger.info(
-                "Parameter classification by width scaling "
-                f"(width factor s={derive_width_scale(self.cf, mup_cfg):.6g}, "
-                f"base_width_scale={mup_cfg.get('base_width_scale', 1.0)}):\n"
-                + summarize_classes(self.param_infos)
-            )
-
-        is_fresh = run_id_contd is None and not self.cf.get("load_chkpt", {}).get("run_id", None)
-        if use_mup and is_fresh:
-            if self.cf.ae_local_queries_per_cell:
-                raise NotImplementedError(
-                    "muP init with ae_local_queries_per_cell would overwrite the cell metadata "
-                    "stored in q_cells"
-                )
-            # runs on every rank, after the DDP/FSDP wrap: apply_mup_init draws identical
-            # values on all ranks (shared seed) and writes each rank's shard
-            init_args = {
-                "init_std": float(mup_cfg.get("init_std", 1.0)),
-                "vector_init_std": float(mup_cfg.get("vector_init_std", 0.02)),
-                "output_init": mup_cfg.get("output_init", "scaled"),
-            }
-            counts = apply_mup_init(self.model, self.param_infos, **init_args)
-            if is_root():
-                logger.info(f"muP init {init_args} (tensors):")
-                for (cls, action), n in sorted(counts.items()):
-                    logger.info(f"  {cls:7s} {action:10s} {n}")
 
     def _log_optimizer_groups(self, built, lr_steps: int):
         """

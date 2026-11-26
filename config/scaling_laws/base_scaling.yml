@@ -57,21 +57,30 @@ data_loading:
   exact_epochs: True
 
 training_config:
+  # no batch-size scaling (see optimizer.batch_size_scaling): lr_max and the adamw betas are
+  # used as written. lr_max / lr_final_decay are today's effective values on one node
+  # (5e-5 * sqrt(4), 1e-6 * sqrt(4)).
+  learning_rate_scheduling:
+    lr_max: 1.0e-4
+    lr_final_decay: 2.0e-6
   optimizer:
     parametrization: "mup"
-    # torch wd per group = weight_decay_per_step / peak lr: the per-step shrink (and the decay
-    # timescale 1 / weight_decay_per_step steps) is the same for every width, lr_max and node count
+    batch_size_scaling: False
+    adamw:
+      beta1: 0.9
+      beta2: 0.95
+    # torch wd per group = weight_decay_per_step / peak lr (= lr_max * lr multiplier): the
+    # per-step shrink (and the decay timescale 1 / weight_decay_per_step steps) is the same for
+    # every width and lr_max
     weight_decay_mode: "lr_independent"
-    # PLACEHOLDER, must be tuned: today's per-step shrink at peak lr on one node, i.e.
-    # weight_decay 0.1 * kappa 2 (sqrt policy, 4 GPUs x batch 1) * lr_max 5e-5 = 1e-5
-    # (timescale 1e5 steps)
+    # PLACEHOLDER, must be tuned: shrink per step at peak lr, today's weight_decay 0.1 * lr_max
+    # 1e-4 on one node (timescale 1e5 steps)
     weight_decay_per_step: 1.0e-5
-    weight_decay_exclude_vectors: True
+    weight_decay_exclude: ["norm", "bias", "vector"]
     mup:
       base_dims:
         ae_global_dim_embed: 2048
         ae_local_dim_embed: 1024
-      base_width_scale: 1.0
       # base hyperparameters of the muP init (tune in Phase 0)
       init_std: 1.0
       vector_init_std: 0.02

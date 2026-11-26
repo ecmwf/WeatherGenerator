@@ -11,7 +11,7 @@
 Maximal update parametrization (muP) for Adam: classification of parameters by width scaling.
 
 Rules (Tensor Programs V, Yang et al. 2022, Table 3, Adam column), with width factor s and
-base_fan_in = the fan_in at s = base_width_scale:
+base_fan_in = the fan_in at s = 1:
 
     class    fan_in  fan_out   lr multiplier             init (apply_mup_init, fresh runs)
     hidden   inf     inf       base_fan_in / fan_in      N(0, init_std^2 / fan_in)
@@ -25,7 +25,8 @@ Parameters that are all zero in the model's init (e.g. AdaLN zero-init modulatio
 parameters keep their init.
 
 The width factor s is derived from mup.base_dims (the width keys' values at s = 1):
-s = value / base value, which must agree for all width keys (derive_width_scale).
+s = value / base value, which must agree for all width keys (derive_width_scale); all multipliers
+are 1 at s = 1.
 
 Which dimensions are "infinite" (scale with width) is decided by shape comparison, like the `mup`
 package's set_base_shapes: the model is built twice on the meta device, once from the current
@@ -37,6 +38,9 @@ A parameter is a matrix if it is the `weight` of a module that maps fan_in -> fa
 [fan_out, fan_in, ...] layout (Linear, Conv, Bilinear, EfficientBilinear; Embedding is
 [fan_in, fan_out]). Everything else that is not a norm parameter or a bias (e.g. q_cells, pos_embed,
 register tokens) is an embedding-like learned tensor and treated as a vector.
+
+setup_mup is the entry point used by the trainer for parametrization "mup": classification, a log
+summary and, on fresh runs, the muP init.
 """
 
 import copy
@@ -78,7 +82,7 @@ _WRAPPER_INFIXES = (
 )
 
 
-def _norm_types() -> tuple[type, ...]:
+def norm_types() -> tuple[type, ...]:
     # local import: weathergen.model imports flash_attn, keep this module importable without it
     from weathergen.model.norms import RMSNorm
 
@@ -115,7 +119,7 @@ def _fan_dims(module: torch.nn.Module, pname: str, ndim: int):
         return None
     if isinstance(module, torch.nn.Embedding):
         return (0,), (1,)
-    # local import, see _norm_types
+    # local import, see norm_types
     from weathergen.model.engines import EfficientBilinear
 
     if isinstance(
@@ -158,14 +162,12 @@ def derive_width_scale(cf, mup_cfg, width_keys=None) -> float:
     Width factor s of cf: value / base value for every (non-null) width key, with base values
     from mup_cfg.base_dims (nested like the config, e.g. {ae_global_dim_embed: 2048,
     diffusion: {latent_dim: 1024}}; stream keys as streams: {"*": {embed: {dim_embed: 256}}}).
-    All ratios must agree. An explicit mup_cfg.width_scale must match the derived one; without
-    base_dims it is used as is, without either s = 1 (the config is the base).
+    All ratios must agree. Without base_dims s = 1 (the config is the base).
     """
     width_keys = tuple(width_keys or mup_cfg.get("width_keys", None) or DEFAULT_WIDTH_KEYS)
-    explicit = mup_cfg.get("width_scale", None)
     base_dims = mup_cfg.get("base_dims", None)
     if not base_dims:
-        return 1.0 if explicit is None else float(explicit)
+        return 1.0
 
     ratios = {}
     for key in width_keys:
@@ -187,16 +189,11 @@ def derive_width_scale(cf, mup_cfg, width_keys=None) -> float:
             "Width keys are not scaled by a common factor relative to mup.base_dims: "
             + ", ".join(f"{k}: x{v:.6g}" for k, v in ratios.items())
         )
-    if explicit is not None and not math.isclose(float(explicit), scale, rel_tol=1e-9):
-        raise ValueError(
-            f"mup.width_scale={explicit} does not match the width derived from mup.base_dims "
-            f"({scale:.6g})."
-        )
     return scale
 
 
 def _build_meta(cf, dataset_sizes):
-    # local import, see _norm_types
+    # local import, see norm_types
     from weathergen.model.model import Model
 
     sources_size, targets_num_channels, targets_coords_size = dataset_sizes
@@ -210,21 +207,19 @@ def classify_model_params(cf, dataset_sizes, mup_cfg=None, width_keys=None) -> d
     multiplier. Keyed by canonical parameter name (see canonical_param_name).
 
     dataset_sizes: (sources_size, targets_num_channels, targets_coords_size), as given to Model.
-    mup_cfg: training_config.optimizer.mup (base_dims / width_scale, base_width_scale, width_keys).
+    mup_cfg: training_config.optimizer.mup (base_dims, width_keys).
     """
     mup_cfg = mup_cfg if mup_cfg is not None else {}
     width_keys = tuple(width_keys or mup_cfg.get("width_keys", None) or DEFAULT_WIDTH_KEYS)
-    width_scale = derive_width_scale(cf, mup_cfg, width_keys)
-    base_width_scale = float(mup_cfg.get("base_width_scale", 1.0))
-    # position of the base width relative to the current one, in units of the current width
-    r = base_width_scale / width_scale
+    # position of the base width (s = 1) relative to the current one, in units of the current width
+    r = 1.0 / derive_width_scale(cf, mup_cfg, width_keys)
 
     # the meta builds must not advance the CPU RNG (keeps sp runs bit-identical)
     with torch.random.fork_rng(devices=[]):
         model = _build_meta(cf, dataset_sizes)
         model_2x = _build_meta(scale_width_config(cf, 2, width_keys), dataset_sizes)
     shapes_2x = {n: tuple(p.shape) for n, p in model_2x.named_parameters()}
-    norm_types = _norm_types()
+    norm_types_ = norm_types()
 
     infos: dict[str, ParamInfo] = {}
     for name, p in model.named_parameters():
@@ -238,7 +233,7 @@ def classify_model_params(cf, dataset_sizes, mup_cfg=None, width_keys=None) -> d
 
         mod_name, _, pname = name.rpartition(".")
         module = model.get_submodule(mod_name)
-        is_norm = isinstance(module, norm_types)
+        is_norm = isinstance(module, norm_types_)
         is_bias = pname == "bias"
         fan = None if is_norm else _fan_dims(module, pname, len(shape))
 
@@ -386,3 +381,44 @@ def apply_mup_init(
             p.copy_(value)
         counts[(info.cls, "zero" if std == 0.0 else "normal")] += 1
     return counts
+
+
+def setup_mup(model, cf, dataset_sizes, is_fresh: bool) -> dict[str, ParamInfo]:
+    """
+    muP setup of a run with parametrization "mup": classify the parameters (meta builds from cf),
+    log the class summary and, on a fresh run, apply the muP init to the (wrapped) model. Call it
+    on every rank, after the DDP/FSDP wrap and before EMA / teacher copies are made. Returns the
+    classification (keyed by canonical parameter name) for the optimizer.
+    """
+    from weathergen.utils.distributed import is_root
+
+    mup_cfg = cf.training_config.optimizer.get("mup", {}) or {}
+    if not mup_cfg.get("base_dims", None):
+        raise ValueError(
+            "parametrization mup needs training_config.optimizer.mup.base_dims (the width "
+            "keys' values at width factor 1) to derive the width factor."
+        )
+    infos = classify_model_params(cf, dataset_sizes, mup_cfg)
+    if is_root():
+        logger.info(
+            "Parameter classification by width scaling "
+            f"(width factor s={derive_width_scale(cf, mup_cfg):.6g}):\n" + summarize_classes(infos)
+        )
+
+    if is_fresh:
+        if cf.ae_local_queries_per_cell:
+            raise NotImplementedError(
+                "muP init with ae_local_queries_per_cell would overwrite the cell metadata "
+                "stored in q_cells"
+            )
+        init_args = {
+            "init_std": float(mup_cfg.get("init_std", 1.0)),
+            "vector_init_std": float(mup_cfg.get("vector_init_std", 0.02)),
+            "output_init": mup_cfg.get("output_init", "scaled"),
+        }
+        counts = apply_mup_init(model, infos, **init_args)
+        if is_root():
+            logger.info(f"muP init {init_args} (tensors):")
+            for (cls, action), n in sorted(counts.items()):
+                logger.info(f"  {cls:7s} {action:10s} {n}")
+    return infos

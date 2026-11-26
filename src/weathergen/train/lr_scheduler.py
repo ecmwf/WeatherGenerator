@@ -40,6 +40,7 @@ class LearningRateScheduler:
         istep,
         lr_steps,
         lr_cfg,
+        lr_scale=None,
     ):
         # '''
         # Three-phase learning rate schedule
@@ -81,7 +82,13 @@ class LearningRateScheduler:
 
         assert lr_cfg.lr_final_decay >= lr_cfg.lr_final
 
-        kappa = parallel_lr_scale(lr_cfg.parallel_scaling_policy, batch_size, self.world_size)
+        # lr_scale: factor on lr_max (and lr_final_decay), given by the trainer so that scheduler
+        # and optimizer agree; by default from parallel_scaling_policy
+        kappa = (
+            lr_scale
+            if lr_scale is not None
+            else parallel_lr_scale(lr_cfg.parallel_scaling_policy, batch_size, self.world_size)
+        )
 
         self.lr_max_scaled = kappa * lr_cfg.lr_max
         lr_final_decay_scaled = kappa * lr_cfg.lr_final_decay
