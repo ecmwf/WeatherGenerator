@@ -28,7 +28,7 @@
 #   e.g. when a width overlay changes a dim that is not in base_dims, or another stream set is used.
 #   Examples: width_s2.yml, width_s4.yml.
 #
-# Depth: fe_num_blocks (forecast engine), e.g. --options fe_num_blocks=12.
+# Depth: fe_num_blocks (forecast engine, 16 here), e.g. --options fe_num_blocks=12.
 #   muP here only covers width: hyperparameters tuned at depth 6 are not guaranteed to transfer
 #   to other depths (that needs a depth parametrization, e.g. depth-muP / CompleteP).
 #
@@ -41,13 +41,44 @@
 #   windows, rounded down to a multiple of the number of GPUs). The logged
 #   scaling/epochs = samples_seen / unique_samples is the value to fit with.
 
+# Model and data as in rrvj7vjv (preprint 2-step forecast finetune: ERA5 + obs streams, 1.1B params
+# at 2048 / 1024), trained from scratch here, with these changes: muP (norm_affine, optimizer,
+# head counts from head dims), no decoder dropout, pe_global_latlon, 2D RoPE (new code), no EMA for
+# validation, grad_clip 10, exact epochs. At s = 4 (width_s4.yml) the head counts equal
+# rrvj7vjv's (16 everywhere, local head dim 64).
+streams_directory: "./config/streams/gjl6a0kb_reproduction_n320_new_channels_forecast_iasi_channels/"
+embed_orientation: "channels"
+
 # base width (s = 1), see training_config.optimizer.mup.base_dims
 ae_global_dim_embed: 512
 ae_local_dim_embed: 256
 
+ae_local_num_blocks: 4
+ae_global_num_blocks: 5
+ae_global_mlp_hidden_factor: 4
+ae_global_trailing_layer_norm: True
+ae_aggregation_num_blocks: 5
+ae_aggregation_mlp_hidden_factor: 4
+num_register_tokens: 64
+fe_num_blocks: 16
+fe_layer_norm_after_blocks: [7]
+mlp_type: "swiglu"
+use_xsa: True
+qk_norm_type: "RMSNorm"
+with_fsdp: False
+
+# no dropout in the decoder (target prediction engine)
+pred_dropout_rate: 0.0
+pe_global_latlon: True
+# 2D RoPE (in all engines; fe_rope_2D null = as rope_2D)
+rope_2D: True
+fe_rope_2D: null
+rope_2D_coord_scale: 30.0
+rope_2D_base: 10000.0
+
 # heads from head dims (see weathergen.model.utils.resolve_num_heads)
 ae_local_num_heads: null
-ae_local_head_dim: 128
+ae_local_head_dim: 64
 ae_global_num_heads: null
 ae_global_head_dim: 128
 ae_aggregation_num_heads: null
@@ -63,9 +94,13 @@ norm_affine: False
 
 train_logging:
   measure_flops: True
+  terminal: 100
+  checkpoint: 500
+  log_grad_norms: True
 
 data_loading:
   exact_epochs: True
+  memory_pinning: False
 
 training_config:
   # no batch-size scaling (see optimizer.batch_size_scaling): lr_max and the adamw betas are
@@ -75,12 +110,20 @@ training_config:
   learning_rate_scheduling:
     lr_max: 1.0e-4
     lr_final_decay: 2.0e-6
+    num_steps_warmup: 256
+  # rrvj7vjv's training period and length (the data / epoch sweeps change these)
+  start_date: "1980-01-01T00:00"
+  num_mini_epochs: 24
+  samples_per_mini_epoch: 8192
   optimizer:
     parametrization: "mup"
     batch_size_scaling: False
+    grad_clip: 10.0
+    # rrvj7vjv's effective values on 8 GPUs (0.9875 / 0.994 / 1e-8 with kappa = 8)
     adamw:
       beta1: 0.9
       beta2: 0.95
+      eps: 3.5e-9
     # torch wd per group = weight_decay_per_step / peak lr (= lr_max * lr multiplier): the
     # per-step shrink (and the decay timescale 1 / weight_decay_per_step steps) is the same for
     # every width and lr_max
@@ -98,23 +141,38 @@ training_config:
       base_dims:
         ae_global_dim_embed: 512
         ae_local_dim_embed: 256
-      # shape-affecting keys that stay constant across widths (era5_1deg stream; value of each key
-      # as found by the startup probe)
+      # shape-affecting keys that stay constant across widths (the stream set above; value of each
+      # key as found by the startup probe, check_fixed_dims)
       fixed_dims:
         ae_local_num_queries: 1
-        ae_global_mlp_hidden_factor: 2
-        streams.ERA5.token_size: 8
-        streams.ERA5.embed.num_tokens: 1
-        streams.ERA5.embed.dim_embed: 256
-        streams.ERA5.embed_target_coords.dim_embed: 256
+        ae_global_mlp_hidden_factor: 4
+        ae_aggregation_mlp_hidden_factor: 4
+        num_class_tokens: 0
+        num_register_tokens: 64
+        streams.ERA5_in.token_size: 32
+        streams.AVHRR.token_size: 256
+        streams.AVHRR.embed.num_tokens: 1
+        streams.AVHRR.embed.dim_embed: 256
+        streams.METOP_ABC_IASI.token_size: 512
+        streams.METOP_ABC_IASI.embed.num_tokens: 1
+        streams.METOP_ABC_IASI.embed.dim_embed: 256
+        streams.ERA5.embed_target_coords.dim_embed: 512
         streams.ERA5.pred_head.num_layers: 1
-      # base hyperparameters of the muP init (tune in Phase 0)
-      init_std: 1.0
-      vector_init_std: 0.02
-      output_init: "scaled"
-  forecast:
-    num_steps: 2
-
-validation_config:
-  validate_with_ema:
-    enabled: False
+        streams.METEOSAT_SEVIRI_IR.token_size: 1024
+        streams.METEOSAT_SEVIRI_IR.embed.num_tokens: 1
+        streams.METEOSAT_SEVIRI_IR.embed.dim_embed: 512
+        streams.GOES_ABI_IR.token_size: 1024
+        streams.GOES_ABI_IR.embed.num_tokens: 1
+        streams.GOES_ABI_IR.embed.dim_embed: 512
+        streams.HIMAWARI_AHI_IR.token_size: 1024
+        streams.HIMAWARI_AHI_IR.embed.num_tokens: 1
+        streams.HIMAWARI_AHI_IR.embed.dim_embed: 512
+        streams.GOES_ABI_VIS.token_size: 1024
+        streams.GOES_ABI_VIS.embed.num_tokens: 1
+        streams.GOES_ABI_VIS.embed.dim_embed: 512
+        streams.HIMAWARI_AHI_VIS.token_size: 1024
+        streams.HIMAWARI_AHI_VIS.embed.num_tokens: 1
+        streams.HIMAWARI_AHI_VIS.embed.dim_embed: 512
+        streams.SurfaceCombined.token_size: 256
+        streams.SurfaceCombined.embed.num_tokens: 1
+        streams.SurfaceCombined.embed.dim_embed: 512
