@@ -62,7 +62,7 @@ class SelfAttentionBlock(nn.Module):
             dim_in=dim,
             dim_out=dim,
             hidden_factor=4,
-            dropout_rate=0.1,
+            dropout_rate=dropout_rate,
             mlp_type=mlp_type,
             nonlin=approx_gelu,
             with_residual=False,
@@ -254,7 +254,7 @@ class OriginalPredictionBlock(nn.Module):
                 dim_head_proj=self.tr_dim_head_proj,
                 with_residual=True,
                 with_qk_lnorm=True,
-                dropout_rate=0.1,  # Assuming dropout_rate is 0.1
+                dropout_rate=attention_kwargs["dropout_rate"],  # pred_dropout_rate
                 with_flash=self.cf.with_flash_attention,
                 norm_type=attention_kwargs["norm_type"],
                 qk_norm_type=attention_kwargs["qk_norm_type"],
@@ -272,7 +272,7 @@ class OriginalPredictionBlock(nn.Module):
                 MultiSelfAttentionHeadVarlen(
                     dim_in,
                     num_heads=target_readout_num_heads,
-                    dropout_rate=0.1,  # Assuming dropout_rate is 0.1
+                    dropout_rate=attention_kwargs["dropout_rate"],  # pred_dropout_rate
                     with_qk_lnorm=True,
                     with_flash=self.cf.with_flash_attention,
                     norm_type=self.cf.norm_type,
@@ -292,7 +292,7 @@ class OriginalPredictionBlock(nn.Module):
                 dim_out,
                 with_residual=True,
                 hidden_factor=self.tr_mlp_hidden_factor,
-                dropout_rate=0.1,  # Assuming dropout_rate is 0.1
+                dropout_rate=attention_kwargs["dropout_rate"],  # pred_dropout_rate
                 mlp_type=self.tr_mlp_type,
                 norm_type=self.cf.norm_type,
                 dim_aux=(dim_aux if self.cf.pred_mlp_adaln else None),
