@@ -8,6 +8,7 @@
 # nor does it submit to any jurisdiction.
 
 import logging
+from collections import Counter
 
 import numpy as np
 import torch
@@ -133,3 +134,97 @@ class Muon:
         self.optimizers: list[torch.optim.Optimizer] = [muon_optimizer, adamw_optimizer]
         self.optimizer_names: list[str] = ["muon", "adamw"]
         self.lr_cfgs: list = [muon_lr_cfg, shared_lr_cfg]
+
+
+class GroupedAdamW:
+    """
+    One torch.optim.AdamW per (lr multiplier, weight decay) group, for muP and/or per-group
+    weight decay. Each group's lr config is the shared one rescaled by its multiplier
+    (_scale_lr_cfg), so the scheduler (which applies kappa) keeps the schedule shape and only the
+    peak differs. kappa-scaled betas/eps are the same as for AdamW.
+
+    infos: canonical parameter name -> mup.ParamInfo (see mup.classify_model_params).
+
+    weight_decay_mode (torch AdamW shrinks a weight by lr_t * wd per step):
+      coupled:        wd = weight_decay for every group
+      independent:    wd = weight_decay / lr_mult, so lr * wd is the same for all groups/widths
+                      (but still proportional to lr_max and kappa)
+      lr_independent: wd = weight_decay_per_step / peak_lr of the group, where
+                      peak_lr = lr_peak_scale * lr_max * lr_mult as the scheduler applies it; the
+                      shrink per step is weight_decay_per_step * lr_t / peak_lr for every group,
+                      width and lr_max (Wang & Aitchison 2024, Kosson et al. 2025).
+    lr_peak_scale: the scheduler's parallel lr scale (lr_scheduler.parallel_lr_scale).
+    """
+
+    def __init__(
+        self,
+        model,
+        optimizer_cfg,
+        shared_lr_cfg,
+        kappa: float,
+        infos: dict,
+        lr_peak_scale: float | None = None,
+    ):
+        from weathergen.train.optimizer.mup import lookup_infos
+
+        base_wd = float(optimizer_cfg.weight_decay)
+        wd_mode = optimizer_cfg.get("weight_decay_mode", "coupled")
+        if wd_mode == "lr_independent":
+            wd_per_step = optimizer_cfg.get("weight_decay_per_step", None)
+            assert wd_per_step is not None, "lr_independent needs weight_decay_per_step"
+            assert lr_peak_scale is not None, "lr_independent needs lr_peak_scale"
+        exclude_vectors = bool(optimizer_cfg.get("weight_decay_exclude_vectors", False))
+        use_mup = optimizer_cfg.get("parametrization", "sp") == "mup"
+
+        groups: dict[tuple[float, float], list] = {}
+        for p, info in lookup_infos(model, infos):
+            lr_mult = info.lr_mult if use_mup else 1.0
+            if exclude_vectors and (info.cls == "vector" or info.is_norm or info.is_bias):
+                wd = 0.0
+            elif wd_mode == "independent":
+                # torch AdamW shrinks by lr * wd per step, keep lr * wd equal across groups/widths
+                wd = base_wd / lr_mult
+            elif wd_mode == "lr_independent":
+                # same expression as the group's lr_cfg.lr_max (_scale_lr_cfg) times the
+                # scheduler's scale, so that peak_lr * wd == weight_decay_per_step
+                wd = float(wd_per_step) / (lr_peak_scale * (shared_lr_cfg.lr_max * lr_mult))
+            else:
+                wd = base_wd
+            groups.setdefault((lr_mult, wd), []).append((p, info))
+
+        # base-lr group(s) first, so that lr_schedulers[0] (terminal / "learning_rate" logging)
+        # keeps reporting the base lr
+        keys = sorted(groups, key=lambda k: (k[0] != 1.0, -k[0], -k[1]))
+
+        self.optimizers: list[torch.optim.Optimizer] = []
+        self.optimizer_names: list[str] = []
+        self.lr_cfgs: list = []
+        self.group_meta: list[dict] = []
+        self.muon_effective_lr_factor: float | None = None
+        for lr_mult, wd in keys:
+            members = groups[(lr_mult, wd)]
+            lr_cfg = (
+                shared_lr_cfg
+                if lr_mult == 1.0
+                else _scale_lr_cfg(shared_lr_cfg, shared_lr_cfg.lr_max * lr_mult)
+            )
+            self.optimizers.append(
+                torch.optim.AdamW(
+                    [p for p, _ in members],
+                    lr=lr_cfg.lr_start,
+                    weight_decay=wd,
+                    fused=True,
+                    **_adamw_betas_eps(optimizer_cfg, kappa),
+                )
+            )
+            self.optimizer_names.append(f"adamw_lrx{lr_mult:.4g}_wd{wd:.3g}")
+            self.lr_cfgs.append(lr_cfg)
+            self.group_meta.append(
+                {
+                    "lr_mult": lr_mult,
+                    "weight_decay": wd,
+                    "num_tensors": len(members),
+                    "num_params": sum(info.numel for _, info in members),
+                    "classes": dict(Counter(info.cls for _, info in members)),
+                }
+            )

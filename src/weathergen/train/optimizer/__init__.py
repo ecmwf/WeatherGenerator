@@ -7,7 +7,7 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
-from .optimizer import AdamW, Muon
-from .utils import build_optimizer
+from .optimizer import AdamW, GroupedAdamW, Muon
+from .utils import build_optimizer, needs_param_groups
 
-__all__ = [AdamW, Muon, build_optimizer]
+__all__ = [AdamW, GroupedAdamW, Muon, build_optimizer, needs_param_groups]

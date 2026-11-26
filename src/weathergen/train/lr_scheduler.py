@@ -19,6 +19,18 @@ from weathergen.utils.distributed import is_root
 logger = logging.getLogger(__name__)
 
 
+def parallel_lr_scale(policy: str, batch_size: int, world_size: int):
+    """Factor kappa by which the scheduler scales lr_max (and lr_final_decay)."""
+    if policy == "constant":
+        return 1
+    elif policy == "sqrt":
+        return np.sqrt(batch_size * world_size)
+    elif policy == "linear":
+        return batch_size * world_size
+    else:
+        assert False, "unsupported learning rate policy"
+
+
 class LearningRateScheduler:
     def __init__(
         self,
@@ -69,14 +81,7 @@ class LearningRateScheduler:
 
         assert lr_cfg.lr_final_decay >= lr_cfg.lr_final
 
-        if lr_cfg.parallel_scaling_policy == "constant":
-            kappa = 1
-        elif lr_cfg.parallel_scaling_policy == "sqrt":
-            kappa = np.sqrt(batch_size * self.world_size)
-        elif lr_cfg.parallel_scaling_policy == "linear":
-            kappa = batch_size * self.world_size
-        else:
-            assert False, "unsupported learning rate policy"
+        kappa = parallel_lr_scale(lr_cfg.parallel_scaling_policy, batch_size, self.world_size)
 
         self.lr_max_scaled = kappa * lr_cfg.lr_max
         lr_final_decay_scaled = kappa * lr_cfg.lr_final_decay
