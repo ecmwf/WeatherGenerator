@@ -19,6 +19,8 @@ import time
 import traceback
 from pathlib import Path
 
+from omegaconf import OmegaConf
+
 import weathergen.common.config as config
 import weathergen.utils.cli as cli
 from weathergen.common.logger import init_loggers
@@ -170,7 +172,10 @@ def run_train(args):
         args.private_config, None, None, args.base_config, *args.config, cli_overwrite
     )
     cf = config.set_run_id(cf, args.run_id, False)
-    cf.data_loading.rng_seed = int(time.time())
+    # a configured seed is kept (same data order across runs), else one from the clock; rank 0's
+    # value is used on all ranks (Trainer.init_ddp)
+    if OmegaConf.is_missing(cf.data_loading, "rng_seed") or cf.data_loading.rng_seed is None:
+        cf.data_loading.rng_seed = int(time.time())
     cf.stage = args.stage
     mp_method = cf.general.get("multiprocessing_method", "fork")
     devices = Trainer.init_torch(multiprocessing_method=mp_method)
