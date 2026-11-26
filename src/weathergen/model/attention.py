@@ -52,6 +52,7 @@ class MultiSelfAttentionHeadVarlen(torch.nn.Module):
         softcap=0.0,
         dim_aux=None,
         norm_eps=1e-5,
+        norm_affine=True,
         attention_dtype=torch.bfloat16,
         with_2d_rope=False,
         use_xsa=False,
@@ -75,7 +76,7 @@ class MultiSelfAttentionHeadVarlen(torch.nn.Module):
         if norm_type == "LayerNorm":
             norm = partial(torch.nn.LayerNorm, elementwise_affine=False, eps=norm_eps)
         else:
-            norm = RMSNorm
+            norm = partial(RMSNorm, elementwise_affine=norm_affine)
 
         if dim_aux is not None:
             self.lnorm = AdaLayerNorm(dim_embed, dim_aux, norm_eps=norm_eps)
@@ -93,7 +94,7 @@ class MultiSelfAttentionHeadVarlen(torch.nn.Module):
         if qk_norm_type == "LayerNorm":
             qk_norm = partial(torch.nn.LayerNorm, elementwise_affine=False, eps=norm_eps)
         else:
-            qk_norm = RMSNorm
+            qk_norm = partial(RMSNorm, elementwise_affine=norm_affine)
         lnorm = qk_norm if with_qk_lnorm else torch.nn.Identity
         self.lnorm_q = lnorm(self.dim_head_proj, eps=norm_eps)
         self.lnorm_k = lnorm(self.dim_head_proj, eps=norm_eps)
@@ -161,6 +162,7 @@ class MultiSelfAttentionHeadVarlenFlex(torch.nn.Module):
         qk_norm_type=None,
         softcap=0.0,
         norm_eps=1e-5,
+        norm_affine=True,
         attention_dtype=torch.bfloat16,
         use_xsa=False,
     ):
@@ -178,7 +180,7 @@ class MultiSelfAttentionHeadVarlenFlex(torch.nn.Module):
         if norm_type == "LayerNorm":
             norm = partial(torch.nn.LayerNorm, elementwise_affine=False, eps=norm_eps)
         else:
-            norm = RMSNorm
+            norm = partial(RMSNorm, elementwise_affine=norm_affine)
 
         self.lnorm = norm(dim_embed, eps=norm_eps)
         self.proj_heads_q = torch.nn.Linear(dim_embed, num_heads * self.dim_head_proj, bias=False)
@@ -193,7 +195,7 @@ class MultiSelfAttentionHeadVarlenFlex(torch.nn.Module):
         if qk_norm_type == "LayerNorm":
             qk_norm = partial(torch.nn.LayerNorm, elementwise_affine=False, eps=norm_eps)
         else:
-            qk_norm = RMSNorm
+            qk_norm = partial(RMSNorm, elementwise_affine=norm_affine)
         lnorm = qk_norm if with_qk_lnorm else torch.nn.Identity
         self.lnorm_q = lnorm(self.dim_head_proj, eps=norm_eps)
         self.lnorm_k = lnorm(self.dim_head_proj, eps=norm_eps)
@@ -250,6 +252,7 @@ class MultiSelfAttentionHeadLocal(torch.nn.Module):
         softcap=0.0,
         dim_aux=None,
         norm_eps=1e-5,
+        norm_affine=True,
         attention_dtype=torch.bfloat16,
         use_xsa=False,
         with_2d_rope=False,
@@ -275,7 +278,7 @@ class MultiSelfAttentionHeadLocal(torch.nn.Module):
         if norm_type == "LayerNorm":
             norm = partial(torch.nn.LayerNorm, elementwise_affine=False, eps=norm_eps)
         else:
-            norm = RMSNorm
+            norm = partial(RMSNorm, elementwise_affine=norm_affine)
 
         self.is_dit = is_dit
         self.dit_is_cond = dit_is_cond
@@ -308,7 +311,7 @@ class MultiSelfAttentionHeadLocal(torch.nn.Module):
         if qk_norm_type == "LayerNorm":
             qk_norm = partial(torch.nn.LayerNorm, elementwise_affine=False, eps=norm_eps)
         else:
-            qk_norm = RMSNorm
+            qk_norm = partial(RMSNorm, elementwise_affine=norm_affine)
         lnorm = qk_norm if with_qk_lnorm else torch.nn.Identity
         self.lnorm_q = lnorm(self.dim_head_proj, eps=norm_eps)
         self.lnorm_k = lnorm(self.dim_head_proj, eps=norm_eps)
@@ -382,6 +385,7 @@ class MultiCrossAttentionHeadVarlen(torch.nn.Module):
         softcap=0.0,
         dim_aux=None,
         norm_eps=1e-5,
+        norm_affine=True,
         attention_dtype=torch.bfloat16,
     ):
         super(MultiCrossAttentionHeadVarlen, self).__init__()
@@ -395,7 +399,7 @@ class MultiCrossAttentionHeadVarlen(torch.nn.Module):
         if norm_type == "LayerNorm":
             norm = partial(torch.nn.LayerNorm, elementwise_affine=False, eps=norm_eps)
         else:
-            norm = RMSNorm
+            norm = partial(RMSNorm, elementwise_affine=norm_affine)
 
         self.dim_head_proj = dim_embed_q // num_heads if dim_head_proj is None else dim_head_proj
 
@@ -422,7 +426,7 @@ class MultiCrossAttentionHeadVarlen(torch.nn.Module):
         if qk_norm_type == "LayerNorm":
             qk_norm = partial(torch.nn.LayerNorm, elementwise_affine=False, eps=norm_eps)
         else:
-            qk_norm = RMSNorm
+            qk_norm = partial(RMSNorm, elementwise_affine=norm_affine)
         lnorm = qk_norm if with_qk_lnorm else torch.nn.Identity
         self.lnorm_q = lnorm(self.dim_head_proj, eps=norm_eps)
         self.lnorm_k = lnorm(self.dim_head_proj, eps=norm_eps)
@@ -488,6 +492,7 @@ class MultiCrossAttentionHeadVarlenSlicedQ(torch.nn.Module):
         softcap=0.0,
         dim_aux=None,
         norm_eps=1e-5,
+        norm_affine=True,
         attention_dtype=torch.bfloat16,
     ):
         super(MultiCrossAttentionHeadVarlenSlicedQ, self).__init__()
@@ -502,7 +507,7 @@ class MultiCrossAttentionHeadVarlenSlicedQ(torch.nn.Module):
         if norm_type == "LayerNorm":
             norm = partial(torch.nn.LayerNorm, elementwise_affine=False, eps=norm_eps)
         else:
-            norm = RMSNorm
+            norm = partial(RMSNorm, elementwise_affine=norm_affine)
 
         self.dim_head_proj = dim_embed_q // num_heads if dim_head_proj is None else dim_head_proj
 
@@ -535,7 +540,7 @@ class MultiCrossAttentionHeadVarlenSlicedQ(torch.nn.Module):
         if qk_norm_type == "LayerNorm":
             qk_norm = partial(torch.nn.LayerNorm, elementwise_affine=False, eps=norm_eps)
         else:
-            qk_norm = RMSNorm
+            qk_norm = partial(RMSNorm, elementwise_affine=norm_affine)
         lnorm = qk_norm if with_qk_lnorm else torch.nn.Identity
         self.lnorm_q = lnorm(self.dim_head_proj, eps=norm_eps)
         self.lnorm_k = lnorm(self.dim_head_proj, eps=norm_eps)
@@ -603,6 +608,7 @@ class MultiSelfAttentionHead(torch.nn.Module):
         qk_norm_type=None,
         dim_aux=None,
         norm_eps=1e-5,
+        norm_affine=True,
         attention_dtype=torch.bfloat16,
         use_xsa=False,
         with_2d_rope=False,
@@ -632,7 +638,7 @@ class MultiSelfAttentionHead(torch.nn.Module):
         if norm_type == "LayerNorm":
             norm = partial(torch.nn.LayerNorm, elementwise_affine=False, eps=norm_eps)
         else:
-            norm = RMSNorm
+            norm = partial(RMSNorm, elementwise_affine=norm_affine)
 
         self.is_dit = is_dit
         self.dit_is_cond = dit_is_cond
@@ -666,7 +672,7 @@ class MultiSelfAttentionHead(torch.nn.Module):
         if qk_norm_type == "LayerNorm":
             qk_norm = partial(torch.nn.LayerNorm, elementwise_affine=False, eps=norm_eps)
         else:
-            qk_norm = RMSNorm
+            qk_norm = partial(RMSNorm, elementwise_affine=norm_affine)
         lnorm = qk_norm if with_qk_lnorm else torch.nn.Identity
         self.lnorm_q = lnorm(self.dim_head_proj, eps=norm_eps)
         self.lnorm_k = lnorm(self.dim_head_proj, eps=norm_eps)
@@ -737,6 +743,7 @@ class MultiCrossAttentionHead(torch.nn.Module):
         norm_type="LayerNorm",
         qk_norm_type=None,
         norm_eps=1e-5,
+        norm_affine=True,
         attention_dtype=torch.bfloat16,
         is_dit=False,
     ):
@@ -750,7 +757,7 @@ class MultiCrossAttentionHead(torch.nn.Module):
         if norm_type == "LayerNorm":
             norm = partial(torch.nn.LayerNorm, elementwise_affine=False, eps=norm_eps)
         else:
-            norm = RMSNorm
+            norm = partial(RMSNorm, elementwise_affine=norm_affine)
 
         assert dim_embed_q % num_heads == 0
         self.dim_head_proj = dim_embed_q // num_heads if dim_head_proj is None else dim_head_proj
@@ -782,7 +789,7 @@ class MultiCrossAttentionHead(torch.nn.Module):
         if qk_norm_type == "LayerNorm":
             qk_norm = partial(torch.nn.LayerNorm, elementwise_affine=False, eps=norm_eps)
         else:
-            qk_norm = RMSNorm
+            qk_norm = partial(RMSNorm, elementwise_affine=norm_affine)
         lnorm = qk_norm if with_qk_lnorm else torch.nn.Identity
         self.lnorm_q = lnorm(self.dim_head_proj, eps=norm_eps)
         self.lnorm_k = lnorm(self.dim_head_proj, eps=norm_eps)

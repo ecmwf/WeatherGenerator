@@ -50,7 +50,11 @@ class SelfAttentionBlock(nn.Module):
         if self.with_adanorm:
             self.mhsa_block = AdaLayerNormLayer(dim, dim_aux, self.mhsa, dropout_rate)
         else:
-            self.ln_sa = nn.LayerNorm(dim, eps=kwargs["attention_kwargs"]["norm_eps"])
+            self.ln_sa = nn.LayerNorm(
+                dim,
+                eps=kwargs["attention_kwargs"]["norm_eps"],
+                elementwise_affine=kwargs["attention_kwargs"]["norm_affine"],
+            )
             self.mhsa_block = lambda x, _, **kwargs: self.mhsa(self.ln_sa(x), **kwargs) + x
 
         approx_gelu = lambda: nn.GELU(approximate="tanh")
@@ -62,6 +66,7 @@ class SelfAttentionBlock(nn.Module):
             mlp_type=mlp_type,
             nonlin=approx_gelu,
             with_residual=False,
+            norm_affine=kwargs["attention_kwargs"]["norm_affine"],
         )
         if self.with_adanorm:
             self.mlp_fn = lambda x, **kwargs: self.mlp(x)
@@ -134,7 +139,11 @@ class CrossAttentionBlock(nn.Module):
             if self.with_adanorm:
                 self.mhsa_block = AdaLayerNormLayer(dim_q, dim_aux, self.mhsa, dropout_rate)
             else:
-                self.ln_sa = nn.LayerNorm(dim_q, eps=kwargs["attention_kwargs"]["norm_eps"])
+                self.ln_sa = nn.LayerNorm(
+                    dim_q,
+                    eps=kwargs["attention_kwargs"]["norm_eps"],
+                    elementwise_affine=kwargs["attention_kwargs"]["norm_affine"],
+                )
                 self.mhsa_block = lambda x, _, **kwargs: self.mhsa(self.ln_sa(x), **kwargs) + x
 
         self.cross_attn = MultiCrossAttentionHeadVarlen(
@@ -147,7 +156,11 @@ class CrossAttentionBlock(nn.Module):
         if self.with_adanorm:
             self.cross_attn_block = AdaLayerNormLayer(dim_q, dim_aux, self.cross_attn, dropout_rate)
         else:
-            self.ln_ca = nn.LayerNorm(dim_q, eps=kwargs["attention_kwargs"]["norm_eps"])
+            self.ln_ca = nn.LayerNorm(
+                dim_q,
+                eps=kwargs["attention_kwargs"]["norm_eps"],
+                elementwise_affine=kwargs["attention_kwargs"]["norm_affine"],
+            )
             self.cross_attn_block = (
                 lambda x, _, **kwargs: self.cross_attn(self.ln_ca(x), **kwargs) + x
             )
@@ -161,12 +174,17 @@ class CrossAttentionBlock(nn.Module):
                 mlp_type=mlp_type,
                 nonlin=approx_gelu,
                 with_residual=False,
+                norm_affine=kwargs["attention_kwargs"]["norm_affine"],
             )
             if self.with_adanorm:
                 self.mlp_fn = lambda x, **kwargs: self.mlp(x)
                 self.mlp_block = AdaLayerNormLayer(dim_q, dim_aux, self.mlp_fn, dropout_rate)
             else:
-                self.ln_mlp = nn.LayerNorm(dim_q, eps=kwargs["attention_kwargs"]["norm_eps"])
+                self.ln_mlp = nn.LayerNorm(
+                    dim_q,
+                    eps=kwargs["attention_kwargs"]["norm_eps"],
+                    elementwise_affine=kwargs["attention_kwargs"]["norm_affine"],
+                )
                 self.mlp_block = lambda x, _, **kwargs: self.mlp(self.ln_mlp(x)) + x
         else:
             self.mlp_block = lambda x, _, **kwargs: x
@@ -243,6 +261,7 @@ class OriginalPredictionBlock(nn.Module):
                 softcap=0.0,
                 dim_aux=dim_aux,
                 norm_eps=attention_kwargs["norm_eps"],
+                norm_affine=attention_kwargs["norm_affine"],
                 attention_dtype=get_dtype(self.cf.attention_dtype),
             )
         )
@@ -260,6 +279,7 @@ class OriginalPredictionBlock(nn.Module):
                     qk_norm_type=self.cf.qk_norm_type,
                     dim_aux=dim_aux,
                     norm_eps=self.cf.norm_eps,
+                    norm_affine=self.cf.norm_affine,
                     attention_dtype=get_dtype(self.cf.attention_dtype),
                     use_xsa=self.cf.get("use_xsa", False),
                 )
@@ -277,6 +297,7 @@ class OriginalPredictionBlock(nn.Module):
                 norm_type=self.cf.norm_type,
                 dim_aux=(dim_aux if self.cf.pred_mlp_adaln else None),
                 norm_eps=self.cf.mlp_norm_eps,
+                norm_affine=self.cf.norm_affine,
             )
         )
 

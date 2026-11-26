@@ -25,6 +25,8 @@
 # ----------------------------------------------------------------------------
 
 
+from functools import partial
+
 import torch
 import torch.nn as nn
 
@@ -74,6 +76,7 @@ class MLP(torch.nn.Module):
         norm_type="LayerNorm",
         dim_aux=None,
         norm_eps=1e-5,
+        norm_affine=True,
         mlp_type="mlp",
         name: str | None = None,
         is_dit=False,
@@ -104,7 +107,8 @@ class MLP(torch.nn.Module):
 
         self.layers = torch.nn.ModuleList()
 
-        norm = torch.nn.LayerNorm if norm_type == "LayerNorm" else RMSNorm
+        norm_cls = torch.nn.LayerNorm if norm_type == "LayerNorm" else RMSNorm
+        norm = partial(norm_cls, elementwise_affine=norm_affine)
 
         if is_dit:
             if dit_is_cond:

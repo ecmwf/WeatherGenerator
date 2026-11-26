@@ -50,6 +50,7 @@ def _create_teacher_heads(
             use_class_token,
             use_patch_token,
             default_mlp_type=(cf.get("mlp_type", "mlp") if cf is not None else "mlp"),
+            norm_affine=(cf.get("norm_affine", True) if cf is not None else True),
         )
     elif head_type == "transformer":
         if cf is None:
@@ -85,7 +86,9 @@ def prepare_encoder_teacher(model: nn.Module, training_cfg, override_cfg) -> Non
 
     # Ensure latent_pre_norm exists (teacher may not have had SSL training)
     if model.latent_pre_norm is None:
-        model.latent_pre_norm = nn.LayerNorm(teacher_dim_embed)
+        model.latent_pre_norm = nn.LayerNorm(
+            teacher_dim_embed, elementwise_affine=override_cfg.get("norm_affine", True)
+        )
 
     # Create fresh latent heads from student's SSL config
     model.latent_heads = nn.ModuleDict()

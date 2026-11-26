@@ -7,6 +7,8 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
+from functools import partial
+
 import numpy as np
 import torch
 from torch.utils.checkpoint import checkpoint
@@ -33,6 +35,7 @@ class StreamEmbedTransformer(torch.nn.Module):
         dropout_rate=0.0,
         dropout_final_rate=0.1,
         norm_type="LayerNorm",
+        norm_affine=True,
         mlp_type="mlp",
         use_xsa=False,
         unembed_mode="full",
@@ -64,7 +67,8 @@ class StreamEmbedTransformer(torch.nn.Module):
         self.unembed_mode = unembed_mode
         self.dropout_final_rate = dropout_final_rate
 
-        norm = torch.nn.LayerNorm if norm_type == "LayerNorm" else RMSNorm
+        norm_cls = torch.nn.LayerNorm if norm_type == "LayerNorm" else RMSNorm
+        norm = partial(norm_cls, elementwise_affine=norm_affine)
 
         self.layers = torch.nn.ModuleList()
         for _ in range(self.num_blocks):
@@ -76,6 +80,7 @@ class StreamEmbedTransformer(torch.nn.Module):
                     with_qk_lnorm=True,
                     with_flash=True,
                     use_xsa=self.use_xsa,
+                    norm_affine=norm_affine,
                 )
             )
             self.layers.append(
@@ -86,6 +91,7 @@ class StreamEmbedTransformer(torch.nn.Module):
                     dropout_rate=dropout_rate,
                     mlp_type=self.mlp_type,
                     with_residual=True,
+                    norm_affine=norm_affine,
                 )
             )
 

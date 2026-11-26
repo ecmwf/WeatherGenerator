@@ -67,6 +67,7 @@ class EmbeddingEngine(torch.nn.Module):
                     dropout_rate=self.cf.embed_dropout_rate,
                     dropout_final_rate=self.cf.get("embed_final_dropout_rate", 0.1),
                     norm_type=self.cf.norm_type,
+                    norm_affine=self.cf.norm_affine,
                     mlp_type=self.cf.get("mlp_type", "mlp"),
                     use_xsa=self.cf.get("use_xsa", False),
                     unembed_mode=self.cf.embed_unembed_mode,
@@ -252,6 +253,7 @@ class LocalAssimilationEngine(torch.nn.Module):
                     norm_type=self.cf.norm_type,
                     qk_norm_type=self.cf.get("qk_norm_type", self.cf.norm_type),
                     norm_eps=self.cf.norm_eps,
+                    norm_affine=self.cf.norm_affine,
                     attention_dtype=get_dtype(self.cf.attention_dtype),
                 )
             )
@@ -264,6 +266,7 @@ class LocalAssimilationEngine(torch.nn.Module):
                     mlp_type=self.cf.get("mlp_type", "mlp"),
                     norm_type=self.cf.norm_type,
                     norm_eps=self.cf.mlp_norm_eps,
+                    norm_affine=self.cf.norm_affine,
                 )
             )
 
@@ -300,6 +303,7 @@ class Local2GlobalAssimilationEngine(torch.nn.Module):
                 norm_type=self.cf.norm_type,
                 qk_norm_type=self.cf.get("qk_norm_type", self.cf.norm_type),
                 norm_eps=self.cf.norm_eps,
+                norm_affine=self.cf.norm_affine,
                 attention_dtype=get_dtype(self.cf.attention_dtype),
             )
         )
@@ -315,6 +319,7 @@ class Local2GlobalAssimilationEngine(torch.nn.Module):
                     mlp_type=self.cf.get("mlp_type", "mlp"),
                     norm_type=self.cf.norm_type,
                     norm_eps=self.cf.mlp_norm_eps,
+                    norm_affine=self.cf.norm_affine,
                 )
             )
             self.ae_adapter.append(
@@ -331,6 +336,7 @@ class Local2GlobalAssimilationEngine(torch.nn.Module):
                     norm_type=self.cf.norm_type,
                     qk_norm_type=self.cf.get("qk_norm_type", self.cf.norm_type),
                     norm_eps=self.cf.norm_eps,
+                    norm_affine=self.cf.norm_affine,
                     attention_dtype=get_dtype(self.cf.attention_dtype),
                 )
             )
@@ -376,6 +382,7 @@ class Local2GlobalSumEngine(torch.nn.Module):
                     dropout_rate=cf.ae_adapter_dropout_rate,
                     norm_type=cf.norm_type,
                     norm_eps=cf.mlp_norm_eps,
+                    norm_affine=cf.norm_affine,
                 )
             )
 
@@ -441,6 +448,7 @@ class QueryAggregationEngine(torch.nn.Module):
                         norm_type=self.cf.norm_type,
                         qk_norm_type=self.cf.get("qk_norm_type", self.cf.norm_type),
                         norm_eps=self.cf.norm_eps,
+                        norm_affine=self.cf.norm_affine,
                         attention_dtype=get_dtype(self.cf.attention_dtype),
                         with_2d_rope=self.cf.get("rope_2D", False),
                         rope_2d_base=self.cf.get("rope_2D_base", 10000.0),
@@ -461,6 +469,7 @@ class QueryAggregationEngine(torch.nn.Module):
                         norm_type=self.cf.norm_type,
                         qk_norm_type=self.cf.get("qk_norm_type", self.cf.norm_type),
                         norm_eps=self.cf.norm_eps,
+                        norm_affine=self.cf.norm_affine,
                         attention_dtype=get_dtype(self.cf.attention_dtype),
                     )
                 )
@@ -475,6 +484,7 @@ class QueryAggregationEngine(torch.nn.Module):
                     mlp_type=self.cf.get("mlp_type", "mlp"),
                     norm_type=self.cf.norm_type,
                     norm_eps=self.cf.mlp_norm_eps,
+                    norm_affine=self.cf.norm_affine,
                 )
             )
 
@@ -524,6 +534,7 @@ class GlobalAssimilationEngine(torch.nn.Module):
                         norm_type=self.cf.norm_type,
                         qk_norm_type=self.cf.get("qk_norm_type", self.cf.norm_type),
                         norm_eps=self.cf.norm_eps,
+                        norm_affine=self.cf.norm_affine,
                         attention_dtype=get_dtype(self.cf.attention_dtype),
                         with_2d_rope=self.cf.get("rope_2D", False),
                         rope_2d_base=self.cf.get("rope_2D_base", 10000.0),
@@ -543,6 +554,7 @@ class GlobalAssimilationEngine(torch.nn.Module):
                         norm_type=self.cf.norm_type,
                         qk_norm_type=self.cf.get("qk_norm_type", self.cf.norm_type),
                         norm_eps=self.cf.norm_eps,
+                        norm_affine=self.cf.norm_affine,
                         attention_dtype=get_dtype(self.cf.attention_dtype),
                         with_2d_rope=self.cf.get("rope_2D", False),
                         rope_2d_base=self.cf.get("rope_2D_base", 10000.0),
@@ -559,6 +571,7 @@ class GlobalAssimilationEngine(torch.nn.Module):
                     mlp_type=self.cf.get("mlp_type", "mlp"),
                     norm_type=self.cf.norm_type,
                     norm_eps=self.cf.mlp_norm_eps,
+                    norm_affine=self.cf.norm_affine,
                 )
             )
         if self.cf.get("ae_global_trailing_layer_norm", False):
@@ -718,6 +731,7 @@ class ForecastingEngine(ForecastEngineBase):
                             qk_norm_type=self.cf.get("qk_norm_type", self.cf.norm_type),
                             dim_aux=dim_aux,
                             norm_eps=self.cf.norm_eps,
+                            norm_affine=self.cf.norm_affine,
                             attention_dtype=get_dtype(self.cf.attention_dtype),
                             with_2d_rope=with_2d_rope,
                             rope_2d_base=self.cf.get("rope_2D_base", 10000.0),
@@ -740,6 +754,7 @@ class ForecastingEngine(ForecastEngineBase):
                             qk_norm_type=self.cf.get("qk_norm_type", self.cf.norm_type),
                             dim_aux=dim_aux,
                             norm_eps=self.cf.norm_eps,
+                            norm_affine=self.cf.norm_affine,
                             attention_dtype=get_dtype(self.cf.attention_dtype),
                             with_2d_rope=with_2d_rope,
                             rope_2d_base=self.cf.get("rope_2D_base", 10000.0),
@@ -762,6 +777,7 @@ class ForecastingEngine(ForecastEngineBase):
                             norm_type=self.cf.norm_type,
                             qk_norm_type=self.cf.get("qk_norm_type", self.cf.norm_type),
                             norm_eps=self.cf.norm_eps,
+                            norm_affine=self.cf.norm_affine,
                             attention_dtype=get_dtype(self.cf.attention_dtype),
                             is_dit=diff_cf.get("enabled", False),
                         )
@@ -778,6 +794,7 @@ class ForecastingEngine(ForecastEngineBase):
                         norm_type=self.cf.norm_type,
                         dim_aux=dim_aux,
                         norm_eps=self.cf.mlp_norm_eps,
+                        norm_affine=self.cf.norm_affine,
                         is_dit=diff_cf.get("enabled", False),
                         dit_is_cond=self.conditioning == "ada_ln",
                     )
@@ -980,6 +997,7 @@ class TargetPredictionEngineClassic(nn.Module):
                     softcap=self.softcap,
                     dim_aux=self.dim_coord_in,
                     norm_eps=self.cf.norm_eps,
+                    norm_affine=self.cf.norm_affine,
                     attention_dtype=get_dtype(self.cf.attention_dtype),
                 )
             )
@@ -998,6 +1016,7 @@ class TargetPredictionEngineClassic(nn.Module):
                         qk_norm_type=self.cf.get("qk_norm_type", self.cf.norm_type),
                         dim_aux=self.dim_coord_in,
                         norm_eps=self.cf.norm_eps,
+                        norm_affine=self.cf.norm_affine,
                         attention_dtype=get_dtype(self.cf.attention_dtype),
                     )
                 )
@@ -1014,6 +1033,7 @@ class TargetPredictionEngineClassic(nn.Module):
                     norm_type=self.cf.norm_type,
                     dim_aux=(self.dim_coord_in if self.cf.pred_mlp_adaln else None),
                     norm_eps=self.cf.mlp_norm_eps,
+                    norm_affine=self.cf.norm_affine,
                 )
             )
 
@@ -1097,11 +1117,15 @@ class TargetPredictionEngine(nn.Module):
             "softcap": self.softcap,
             "dim_aux": self.dim_coord_in,
             "norm_eps": self.cf.norm_eps,
+            "norm_affine": self.cf.norm_affine,
             "attention_dtype": get_dtype(self.cf.attention_dtype),
         }
         self.tte = nn.ModuleList()
-        self.output_in_norm = nn.LayerNorm(self.dims_embed[0])
-        self.latent_in_norm = nn.LayerNorm(self.cf.ae_global_dim_embed)
+        norm_affine = self.cf.norm_affine
+        self.output_in_norm = nn.LayerNorm(self.dims_embed[0], elementwise_affine=norm_affine)
+        self.latent_in_norm = nn.LayerNorm(
+            self.cf.ae_global_dim_embed, elementwise_affine=norm_affine
+        )
         self.final_norm = nn.Identity()  # nn.RMSNorm(self.dims_embed[-1])
         self.dropout = nn.Dropout(0.2)
         self.pos_embed = nn.Parameter(torch.empty(1, 9, self.cf.ae_global_dim_embed))
@@ -1244,12 +1268,16 @@ class DeepSSLFusion(nn.Module):
     encoder levels are concatenated and projected back to the embedding dimension.
     """
 
-    def __init__(self, num_levels: int, dim_embed: int, hidden_factor: int = 2):
+    def __init__(
+        self, num_levels: int, dim_embed: int, hidden_factor: int = 2, norm_affine: bool = True
+    ):
         super().__init__()
         # Intermediate encoder levels are tapped before the encoder's final LayerNorm, so they
         # arrive on very different (and much larger) scales than the final level. Normalize each
         # level before concatenating so the fusion and the downstream SSL head see a common scale.
-        self.level_norms = nn.ModuleList([nn.LayerNorm(dim_embed) for _ in range(num_levels)])
+        self.level_norms = nn.ModuleList([
+                nn.LayerNorm(dim_embed, elementwise_affine=norm_affine) for _ in range(num_levels)
+            ])
         self.proj = nn.Sequential(
             nn.Linear(num_levels * dim_embed, hidden_factor * dim_embed, bias=False),
             nn.GELU(),
@@ -1318,6 +1346,7 @@ class LatentPredictionHeadTransformer(nn.Module):
                     qk_norm_type=self.global_cf.qk_norm_type,
                     # dim_aux=dim_aux,
                     norm_eps=self.global_cf.norm_eps,
+                    norm_affine=self.global_cf.norm_affine,
                     attention_dtype=get_dtype(self.global_cf.attention_dtype),
                 )
             )
@@ -1333,6 +1362,7 @@ class LatentPredictionHeadTransformer(nn.Module):
                     norm_type=self.global_cf.norm_type,
                     # dim_aux=dim_aux,
                     norm_eps=self.global_cf.mlp_norm_eps,
+                    norm_affine=self.global_cf.norm_affine,
                 )
             )
 
@@ -1377,6 +1407,7 @@ class LatentPredictionHeadMLP(nn.Module):
         use_class_token: bool,
         use_patch_token: bool,
         default_mlp_type: str = "mlp",
+        norm_affine: bool = True,
     ):
         super().__init__()
 
@@ -1399,6 +1430,7 @@ class LatentPredictionHeadMLP(nn.Module):
             hidden_factor,
             pre_layer_norm=False,
             mlp_type=loss_conf.get("mlp_type", default_mlp_type),
+            norm_affine=norm_affine,
         )
 
     def forward(self, x: LatentState):

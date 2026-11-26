@@ -67,17 +67,6 @@ def freeze_weights(block):
         p.requires_grad = False
 
 
-@torch.no_grad()
-def uniform_div_(tensor: torch.Tensor, divisor: float) -> torch.Tensor:
-    """
-    In-place U[0, 1) / divisor, bit-identical to torch.rand(...) / divisor (which uniform_(0,
-    1/divisor) is not unless 1/divisor is exact). The muP init recorder treats it as an init call
-    (InitRecorder), so call it through this module (model_utils.uniform_div_).
-    """
-    torch.nn.init.uniform_(tensor, 0.0, 1.0)
-    return tensor.div_(divisor)
-
-
 def reset_all_parameters(module: torch.nn.Module) -> None:
     """
     Re-initialise every parameter of module and its submodules as at construction: calls each

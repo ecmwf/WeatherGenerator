@@ -13,7 +13,6 @@ from torch.utils.checkpoint import checkpoint
 
 from weathergen.common.config import Config
 from weathergen.datasets.batch import ModelBatch
-from weathergen.model import utils as model_utils
 from weathergen.model.engines import (
     EmbeddingEngine,
     GlobalAssimilationEngine,
@@ -371,7 +370,7 @@ class EncoderModule(torch.nn.Module):
     def _init_queries(self):
         """Queries (and aux tokens) U[0, 1) / D, per-cell queries with cell metadata."""
         cf = self.cf
-        model_utils.uniform_div_(self.q_cells, cf.ae_global_dim_embed)
+        self.q_cells.uniform_().div_(cf.ae_global_dim_embed)
         if cf.ae_local_queries_per_cell:
             q_cells = self.q_cells
             # add meta data
@@ -393,7 +392,7 @@ class EncoderModule(torch.nn.Module):
             q_cells[:, :, -9] = torch.arange(cf.ae_local_num_queries)
             q_cells[:, :, -10] = torch.arange(cf.ae_local_num_queries)
         if self.q_aux is not None:
-            model_utils.uniform_div_(self.q_aux, cf.ae_global_dim_embed)
+            self.q_aux.uniform_().div_(cf.ae_global_dim_embed)
 
     def reset_parameters(self):
         self._init_queries()

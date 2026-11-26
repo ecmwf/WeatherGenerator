@@ -15,7 +15,7 @@ import torch.nn.functional as F
 
 # from https://github.com/meta-llama/llama/blob/main/llama/model.py
 class RMSNorm(torch.nn.Module):
-    def __init__(self, dim: int, eps: float = 1e-6):
+    def __init__(self, dim: int, eps: float = 1e-6, elementwise_affine: bool = True):
         """
         Initialize the RMSNorm normalization layer.
 
@@ -23,15 +23,19 @@ class RMSNorm(torch.nn.Module):
             dim (int): The dimension of the input tensor.
             eps (float, optional): A small value added to the denominator for numerical stability.
             Default is 1e-6.
+            elementwise_affine (bool, optional): If False, there is no learnable scale.
 
         Attributes:
             eps (float): A small value added to the denominator for numerical stability.
-            weight (nn.Parameter): Learnable scaling parameter.
+            weight (nn.Parameter | None): Learnable scaling parameter (None without affine).
 
         """
         super().__init__()
         self.eps = eps
-        self.weight = torch.nn.Parameter(torch.empty(dim))
+        if elementwise_affine:
+            self.weight = torch.nn.Parameter(torch.empty(dim))
+        else:
+            self.register_parameter("weight", None)
         self.reset_parameters()
 
     def reset_parameters(self):
@@ -65,47 +69,6 @@ class RMSNorm(torch.nn.Module):
         """
         output = self._norm(x.float()).type_as(x)
         return output if self.weight is None else output * self.weight
-
-
-class FixedScaleNorm(torch.nn.Module):
-    """Wraps an affine-free norm and multiplies its output by a fixed (non-learnable) scale."""
-
-    def __init__(self, norm: torch.nn.Module, scale: float):
-        super().__init__()
-        self.norm = norm
-        self.scale = scale
-
-    def forward(self, x):
-        return self.norm(x) * self.scale
-
-
-def _drop_affine(module: torch.nn.Module) -> None:
-    if isinstance(module, torch.nn.LayerNorm):
-        module.elementwise_affine = False
-        module.register_parameter("bias", None)
-    module.register_parameter("weight", None)
-
-
-def strip_norm_affine(model: torch.nn.Module, norm_affine: bool, qk_norm_scale: float | None):
-    """Remove learnable norm parameters after the model is built.
-
-    norm_affine=False drops weight and bias of every LayerNorm and RMSNorm. qk_norm_scale drops the
-    affine of the query/key norms (lnorm_q, lnorm_k) and multiplies their output by that fixed scale
-    instead, which bounds every attention logit by qk_norm_scale**2 * sqrt(dim_head).
-    """
-    is_norm = (torch.nn.LayerNorm, RMSNorm)
-    qk_names = ("lnorm_q", "lnorm_k")
-    for parent in list(model.modules()):
-        for name, child in list(parent.named_children()):
-            if not isinstance(child, is_norm):
-                continue
-            if qk_norm_scale is not None and name in qk_names:
-                _drop_affine(child)
-                setattr(parent, name, FixedScaleNorm(child, qk_norm_scale))
-            elif not norm_affine and (
-                child.weight is not None or getattr(child, "bias", None) is not None
-            ):
-                _drop_affine(child)
 
 
 class AdaLNZero(torch.nn.Module):

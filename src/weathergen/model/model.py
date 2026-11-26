@@ -41,7 +41,6 @@ from weathergen.model.engines import (
 )
 from weathergen.model.layers import MLP, NamedLinear
 from weathergen.model.model_output import ModelOutput
-from weathergen.model.norms import strip_norm_affine
 from weathergen.model.utils import get_num_parameters, reset_all_parameters, resolve_num_heads
 from weathergen.utils.distributed import is_root
 from weathergen.utils.utils import get_dtype, is_stream_reconstructed
@@ -354,6 +353,7 @@ class Model(torch.nn.Module):
                 use_class_token=use_class_token,
                 use_patch_token=use_patch_token,
                 default_mlp_type=global_cfg.get("mlp_type", "mlp"),
+                norm_affine=global_cfg.get("norm_affine", True),
             )
         elif loss_cfg["head"].lower() == "transformer":
             return LatentPredictionHeadTransformer(
@@ -471,6 +471,7 @@ class Model(torch.nn.Module):
                             dropout_rate=dropout_rate,
                             mlp_type=self.cf.get("mlp_type", "mlp"),
                             norm_eps=self.cf.mlp_norm_eps,
+                            norm_affine=self.cf.norm_affine,
                             name=f"embed_target_coords_{stream_name}",
                         )
                     else:
@@ -624,7 +625,9 @@ class Model(torch.nn.Module):
             num_taps = len(deep_ssl_cfg.tap_after)
             num_levels = num_taps + 1  # taps + final output
             hidden_factor = deep_ssl_cfg.get("fusion_hidden_factor", 2)
-            self.deep_ssl_fusion = DeepSSLFusion(num_levels, cf.ae_global_dim_embed, hidden_factor)
+            self.deep_ssl_fusion = DeepSSLFusion(
+                num_levels, cf.ae_global_dim_embed, hidden_factor, norm_affine=cf.norm_affine
+            )
 
             # Per-level output projections: one per latent head per level
             # Skip identity heads (teacher model) — they have no learnable projection
@@ -636,8 +639,6 @@ class Model(torch.nn.Module):
                 self.deep_ssl_level_projections[head_name] = nn.ModuleList(
                     [nn.Linear(out_dim, out_dim, bias=False) for _ in range(num_levels)]
                 )
-
-        strip_norm_affine(self, cf.get("norm_affine", True), cf.get("qk_norm_scale", None))
 
         return self
 
