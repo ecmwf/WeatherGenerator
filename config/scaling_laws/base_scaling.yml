@@ -15,8 +15,8 @@
 #   ae_global_dim_embed = 512 * s, ae_local_dim_embed = 256 * s. The base (s = 1) is the small
 #   proxy model on which the muP hyperparameters (lr_max, init_std, vector_init_std,
 #   weight_decay_per_step) are tuned, so the tuned values are written here as found and all muP
-#   multipliers are 1 at the proxy. This file alone is the proxy (with fe_num_blocks = 6 from the
-#   default config); width_s2.yml / width_s4.yml (= the default 2048 / 1024 model) scale it up.
+#   multipliers are 1 at the proxy. This file alone is the proxy (120.8M params);
+#   width_s2.yml / width_s4.yml (= rrvj7vjv's 2048 / 1024 model, 1.18B) scale it up.
 #   The width keys are exactly the
 #   keys of training_config.optimizer.mup.base_dims; s is derived from them and must be the same
 #   for every width key (startup error otherwise). To scale another dim (e.g. diffusion.latent_dim,
@@ -29,7 +29,7 @@
 #   Examples: width_s2.yml, width_s4.yml.
 #
 # Depth: fe_num_blocks (forecast engine, 16 here), e.g. --options fe_num_blocks=12.
-#   muP here only covers width: hyperparameters tuned at depth 6 are not guaranteed to transfer
+#   muP here only covers width: hyperparameters tuned at this depth are not guaranteed to transfer
 #   to other depths (that needs a depth parametrization, e.g. depth-muP / CompleteP).
 #
 # Unique data U: training_config.start_date / end_date (year subsets of 1979-2022). The number of
@@ -101,16 +101,30 @@ train_logging:
 data_loading:
   exact_epochs: True
   memory_pinning: False
+  # fixed (rrvj7vjv's): every run of the study sees the same data order (and, with exact epochs,
+  # the same windows per pass); the init seed stays random
+  rng_seed: 1785859974
+
+# validate on the raw weights (no EMA copy)
+validation_config:
+  validate_with_ema:
+    enabled: False
 
 training_config:
   # no batch-size scaling (see optimizer.batch_size_scaling): lr_max and the adamw betas are
-  # used as written. lr_max / lr_final_decay are today's effective values on one node
-  # (5e-5 * sqrt(4), 1e-6 * sqrt(4)), PLACEHOLDERS: tune lr_max at the proxy (s = 1) in Phase 0;
-  # under muP hidden/output layers at width factor s get lr_max / s.
+  # used as written, for the global batch of 8 time windows (2 nodes x 4 GPUs x 1, as rrvj7vjv);
+  # changing the GPU count changes the batch and needs re-tuning.
+  # lr_max: PLACEHOLDER, tuned at the proxy (s = 1) in Phase 0 (config/scaling_laws/mup_tuning.md).
+  # rrvj7vjv's effective peak lr was 8e-5 * sqrt(8) = 2.3e-4 at s = 4, i.e. 9e-4 for its hidden
+  # layers in muP terms at s = 1. Under muP hidden/output layers at width factor s get lr_max / s.
+  # Schedule: warmup 5%, constant, linear cooldown to 0 over the last 20% of the planned steps
+  # (fractions of the steps, so the same for every run length and GPU count).
+  # lr_final_decay is unused by the constant decay policy.
   learning_rate_scheduling:
-    lr_max: 1.0e-4
+    lr_max: 1.0e-3
     lr_final_decay: 2.0e-6
-    num_steps_warmup: 256
+    warmup_fraction: 0.05
+    cooldown_fraction: 0.2
   # rrvj7vjv's training period and length (the data / epoch sweeps change these)
   start_date: "1980-01-01T00:00"
   num_mini_epochs: 24
@@ -128,8 +142,8 @@ training_config:
     # per-step shrink (and the decay timescale 1 / weight_decay_per_step steps) is the same for
     # every width and lr_max
     weight_decay_mode: "lr_independent"
-    # PLACEHOLDER, must be tuned: shrink per step at peak lr, today's weight_decay 0.1 * lr_max
-    # 1e-4 on one node (timescale 1e5 steps).
+    # PLACEHOLDER, tuned in Phase 0: shrink per step at peak lr (timescale 1e5 steps = 4.1x the
+    # 24,576 steps of this config on 8 GPUs).
     # lambda is fixed for the whole study, but its optimum depends on the decay timescale
     # 1 / lambda relative to the training length (tokens per parameter), so it MUST be re-checked
     # for the data and epoch sweeps. The trainer logs the timescale in steps, in fractions of the
