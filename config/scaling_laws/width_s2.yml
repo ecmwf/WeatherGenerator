@@ -7,7 +7,7 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
-# Width factor s = 0.5 on top of base_scaling.yml: all width dims together (s is derived from
+# Width factor s = 2 on top of base_scaling.yml: all width dims together (s is derived from
 # training_config.optimizer.mup.base_dims).
 ae_global_dim_embed: 1024
 ae_local_dim_embed: 512

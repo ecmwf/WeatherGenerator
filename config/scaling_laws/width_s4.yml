@@ -1,0 +1,13 @@
+# (C) Copyright 2025 WeatherGenerator contributors.
+#
+# This software is licensed under the terms of the Apache Licence Version 2.0
+# which can be obtained at http://www.apache.org/licenses/LICENSE-2.0.
+#
+# In applying this licence, ECMWF does not waive the privileges and immunities
+# granted to it by virtue of its status as an intergovernmental organisation
+# nor does it submit to any jurisdiction.
+
+# Width factor s = 4 on top of base_scaling.yml: all width dims together (s is derived from
+# training_config.optimizer.mup.base_dims).
+ae_global_dim_embed: 2048
+ae_local_dim_embed: 1024
