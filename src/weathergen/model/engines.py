@@ -1275,9 +1275,9 @@ class DeepSSLFusion(nn.Module):
         # Intermediate encoder levels are tapped before the encoder's final LayerNorm, so they
         # arrive on very different (and much larger) scales than the final level. Normalize each
         # level before concatenating so the fusion and the downstream SSL head see a common scale.
-        self.level_norms = nn.ModuleList([
-                nn.LayerNorm(dim_embed, elementwise_affine=norm_affine) for _ in range(num_levels)
-            ])
+        self.level_norms = nn.ModuleList(
+            [nn.LayerNorm(dim_embed, elementwise_affine=norm_affine) for _ in range(num_levels)]
+        )
         self.proj = nn.Sequential(
             nn.Linear(num_levels * dim_embed, hidden_factor * dim_embed, bias=False),
             nn.GELU(),
