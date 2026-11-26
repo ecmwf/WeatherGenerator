@@ -16,6 +16,44 @@ import torch.nn as nn
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_HEAD_DIM = 128
+
+
+def resolve_num_heads(cf):
+    """
+    Fill in attention head counts given as null from the corresponding head dim:
+    num_heads = dim // head_dim, with head_dim from `<prefix>_head_dim` (default 128). With a fixed
+    head dim the attention scale 1/sqrt(head_dim) does not change with width (muP-compatible).
+
+        ae_local_num_heads        <- ae_local_dim_embed // ae_local_head_dim
+        ae_global_num_heads       <- ae_global_dim_embed // ae_global_head_dim
+        ae_aggregation_num_heads  <- ae_global_dim_embed // ae_aggregation_head_dim
+        fe_num_heads              <- (diffusion.latent_dim or ae_global_dim_embed) // fe_head_dim
+        ae_adapter_num_heads      <- ae_global_dim_embed // ae_adapter_embed
+                                     (ae_adapter_embed already is the adapter's head dim)
+
+    Returns cf unchanged if no head count is null, else an updated copy.
+    """
+    from omegaconf import OmegaConf
+
+    fe_dim = cf.get("diffusion", {}).get("latent_dim", None) or cf.ae_global_dim_embed
+    rules = {
+        "ae_local_num_heads": (cf.ae_local_dim_embed, "ae_local_head_dim"),
+        "ae_global_num_heads": (cf.ae_global_dim_embed, "ae_global_head_dim"),
+        "ae_aggregation_num_heads": (cf.ae_global_dim_embed, "ae_aggregation_head_dim"),
+        "fe_num_heads": (fe_dim, "fe_head_dim"),
+        "ae_adapter_num_heads": (cf.ae_global_dim_embed, "ae_adapter_embed"),
+    }
+    updates = {}
+    for key, (dim, head_dim_key) in rules.items():
+        if key in cf and cf.get(key) is None:
+            head_dim = cf.get(head_dim_key, None) or DEFAULT_HEAD_DIM
+            assert dim % head_dim == 0, f"{key}: {dim} not divisible by {head_dim_key}={head_dim}"
+            updates[key] = dim // head_dim
+    if not updates:
+        return cf
+    return OmegaConf.merge(cf, updates)
+
 
 def get_num_parameters(block):
     nps = filter(lambda p: p.requires_grad, block.parameters())

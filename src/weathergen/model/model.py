@@ -45,7 +45,7 @@ from weathergen.model.engines import (
 from weathergen.model.layers import MLP, NamedLinear
 from weathergen.model.model_output import ModelOutput
 from weathergen.model.norms import strip_norm_affine
-from weathergen.model.utils import get_num_parameters
+from weathergen.model.utils import get_num_parameters, resolve_num_heads
 from weathergen.utils.distributed import is_root
 from weathergen.utils.utils import get_dtype, is_stream_reconstructed
 
@@ -307,6 +307,9 @@ class Model(torch.nn.Module):
                 embedding
         """
         super(Model, self).__init__()
+
+        # null *_num_heads -> dim // *_head_dim
+        cf = resolve_num_heads(cf)
 
         self._noise = None
 
