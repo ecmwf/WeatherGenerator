@@ -8,7 +8,6 @@
 # In applying this licence, ECMWF does not waive the privileges and immunities
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
-import contextlib
 import copy
 import json
 import logging
@@ -55,7 +54,10 @@ from weathergen.train.utils import (
 from weathergen.utils.distributed import is_root
 from weathergen.utils.inference_logger import EXTRA_INFERENCE_WRITERS
 from weathergen.utils.performance import NullThroughputTracker, ThroughputTracker
-from weathergen.utils.scaling import measure_train_step_flops, naive_train_flops_per_sample
+from weathergen.utils.scaling import (
+    measure_train_flops_from_forward,
+    naive_train_flops_per_sample,
+)
 from weathergen.utils.train_logger import (
     ScalarMetricsJSONLWriter,
     TrainLogger,
@@ -840,84 +842,89 @@ class Trainer(TrainerBase):
 
             batch.to_device(self.device)
 
-            # measure FLOPs of the first training step (forward + loss + backward) on root; the
-            # context restores the patched attention functions however the step is left
-            measure_flops = self._measure_flops and is_root()
-            self._measure_flops = False
-            flop_ctx = (
-                measure_train_step_flops(self.model) if measure_flops else contextlib.nullcontext()
-            )
-
-            with flop_ctx as flop_result:
-                with torch.autocast(
-                    device_type=f"cuda:{cf.local_rank}",
-                    dtype=self.mixed_precision_dtype,
-                    enabled=cf.with_mixed_precision,
+            # FLOPs of a training step on root, once: a no-grad forward of the first batch, x3
+            if self._measure_flops and is_root():
+                self._measure_flops = False
+                with (
+                    torch.no_grad(),
+                    torch.autocast(
+                        device_type=f"cuda:{cf.local_rank}",
+                        dtype=self.mixed_precision_dtype,
+                        enabled=cf.with_mixed_precision,
+                    ),
+                    measure_train_flops_from_forward(self.model) as flop_result,
                 ):
-                    preds = self.model(
+                    self.model(
                         model_params=self.model_params,
                         samples_or_output=batch.get_source_samples(),
                         forecast_steps=batch.get_output_idxs(),
                     )
+                self._log_step_flops(flop_result)
 
-                    targets_and_auxs = {}
-                    for loss_name, target_aux in self.target_and_aux_calculators.items():
-                        # find targets for this target-aux calculator
-                        target_idxs = get_target_idxs_from_cfg(self.training_cfg, loss_name)
-                        # apply target-aux calculator
-                        targets_and_auxs[loss_name] = target_aux.compute(
-                            self.cf.general.istep,
-                            batch.get_target_samples(target_idxs),
-                            self.model_params,
-                            self.model,
-                        )
-
-                loss = self.loss_calculator.compute_loss(
-                    preds=preds,
-                    targets_and_aux=targets_and_auxs,
-                    metadata=extract_batch_metadata(batch),
-                    istep=self.cf.general.istep,
+            with torch.autocast(
+                device_type=f"cuda:{cf.local_rank}",
+                dtype=self.mixed_precision_dtype,
+                enabled=cf.with_mixed_precision,
+            ):
+                preds = self.model(
+                    model_params=self.model_params,
+                    samples_or_output=batch.get_source_samples(),
+                    forecast_steps=batch.get_output_idxs(),
                 )
-                loss_value = self._get_tensor_item(loss.detach())
-                if self._maybe_log_loss_spike(loss_value, batch, mini_epoch, bidx):
-                    if measure_flops:
-                        # step skipped: discard the measurement and measure the next step instead
-                        self._measure_flops = True
-                    self._drop_latest_loss_record()
-                    for optimizer in self.optimizers:
-                        optimizer.zero_grad()
-                    if is_root():
-                        logger.warning(
-                            "Skipping batch %s in mini_epoch %s due to loss spike: %.8E",
-                            bidx,
-                            mini_epoch,
-                            loss_value,
-                        )
-                    continue
 
-                # TODO re-enable this, need to think on how to make it compatible with
-                # student-teacher training
-                # if cf.latent_noise_kl_weight > 0.0:
-                #     kl = torch.cat([posterior.kl() for posterior in output.latent["posteriors"]])
-                #     loss_values.loss += cf.latent_noise_kl_weight * kl.mean()
+                targets_and_auxs = {}
+                for loss_name, target_aux in self.target_and_aux_calculators.items():
+                    # find targets for this target-aux calculator
+                    target_idxs = get_target_idxs_from_cfg(self.training_cfg, loss_name)
+                    # apply target-aux calculator
+                    targets_and_auxs[loss_name] = target_aux.compute(
+                        self.cf.general.istep,
+                        batch.get_target_samples(target_idxs),
+                        self.model_params,
+                        self.model,
+                    )
 
-                [
-                    target_aux.update_state_pre_backward(self.cf.general.istep, batch, self.model)
-                    for _, target_aux in self.target_and_aux_calculators.items()
-                ]
-                [
-                    target_aux.update_state_pre_backward(self.cf.general.istep, batch, self.model)
-                    for _, target_aux in self.target_and_aux_calculators_val.items()
-                ]
-
-                # backward pass
+            loss = self.loss_calculator.compute_loss(
+                preds=preds,
+                targets_and_aux=targets_and_auxs,
+                metadata=extract_batch_metadata(batch),
+                istep=self.cf.general.istep,
+            )
+            loss_value = self._get_tensor_item(loss.detach())
+            if self._maybe_log_loss_spike(loss_value, batch, mini_epoch, bidx):
+                self._drop_latest_loss_record()
                 for optimizer in self.optimizers:
                     optimizer.zero_grad()
+                if is_root():
+                    logger.warning(
+                        "Skipping batch %s in mini_epoch %s due to loss spike: %.8E",
+                        bidx,
+                        mini_epoch,
+                        loss_value,
+                    )
+                continue
 
-                self.grad_scaler.scale(loss).backward()
+            # TODO re-enable this, need to think on how to make it compatible with
+            # student-teacher training
+            # if cf.latent_noise_kl_weight > 0.0:
+            #     kl = torch.cat([posterior.kl() for posterior in output.latent["posteriors"]])
+            #     loss_values.loss += cf.latent_noise_kl_weight * kl.mean()
 
-            if measure_flops:
-                self._log_step_flops(flop_result)
+            [
+                target_aux.update_state_pre_backward(self.cf.general.istep, batch, self.model)
+                for _, target_aux in self.target_and_aux_calculators.items()
+            ]
+            [
+                target_aux.update_state_pre_backward(self.cf.general.istep, batch, self.model)
+                for _, target_aux in self.target_and_aux_calculators_val.items()
+            ]
+
+            # backward pass
+            for optimizer in self.optimizers:
+                optimizer.zero_grad()
+
+            self.grad_scaler.scale(loss).backward()
+
 
             # gradient clipping
             for optimizer in self.optimizers:

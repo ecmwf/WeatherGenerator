@@ -18,7 +18,7 @@ def test_attention_flop_counter_guards(monkeypatch):
     loudly."""
     pytest.importorskip("flash_attn")
     from weathergen.model import attention as att_mod
-    from weathergen.utils.scaling import AttentionFlopCounter, measure_train_step_flops
+    from weathergen.utils.scaling import AttentionFlopCounter, measure_train_flops_from_forward
 
     class FlexModule(att_mod.MultiSelfAttentionHeadLocal):
         def __init__(self, with_fn):
@@ -38,10 +38,10 @@ def test_attention_flop_counter_guards(monkeypatch):
             torch.nn.Module.__init__(self)
 
     with pytest.raises(AssertionError, match="no attention call was counted"):
-        with measure_train_step_flops(FlashModule()):
+        with measure_train_flops_from_forward(FlashModule()):
             pass
     # without attention modules nothing is required
-    with measure_train_step_flops(torch.nn.Linear(2, 2)) as result:
+    with measure_train_flops_from_forward(torch.nn.Linear(2, 2)) as result:
         pass
     assert result["attn_calls"] == {}
 

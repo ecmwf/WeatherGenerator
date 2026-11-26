@@ -177,13 +177,16 @@ class AttentionFlopCounter:
 
 
 @contextlib.contextmanager
-def measure_train_step_flops(model: torch.nn.Module):
+def measure_train_flops_from_forward(model: torch.nn.Module):
     """
-    Context for one training step (forward + loss + backward). Yields a dict filled on exit with
-      measured:      FlopCounterMode total (aten matmuls/SDPA, fwd + bwd)
-      attn_uncounted: analytic fwd + bwd FLOPs of flash_attn / flex attention calls
-      corrected:     measured + attn_uncounted
-      attn_calls:    number of wrapped attention calls by kind
+    Context for one forward pass of the model, run by the caller under torch.no_grad() (no
+    activations are kept, so it fits wherever the training step fits; FlopCounterMode on a full
+    training step ran out of memory). Training FLOPs = 3 x forward (backward = 2 x forward).
+    Yields a dict filled on exit with
+      measured:       3 x FlopCounterMode forward total (aten matmuls/SDPA)
+      attn_uncounted: 3 x analytic forward FLOPs of flash_attn / flex attention calls
+      corrected:      measured + attn_uncounted
+      attn_calls:     number of wrapped attention calls by kind
     """
     from torch.utils.flop_counter import FlopCounterMode
 
@@ -192,8 +195,8 @@ def measure_train_step_flops(model: torch.nn.Module):
     attn = AttentionFlopCounter(model)
     with attn, flop_mode:
         yield result
-    result["measured"] = float(flop_mode.get_total_flops())
-    result["attn_uncounted"] = float(attn.train_flops)
+    result["measured"] = 3.0 * float(flop_mode.get_total_flops())
+    result["attn_uncounted"] = 3.0 * float(attn.fwd_flops)
     result["corrected"] = result["measured"] + result["attn_uncounted"]
     result["attn_calls"] = dict(attn.num_calls)
     # a model with flash/flex attention modules must have had calls counted
