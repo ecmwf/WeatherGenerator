@@ -186,6 +186,9 @@ class MultiStreamDataSampler(torch.utils.data.IterableDataset):
         )
 
         available_samples = max_index * self.batch_size  # as number of samples
+        # unique time windows that can be drawn (each yields batch_size samples/views), for
+        # scaling accounting; same index set as reset() draws from
+        self.unique_time_windows = len(self._calc_baseperms(fsm))
 
         assert available_samples > 0, (
             "There is an insufficient date range to \
