@@ -59,6 +59,12 @@ class LearningRateScheduler:
         self.lr_steps = lr_steps
         self.n_steps_warmup = lr_cfg.num_steps_warmup
         self.n_steps_cooldown = lr_cfg.num_steps_cooldown
+        # fractions of lr_steps, if set, replace the step counts (independent of world size and
+        # run length)
+        if lr_cfg.get("warmup_fraction", None) is not None:
+            self.n_steps_warmup = int(round(lr_cfg.warmup_fraction * lr_steps))
+        if lr_cfg.get("cooldown_fraction", None) is not None:
+            self.n_steps_cooldown = int(round(lr_cfg.cooldown_fraction * lr_steps))
 
         self.n_steps_decay = lr_steps - self.n_steps_warmup - self.n_steps_cooldown
 

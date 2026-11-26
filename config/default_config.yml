@@ -181,6 +181,9 @@ training_config:
     lr_final: 0.0
     num_steps_warmup: 512
     num_steps_cooldown: 512
+    # fractions of the planned lr steps; if set, they replace num_steps_warmup / num_steps_cooldown
+    warmup_fraction: null
+    cooldown_fraction: null
     policy_warmup: "cosine"
     policy_decay: "constant"
     policy_cooldown: "linear"

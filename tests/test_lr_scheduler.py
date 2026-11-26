@@ -86,3 +86,17 @@ def test_rewritten_schedule_is_logged(caplog):
         scheduler = LearningRateScheduler(_adamw(), 1, 1, 0, 1000, _lr_cfg())
     assert scheduler.n_steps_warmup == NUM_STEPS_WARMUP  # configured values kept
     assert not [r for r in caplog.records if "rewritten" in r.getMessage()]
+
+
+def test_fractions_replace_step_counts():
+    lr_cfg = _lr_cfg(warmup_fraction=0.05, cooldown_fraction=0.2)
+    scheduler = LearningRateScheduler(_adamw(), 1, 1, 0, 1000, lr_cfg)
+    assert (scheduler.n_steps_warmup, scheduler.n_steps_decay, scheduler.n_steps_cooldown) == (
+        50,
+        750,
+        200,
+    )
+    # null fractions keep the configured step counts
+    lr_cfg = _lr_cfg(warmup_fraction=None, cooldown_fraction=None)
+    scheduler = LearningRateScheduler(_adamw(), 1, 1, 0, 1000, lr_cfg)
+    assert (scheduler.n_steps_warmup, scheduler.n_steps_cooldown) == (NUM_STEPS_WARMUP, 10)
