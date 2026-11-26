@@ -10,7 +10,8 @@ stage=${1:?stage A-E}
 submit=${2:-}
 CFG=../WeatherGenerator/config/scaling_laws
 NODES=2
-SLURM="--nodes $NODES --chain-jobs 2 --time=24:00:00"
+# Jupiter QOS: max 12 h per job (the slurm script default); 3 chained jobs = 36 h
+SLURM="--nodes $NODES --chain-jobs 3"
 WD_OPT() { echo "training_config.optimizer.weight_decay_per_step=$1"; }
 LR_OPT() { echo "training_config.learning_rate_scheduling.lr_max=$1"; }
 
