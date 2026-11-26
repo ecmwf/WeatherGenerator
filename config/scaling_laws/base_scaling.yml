@@ -1,0 +1,83 @@
+# (C) Copyright 2025 WeatherGenerator contributors.
+#
+# This software is licensed under the terms of the Apache Licence Version 2.0
+# which can be obtained at http://www.apache.org/licenses/LICENSE-2.0.
+#
+# In applying this licence, ECMWF does not waive the privileges and immunities
+# granted to it by virtue of its status as an intergovernmental organisation
+# nor does it submit to any jurisdiction.
+
+# Base config for the width x depth x data scaling-law study (2-step forecast validation loss).
+# Overlay on config/default_config.yml:
+#   --config ../WeatherGenerator/config/scaling_laws/base_scaling.yml [width_s*.yml] ...
+#
+# Width factor s (scale ALL width dims together, heads via fixed head dims):
+#   ae_global_dim_embed = 2048 * s, ae_local_dim_embed = 1024 * s (and diffusion.latent_dim if set,
+#   then also add it to mup.base_dims). s is derived from mup.base_dims and must be the same for
+#   every width key (startup error otherwise).
+#   Head counts are null here, so num_heads = dim // *_head_dim (head dim fixed across widths).
+#   MLP hidden dims follow from the *_mlp_hidden_factor, nothing else to set.
+#   If you also scale another dim (e.g. streams' embed / embed_target_coords dim_embed), add it to
+#   training_config.optimizer.mup.width_keys ("streams.*.embed.dim_embed"), otherwise it is
+#   classified as fixed. The startup log prints the classification; check it.
+#   Example: width_s0.5.yml.
+#
+# Depth: fe_num_blocks (forecast engine), e.g. --options fe_num_blocks=12.
+#   (muP here only covers width; depth is varied at fixed muP width settings.)
+#
+# Unique data U: training_config.start_date / end_date (year subsets of 1979-2022). The number of
+#   unique 6h windows is logged as scaling/unique_samples.
+#
+# Epochs e: with data_loading.repeat_data_in_mini_epoch True, set
+#   training_config.samples_per_mini_epoch = U (number of windows) and num_mini_epochs = e, or keep
+#   mini-epochs short and set num_mini_epochs = e * U / samples_per_mini_epoch. The logged
+#   scaling/epochs = samples_seen / unique_samples is the value to fit with. NOTE: every loader
+#   worker and DDP rank draws its slice from its own random permutation, so a "mini-epoch" of U
+#   samples is not an exact pass over the data (repetitions are close to random sampling).
+
+# heads from head dims (see weathergen.model.utils.resolve_num_heads)
+ae_local_num_heads: null
+ae_local_head_dim: 128
+ae_global_num_heads: null
+ae_global_head_dim: 128
+ae_aggregation_num_heads: null
+ae_aggregation_head_dim: 128
+fe_num_heads: null
+fe_head_dim: 128
+# adapter heads = ae_global_dim_embed // ae_adapter_embed (ae_adapter_embed is its head dim)
+ae_adapter_num_heads: null
+ae_adapter_embed: 128
+
+# no learnable norm gains/biases (muP)
+norm_affine: False
+
+train_logging:
+  measure_flops: True
+
+data_loading:
+  repeat_data_in_mini_epoch: True
+
+training_config:
+  optimizer:
+    parametrization: "mup"
+    # torch wd per group = weight_decay_per_step / peak lr: the per-step shrink (and the decay
+    # timescale 1 / weight_decay_per_step steps) is the same for every width, lr_max and node count
+    weight_decay_mode: "lr_independent"
+    # PLACEHOLDER, must be tuned: today's per-step shrink at peak lr on one node, i.e.
+    # weight_decay 0.1 * kappa 2 (sqrt policy, 4 GPUs x batch 1) * lr_max 5e-5 = 1e-5
+    # (timescale 1e5 steps)
+    weight_decay_per_step: 1.0e-5
+    weight_decay_exclude_vectors: True
+    mup:
+      base_dims:
+        ae_global_dim_embed: 2048
+        ae_local_dim_embed: 1024
+      base_width_scale: 1.0
+      init: "mup"
+      readout_init: "mup"
+  forecast:
+    num_steps: 2
+
+validation_config:
+  validate_with_ema:
+    enabled: False
