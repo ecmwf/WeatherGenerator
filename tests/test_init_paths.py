@@ -16,17 +16,9 @@ import pytest
 import torch
 from test_mup_scaling import DATASET_SIZES, _cfg
 
-from weathergen.train.optimizer.mup import InitRecorder
-
 pytest.importorskip("flash_attn")  # weathergen.model imports it at module level
 
 from weathergen.model.model import Model  # noqa: E402
-
-
-def _recorded(build):
-    with InitRecorder() as rec:
-        model = build()
-    return model, {n: rec.rule_of(p) for n, p in model.named_parameters()}
 
 
 def _reset_path(cf):
@@ -36,9 +28,8 @@ def _reset_path(cf):
     with torch.no_grad():
         for p in model.parameters():
             p.fill_(math.nan)
-    with InitRecorder() as rec:
-        model.reset_parameters()
-    return model, {n: rec.rule_of(p) for n, p in model.named_parameters()}
+    model.reset_parameters()
+    return model
 
 
 @pytest.mark.parametrize("s", [1.0, 2.0])
@@ -46,21 +37,21 @@ def _reset_path(cf):
 def test_reset_parameters_matches_construction(s, parametrization):
     cf = _cfg(s, training_config={"optimizer": {"parametrization": parametrization}})
     torch.manual_seed(0)
-    plain, plain_rules = _recorded(lambda: Model(cf, *DATASET_SIZES).create())
+    plain = Model(cf, *DATASET_SIZES).create()
     torch.manual_seed(1)
-    reset, reset_rules = _reset_path(cf)
+    reset = _reset_path(cf)
 
     reset_params = dict(reset.named_parameters())
     for name, p in plain.named_parameters():
         q = reset_params[name].detach()
         p = p.detach()
         assert not torch.isnan(q).any(), f"{name} not initialised by reset_parameters"
-        assert plain_rules[name] is not None, f"{name} not initialised through torch.nn.init"
-        # same init function and scale
-        assert reset_rules[name] == plain_rules[name], name
         if p.numel() == 1 or float(p.std()) == 0.0:
             assert torch.equal(p, q), name  # zeros and constants are identical
         elif p.numel() >= 256:
+            # same init distribution: mean, std and range
             assert float(q.std()) == pytest.approx(float(p.std()), rel=0.25), name
+            assert abs(float(q.mean() - p.mean())) < 0.25 * float(p.std()), name
+            assert float(q.abs().max()) <= 1.5 * float(p.abs().max()), name
     # buffers are not touched by reset_parameters
     assert [n for n, _ in plain.named_buffers()] == []

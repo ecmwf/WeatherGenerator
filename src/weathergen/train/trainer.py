@@ -688,12 +688,8 @@ class Trainer(TrainerBase):
                 "parametrization mup needs training_config.optimizer.mup.base_dims (the width "
                 "keys' values at width factor 1) to derive the width factor."
             )
-        # init_model_and_shard's FSDP path builds on meta and re-initialises via reset_parameters
-        fsdp_init = bool(self.cf.with_ddp and self.cf.with_fsdp)
         try:
-            self.param_infos = classify_model_params(
-                self.cf, dataset_sizes, mup_cfg, fsdp_init=fsdp_init
-            )
+            self.param_infos = classify_model_params(self.cf, dataset_sizes, mup_cfg)
         except Exception as e:
             if required:
                 raise
@@ -711,21 +707,23 @@ class Trainer(TrainerBase):
 
         is_fresh = run_id_contd is None and not self.cf.get("load_chkpt", {}).get("run_id", None)
         if use_mup and is_fresh:
-            init_mode = mup_cfg.get("init", "mup")
-            readout_mode = mup_cfg.get("readout_init", "mup")
-            if self.cf.ae_local_queries_per_cell and init_mode == "mup":
+            if self.cf.ae_local_queries_per_cell:
                 raise NotImplementedError(
-                    "muP init with ae_local_queries_per_cell would rescale the cell metadata "
+                    "muP init with ae_local_queries_per_cell would overwrite the cell metadata "
                     "stored in q_cells"
                 )
-            allowlist = tuple(mup_cfg.get("init_allowlist", None) or ())
-            counts = apply_mup_init(
-                self.model, self.param_infos, init_mode, readout_mode, allowlist
-            )
+            # runs on every rank, after the DDP/FSDP wrap: apply_mup_init draws identical
+            # values on all ranks (shared seed) and writes each rank's shard
+            init_args = {
+                "init_std": float(mup_cfg.get("init_std", 1.0)),
+                "vector_init_std": float(mup_cfg.get("vector_init_std", 0.02)),
+                "output_init": mup_cfg.get("output_init", "scaled"),
+            }
+            counts = apply_mup_init(self.model, self.param_infos, **init_args)
             if is_root():
-                logger.info(f"muP init={init_mode}, readout_init={readout_mode} (tensors):")
-                for (cls, rule, action), n in sorted(counts.items()):
-                    logger.info(f"  {cls:7s} {rule:16s} {action:14s} {n}")
+                logger.info(f"muP init {init_args} (tensors):")
+                for (cls, action), n in sorted(counts.items()):
+                    logger.info(f"  {cls:7s} {action:10s} {n}")
 
     def _log_optimizer_groups(self, built, lr_steps: int):
         """

@@ -72,8 +72,10 @@ training_config:
         ae_global_dim_embed: 2048
         ae_local_dim_embed: 1024
       base_width_scale: 1.0
-      init: "mup"
-      readout_init: "mup"
+      # base hyperparameters of the muP init (tune in Phase 0)
+      init_std: 1.0
+      vector_init_std: 0.02
+      output_init: "scaled"
   forecast:
     num_steps: 2
 

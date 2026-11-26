@@ -13,7 +13,6 @@ Builds a tiny WeatherGenerator model on CPU (healpix level 2, small widths).
 """
 
 import math
-from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -310,80 +309,71 @@ def test_lr_independent_weight_decay():
     assert shrinks == pytest.approx([per_step] * len(shrinks), rel=1e-12)
 
 
-def _std_ratio_ok(a, b, expected, tol=0.15):
-    return abs(float(a.float().std()) / float(b.float().std()) / expected - 1.0) < tol
+def _check_mup_init(model, infos, before, zeroed, init_std, vector_init_std):
+    """
+    Per-class muP init, with each class's values normalised by its target std and pooled.
+    Returns the pooled raw values of the input class.
+    """
+    normalised, raw_input = {}, []
+    for name, p in model.named_parameters():
+        info, p, p0 = infos[name], p.detach(), before[name]
+        if info.is_norm or info.cls == "finite":
+            assert torch.equal(p, p0), name  # model's own init kept
+        elif name in zeroed or info.is_bias:
+            assert not p.any(), name
+        else:
+            assert not torch.equal(p, p0), f"{name} not re-drawn"
+            if info.cls in ("hidden", "input"):
+                target = init_std / math.sqrt(info.fan_in)
+            elif info.cls == "output":
+                target = init_std * math.sqrt(info.base_fan_in) / info.fan_in
+            else:
+                target = vector_init_std
+            normalised.setdefault(info.cls, []).append(p.flatten() / target)
+            if info.cls == "input":
+                raw_input.append(p.flatten())
+    for cls, values in normalised.items():
+        values = torch.cat(values)
+        n = values.numel()  # 4-sigma sampling tolerances
+        assert float(values.std()) == pytest.approx(1.0, abs=max(0.02, 4 / math.sqrt(2 * n))), cls
+        assert abs(float(values.mean())) < 4 / math.sqrt(n), cls
+    return torch.cat(raw_input)
 
 
 def test_mup_init():
-    from weathergen.train.optimizer.mup import MUP_INIT_CLASSES, apply_mup_init, mup_init_factor
-
-    # inits are recorded from the model code; with mup the forecast engine has the standard
-    # Linear init, with sp N(0, 0.001)
-    infos1 = _infos(_cfg(1.0))
-    fe = [i for n, i in infos1.items() if n.startswith("forecast_engine") and i.cls == "hidden"]
-    assert fe and all(i.init_fn == "kaiming_uniform_" for i in fe)
-    sp_infos = _infos(_cfg(1.0, training_config={"optimizer": {"parametrization": "sp"}}))
-    assert all(sp_infos[i.name].init_fn == "normal_" for i in fe)
-    assert infos1["encoder.q_cells"].init_fn == "uniform_div_"
-    assert all(i.init_fn is not None for i in infos1.values())
-
-    # bit-identical to sp at the base width
-    model1 = _model(_cfg(1.0))
-    ref1 = {n: p.detach().clone() for n, p in model1.named_parameters()}
-    counts = apply_mup_init(model1, infos1, "mup", "mup")
-    assert not any(action == "rescaled" for (_, _, action) in counts)
-    for name, p in model1.named_parameters():
-        assert torch.equal(p, ref1[name]), name
-
-    # 2x width: the factor is applied to every parameter, and the init scale relative to the base
-    # model follows the class rule (analytically for all, empirically for large tensors)
-    cf2 = _cfg(2.0)
-    infos2 = _infos(cf2)
-    model2 = _model(cf2)
-    before2 = {n: p.detach().clone() for n, p in model2.named_parameters()}
-    counts = apply_mup_init(model2, infos2, "mup", "mup")
-    assert counts[("vector", "uniform_div_", "rescaled")] == 1  # q_cells
-    assert counts[("vector", "uniform_", "rescaled")] > 0  # Linear biases
-    checked = Counter()
-    for name, p in model2.named_parameters():
-        info, info1 = infos2[name], infos1[name]
-        factor = mup_init_factor(info)
-        torch.testing.assert_close(p.detach(), before2[name] * (factor or 1.0))
-        if info.cls not in MUP_INIT_CLASSES or not info.init_scale:
-            continue
-        expected = {
-            "input": 1.0,
-            "vector": 1.0,
-            "hidden": math.sqrt(info1.fan_in / info.fan_in) if info.fan_in else None,
-            "output": info1.fan_in / info.fan_in if info.fan_in else None,
-        }[info.cls]
-        assert info.init_scale * factor / info1.init_scale == pytest.approx(expected), name
-        checked[info.cls] += 1
-        p1 = ref1[name]
-        if p.numel() >= 256 and float(p1.float().std()) > 0.0:
-            assert _std_ratio_ok(p.detach(), p1, expected), (name, info.init_fn)
-    assert all(checked[c] > 0 for c in MUP_INIT_CLASSES)
-
-    # init "sp" leaves everything alone
-    model2 = _model(cf2)
-    counts = apply_mup_init(model2, infos2, "sp", "sp")
-    assert sum(counts.values()) == 0
-
-
-def test_mup_init_guard():
-    import dataclasses
-
     from weathergen.train.optimizer.mup import apply_mup_init
 
-    cf2 = _cfg(2.0)
-    infos = _infos(cf2)
-    infos["encoder.q_cells"] = dataclasses.replace(
-        infos["encoder.q_cells"], init_fn=None, init_scale=None, init_scale_base=None
-    )
-    with pytest.raises(ValueError, match="encoder.q_cells"):
-        apply_mup_init(_model(cf2), infos)
-    counts = apply_mup_init(_model(cf2), infos, allowlist=(r"^encoder\.q_cells$",))
-    assert counts[("vector", "unknown", "allowlisted")] == 1
+    input_values = {}
+    for s in (1.0, 2.0):
+        cf = _cfg(s)
+        infos = _infos(cf)
+        model = _model(cf)
+        # an all-zero init (like AdaLN-zero modulation) stays zero
+        zeroed = next(n for n, i in infos.items() if i.cls == "hidden" and not i.is_bias)
+        with torch.no_grad():
+            dict(model.named_parameters())[zeroed].zero_()
+        before = {n: p.detach().clone() for n, p in model.named_parameters()}
+        counts = apply_mup_init(model, infos, init_std=0.5, vector_init_std=0.02)
+        assert counts[("hidden", "kept_zero")] == 1
+        assert counts[("vector", "normal")] > 0 and counts[("vector", "zero")] > 0  # q_cells, bias
+        input_values[s] = _check_mup_init(model, infos, before, {zeroed}, 0.5, 0.02)
+    # input init does not change with width (fan_in is fixed)
+    std_1, std_2 = float(input_values[1.0].std()), float(input_values[2.0].std())
+    assert std_2 == pytest.approx(std_1, rel=0.1)
+
+    # same seed -> same init; zero output init
+    cf = _cfg(2.0)
+    infos = _infos(cf)
+    models = []
+    for _ in range(2):
+        model = _model(cf)
+        torch.manual_seed(5)
+        apply_mup_init(model, infos, output_init="zero")
+        models.append(model)
+    for (name, p), q in zip(models[0].named_parameters(), models[1].parameters(), strict=True):
+        assert torch.equal(p, q), name
+        if infos[name].cls == "output":
+            assert not p.any(), name
 
 
 def test_attention_flop_counter(monkeypatch):

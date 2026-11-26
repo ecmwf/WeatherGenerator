@@ -211,12 +211,12 @@ training_config:
       width_scale: null
       # width factor at which all multipliers are 1 and the init is unchanged
       base_width_scale: 1.0
-      # init of input/hidden matrices on fresh runs: "mup" (width-independent / ~1/sqrt(fan_in)) | "sp"
-      init: "mup"
-      # "sp" | "mup" (output weights std ~ 1/fan_in) | "zero"
-      readout_init: "mup"
-      # regexes of parameter names whose non-rescalable init is width-independent (logged)
-      init_allowlist: []
+      # muP init on fresh runs: hidden/input N(0, init_std^2 / fan_in), output std
+      # init_std * sqrt(base fan_in) / fan_in ("scaled") or "zero", vectors N(0, vector_init_std^2),
+      # biases zero; all-zero inits, norm and finite parameters keep their init
+      init_std: 1.0
+      vector_init_std: 0.02
+      output_init: "scaled"
       # config keys scaled together with s; "streams.*.<key>" for stream keys
       width_keys: ["ae_global_dim_embed", "ae_local_dim_embed", "diffusion.latent_dim"]
     adamw :

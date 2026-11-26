@@ -13,15 +13,16 @@ Maximal update parametrization (muP) for Adam: classification of parameters by w
 Rules (Tensor Programs V, Yang et al. 2022, Table 3, Adam column), with width factor s and
 base_fan_in = the fan_in at s = base_width_scale:
 
-    class    fan_in  fan_out   lr multiplier             init std (mup.init / readout_init "mup")
-    hidden   inf     inf       base_fan_in / fan_in      ~ 1/sqrt(fan_in)
-    input    fin     inf       1                         independent of width
-    output   inf     fin       base_fan_in / fan_in      ~ 1/fan_in (var 1/fan_in^2)
-    vector   (biases, norm gains, learned tokens/pe)     1 independent of width
-    finite   fin     fin       1                         unchanged (does not scale with width)
+    class    fan_in  fan_out   lr multiplier             init (apply_mup_init, fresh runs)
+    hidden   inf     inf       base_fan_in / fan_in      N(0, init_std^2 / fan_in)
+    input    fin     inf       1                         N(0, init_std^2 / fan_in)
+    output   inf     fin       base_fan_in / fan_in      std init_std sqrt(base_fan_in) / fan_in
+                                                         (output_init "scaled") or zero
+    vector   (biases, norm gains, learned tokens/pe)     1 N(0, vector_init_std^2), biases zero
+    finite   fin     fin       1                         the model's own init
 
-Every init is normalised to equal the model's own init at the base width (see apply_mup_init).
-Zero inits stay zero.
+Parameters that are all zero in the model's init (e.g. AdaLN zero-init modulation) and norm
+parameters keep their init.
 
 The width factor s is derived from mup.base_dims (the width keys' values at s = 1):
 s = value / base value, which must agree for all width keys (derive_width_scale).
@@ -40,10 +41,8 @@ register tokens) is an embedding-like learned tensor and treated as a vector.
 
 import copy
 import dataclasses
-import inspect
 import logging
 import math
-import re
 from collections import Counter
 
 import torch
@@ -104,14 +103,6 @@ class ParamInfo:
     lr_mult: float
     is_norm: bool
     is_bias: bool
-    fan_out: int | None = None
-    base_fan_out: float | None = None
-    # last torch.nn.init function applied to the tensor at construction (None: not through
-    # torch.nn.init), the scale (std, or |value| for constants) of that init at the current width,
-    # and the scale extrapolated to the base width (None if it cannot be determined)
-    init_fn: str | None = None
-    init_scale: float | None = None
-    init_scale_base: float | None = None
 
     @property
     def numel(self) -> int:
@@ -204,110 +195,6 @@ def derive_width_scale(cf, mup_cfg, width_keys=None) -> float:
     return scale
 
 
-_INIT_FNS = (
-    "kaiming_uniform_",
-    "kaiming_normal_",
-    "xavier_uniform_",
-    "xavier_normal_",
-    "normal_",
-    "uniform_",
-    "trunc_normal_",
-    "zeros_",
-    "ones_",
-    "constant_",
-    "eye_",
-    "dirac_",
-    "orthogonal_",
-    "sparse_",
-)
-
-
-def _init_scale(fname: str, tensor: torch.Tensor, a: dict) -> float:
-    """Scale (std, or |value| for constant inits) of a torch.nn.init call, from its arguments."""
-    init = torch.nn.init
-    if fname.startswith("kaiming"):
-        fan = init._calculate_correct_fan(tensor, a["mode"])
-        return init.calculate_gain(a["nonlinearity"], a["a"]) / math.sqrt(fan)
-    if fname.startswith("xavier"):
-        fan_in, fan_out = init._calculate_fan_in_and_fan_out(tensor)
-        return a["gain"] * math.sqrt(2.0 / (fan_in + fan_out))
-    if fname in ("normal_", "trunc_normal_", "sparse_"):
-        return abs(a["std"])
-    if fname == "uniform_":
-        return abs(a["b"] - a["a"]) / math.sqrt(12.0)
-    if fname == "uniform_div_":
-        return 1.0 / (abs(a["divisor"]) * math.sqrt(12.0))
-    if fname == "zeros_":
-        return 0.0
-    if fname == "constant_":
-        return abs(a["val"])
-    if fname == "orthogonal_":
-        return abs(a["gain"])
-    return 1.0  # ones_, eye_, dirac_
-
-
-class InitRecorder:
-    """
-    Records, while active, the last torch.nn.init call (or weathergen.model.utils.uniform_div_)
-    on every tensor, outermost call only: rules[id(t)] = (t, (function name, scale)), see
-    _init_scale. The tensor is kept referenced so that ids are not reused. Works on meta tensors.
-    """
-
-    def __init__(self):
-        self.rules: dict[int, tuple[torch.Tensor, tuple[str, float]]] = {}
-        self._orig = {}
-        self._depth = 0
-
-    def __enter__(self):
-        # local import, see _norm_types
-        from weathergen.model import utils as model_utils
-
-        targets = [(torch.nn.init, fname) for fname in _INIT_FNS]
-        targets.append((model_utils, "uniform_div_"))
-        for module, fname in targets:
-            fn = getattr(module, fname, None)
-            if fn is None:
-                continue
-            self._orig[(module, fname)] = fn
-            setattr(module, fname, self._wrap(fname, fn))
-        return self
-
-    def _wrap(self, fname, fn):
-        signature = inspect.signature(fn)
-
-        def wrapped(tensor, *args, **kwargs):
-            if self._depth == 0:
-                bound = signature.bind(tensor, *args, **kwargs)
-                bound.apply_defaults()
-                scale = _init_scale(fname, tensor, bound.arguments)
-                self.rules[id(tensor)] = (tensor, (fname, scale))
-            self._depth += 1
-            try:
-                return fn(tensor, *args, **kwargs)
-            finally:
-                self._depth -= 1
-
-        return wrapped
-
-    def __exit__(self, *exc):
-        for (module, fname), fn in self._orig.items():
-            setattr(module, fname, fn)
-        self._orig = {}
-        return False
-
-    def rule_of(self, p: torch.Tensor):
-        entry = self.rules.get(id(p))
-        return entry[1] if entry is not None and entry[0] is p else None
-
-
-def _build_meta_recorded(cf, dataset_sizes, fsdp_init: bool):
-    with InitRecorder() as recorder:
-        model = _build_meta(cf, dataset_sizes)
-        if fsdp_init:
-            model.reset_parameters()
-    return model, recorder
-
-
 def _build_meta(cf, dataset_sizes):
     # local import, see _norm_types
     from weathergen.model.model import Model
@@ -317,21 +204,13 @@ def _build_meta(cf, dataset_sizes):
         return Model(cf, sources_size, targets_num_channels, targets_coords_size).create()
 
 
-def classify_model_params(
-    cf, dataset_sizes, mup_cfg=None, width_keys=None, fsdp_init=False
-) -> dict[str, ParamInfo]:
+def classify_model_params(cf, dataset_sizes, mup_cfg=None, width_keys=None) -> dict[str, ParamInfo]:
     """
     Classify every parameter of the model built from cf into MUP_CLASSES and compute its muP lr
-    multiplier and init rule. Keyed by canonical parameter name (see canonical_param_name).
+    multiplier. Keyed by canonical parameter name (see canonical_param_name).
 
     dataset_sizes: (sources_size, targets_num_channels, targets_coords_size), as given to Model.
     mup_cfg: training_config.optimizer.mup (base_dims / width_scale, base_width_scale, width_keys).
-    fsdp_init: the trained model is initialised as in init_model_and_shard's FSDP path (built on
-        meta, then model.reset_parameters()); the init is recorded from that path.
-
-    The init scale at the base width is extrapolated from the two builds: scale(s) ~ s^q with
-    q = log2(scale(2s) / scale(s)), which covers fan-dependent inits (kaiming, xavier, Linear
-    bias bounds, uniform(0, 1/D) tokens) and fixed ones (q = 0).
     """
     mup_cfg = mup_cfg if mup_cfg is not None else {}
     width_keys = tuple(width_keys or mup_cfg.get("width_keys", None) or DEFAULT_WIDTH_KEYS)
@@ -342,12 +221,9 @@ def classify_model_params(
 
     # the meta builds must not advance the CPU RNG (keeps sp runs bit-identical)
     with torch.random.fork_rng(devices=[]):
-        model, recorder = _build_meta_recorded(cf, dataset_sizes, fsdp_init)
-        model_2x, recorder_2x = _build_meta_recorded(
-            scale_width_config(cf, 2, width_keys), dataset_sizes, fsdp_init
-        )
+        model = _build_meta(cf, dataset_sizes)
+        model_2x = _build_meta(scale_width_config(cf, 2, width_keys), dataset_sizes)
     shapes_2x = {n: tuple(p.shape) for n, p in model_2x.named_parameters()}
-    rules_2x = {n: recorder_2x.rule_of(p) for n, p in model_2x.named_parameters()}
     norm_types = _norm_types()
 
     infos: dict[str, ParamInfo] = {}
@@ -366,7 +242,7 @@ def classify_model_params(
         is_bias = pname == "bias"
         fan = None if is_norm else _fan_dims(module, pname, len(shape))
 
-        fan_in = base_fan_in = fan_out = base_fan_out = None
+        fan_in = base_fan_in = None
         lr_mult = 1.0
         if fan is None:
             if len(inf_dims) > 1:
@@ -387,46 +263,18 @@ def classify_model_params(
                 (False, False): "finite",
             }[(inf_in, inf_out)]
             fan_in = math.prod(shape[i] for i in in_dims)
-            fan_out = math.prod(shape[i] for i in out_dims)
-
             # sizes are affine in s: d(s) = d1 + (d2 - d1) * (s / s1 - 1)
-            def base_size(dims, shape=shape, shape_2x=shape_2x):
-                return math.prod(shape[i] + (shape_2x[i] - shape[i]) * (r - 1.0) for i in dims)
-
-            base_fan_in, base_fan_out = base_size(in_dims), base_size(out_dims)
+            base_fan_in = math.prod(
+                shape[i] + (shape_2x[i] - shape[i]) * (r - 1.0) for i in in_dims
+            )
             assert base_fan_in > 0, f"{name}: non-positive base fan_in {base_fan_in}"
             if cls in ("hidden", "output"):
                 lr_mult = base_fan_in / fan_in
 
         infos[name] = ParamInfo(
-            name,
-            shape,
-            cls,
-            inf_dims,
-            fan_in,
-            base_fan_in,
-            lr_mult,
-            is_norm,
-            is_bias,
-            fan_out,
-            base_fan_out,
-            *_init_at_base(recorder.rule_of(p), rules_2x[name], r),
+            name, shape, cls, inf_dims, fan_in, base_fan_in, lr_mult, is_norm, is_bias
         )
     return infos
-
-
-def _init_at_base(rule, rule_2x, r: float):
-    """(init function, scale, scale at the base width) from the inits at width s and 2s."""
-    if rule is None or rule_2x is None or rule[0] != rule_2x[0]:
-        return None, None, None
-    fname, scale = rule
-    scale_2x = rule_2x[1]
-    if scale == 0.0:
-        return fname, 0.0, 0.0
-    if scale_2x == 0.0:
-        return fname, scale, None
-    q = math.log2(scale_2x / scale)
-    return fname, scale, scale * r**q
 
 
 def lookup_infos(model: torch.nn.Module, infos: dict[str, ParamInfo]):
@@ -465,71 +313,76 @@ def summarize_classes(infos: dict[str, ParamInfo], num_examples: int = 3) -> str
     return "\n".join(lines)
 
 
-MUP_INIT_CLASSES = ("input", "hidden", "output", "vector")
+OUTPUT_INITS = ("scaled", "zero")
 
 
-def mup_init_factor(info: ParamInfo) -> float | None:
-    """
-    Factor that turns the model's init into the muP init, equal to the model's own init at the
-    base width: target scale = scale(base) * {input, vector: 1, hidden: sqrt(fan_in_b / fan_in),
-    output: fan_in_b / fan_in}. None if the init is unknown or its base scale undetermined.
-    """
-    if info.cls not in MUP_INIT_CLASSES or info.init_fn is None:
+def _shared_seed() -> int:
+    """A random seed drawn on rank 0 and broadcast, so all ranks draw the same init."""
+    seed = torch.randint(0, 2**62, (1,), dtype=torch.int64)
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        backend = torch.distributed.get_backend()
+        device = torch.device("cuda", torch.cuda.current_device()) if backend == "nccl" else "cpu"
+        seed = seed.to(device)
+        torch.distributed.broadcast(seed, src=0)
+    return int(seed.item())
+
+
+def mup_init_std(info: ParamInfo, init_std: float, vector_init_std: float, output_init: str):
+    """std of the muP init of a parameter (0 for zero init), None to keep the model's init."""
+    if info.is_norm or info.cls == "finite":
         return None
-    if info.init_scale_base is None or not info.init_scale:
-        return None
-    width = 1.0
-    if info.cls == "hidden":
-        width = math.sqrt(info.base_fan_in / info.fan_in)
-    elif info.cls == "output":
-        width = info.base_fan_in / info.fan_in
-    return info.init_scale_base * width / info.init_scale
+    if info.is_bias:
+        return 0.0
+    if info.cls in ("hidden", "input"):
+        return init_std / math.sqrt(info.fan_in)
+    if info.cls == "output":
+        if output_init == "zero":
+            return 0.0
+        return init_std * math.sqrt(info.base_fan_in) / info.fan_in
+    return vector_init_std
 
 
 @torch.no_grad()
 def apply_mup_init(
     model: torch.nn.Module,
     infos: dict[str, ParamInfo],
-    init: str = "mup",
-    readout: str = "mup",
-    allowlist: tuple[str, ...] = (),
+    init_std: float = 1.0,
+    vector_init_std: float = 0.02,
+    output_init: str = "scaled",
 ) -> Counter:
     """
-    Rescale the init of a fresh muP run in place (unchanged at the base width).
+    Re-initialise the parameters of a fresh muP run (see the module docstring); finite-class
+    and norm parameters, and parameters that are all zero in the model's init, are kept.
 
-    init: "mup" | "sp" for input, hidden and vector parameters; readout: "mup" | "sp" | "zero" for
-    the output class. Zero inits stay zero. Raises if a non-zero init cannot be rescaled (not
-    initialised through torch.nn.init, or scale at the base width undetermined), unless its name
-    matches a regex in allowlist. Returns counts keyed by (class, init function, action), action
-    one of "rescaled", "unchanged" (factor 1), "zero", "zeroed", "allowlisted".
+    Every tensor is drawn in full on CPU from a generator seeded with a seed shared by all ranks
+    (and the parameter's index), then copied into the parameter (its local shard for FSDP
+    DTensors), so all ranks hold the same weights without further communication.
+    Returns counts keyed by (class, action), action one of "normal", "zero", "kept_zero", "kept".
     """
-    assert init in ("sp", "mup"), f"unknown mup.init {init}"
-    assert readout in ("sp", "mup", "zero"), f"unknown mup.readout_init {readout}"
+    from torch.distributed.tensor import DTensor, distribute_tensor
+
+    assert output_init in OUTPUT_INITS, f"unknown mup.output_init {output_init}"
+    seed = _shared_seed()
     counts = Counter()
-    for p, info in lookup_infos(model, infos):
-        if info.cls not in MUP_INIT_CLASSES:
+    for index, (p, info) in enumerate(lookup_infos(model, infos)):
+        std = mup_init_std(info, init_std, vector_init_std, output_init)
+        if std is None:
+            counts[(info.cls, "kept")] += 1
             continue
-        mode = readout if info.cls == "output" else init
-        if mode == "sp":
+        full = p.full_tensor() if isinstance(p, DTensor) else p
+        if bool((full == 0).all()):
+            counts[(info.cls, "kept_zero")] += 1
             continue
-        fname = info.init_fn or "unknown"
-        if mode == "zero":
-            p.zero_()
-            counts[(info.cls, fname, "zeroed")] += 1
-        elif info.init_fn is not None and info.init_scale == 0.0:
-            counts[(info.cls, fname, "zero")] += 1
-        elif (factor := mup_init_factor(info)) is None:
-            if not any(re.search(pattern, info.name) for pattern in allowlist):
-                raise ValueError(
-                    f"muP init: cannot rescale {info.name} ({info.cls}, init {fname}); route its "
-                    "init through torch.nn.init or add it to mup.init_allowlist if it is width "
-                    "independent."
-                )
-            logger.info(f"muP init: {info.name} ({info.cls}, init {fname}) allowlisted")
-            counts[(info.cls, fname, "allowlisted")] += 1
-        elif math.isclose(factor, 1.0, rel_tol=1e-12):
-            counts[(info.cls, fname, "unchanged")] += 1
+        if std == 0.0:
+            value = torch.zeros(info.shape)
         else:
-            p.mul_(factor)
-            counts[(info.cls, fname, "rescaled")] += 1
+            generator = torch.Generator().manual_seed(seed + index)
+            value = torch.randn(info.shape, generator=generator) * std
+        value = value.to(device=p.device, dtype=p.dtype)
+        if isinstance(p, DTensor):
+            value = distribute_tensor(value, p.device_mesh, p.placements, src_data_rank=None)
+            p.to_local().copy_(value.to_local())
+        else:
+            p.copy_(value)
+        counts[(info.cls, "zero" if std == 0.0 else "normal")] += 1
     return counts
