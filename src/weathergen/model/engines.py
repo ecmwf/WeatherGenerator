@@ -7,7 +7,6 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 import dataclasses
-import math
 
 import torch
 import torch.nn as nn
@@ -787,6 +786,16 @@ class ForecastingEngine(ForecastEngineBase):
                 if i in self.cf.get("fe_layer_norm_after_blocks", []):
                     self.fe_blocks.append(KwargLayerNorm(_inner_dim, elementwise_affine=False))
 
+        self.reset_parameters()
+
+        # For concatenate_hiddendim: project 2D -> D after the full forward pass
+        self.out_proj = (
+            torch.nn.Linear(_inner_dim, _diffusion_latent_dim, bias=False) if _concat_hd else None
+        )
+
+    def reset_parameters(self):
+        """All Linear layers of the blocks N(0, 0.001)."""
+
         def init_weights_final(m):
             if isinstance(m, torch.nn.Linear):
                 torch.nn.init.normal_(m.weight, mean=0, std=0.001)
@@ -795,11 +804,6 @@ class ForecastingEngine(ForecastEngineBase):
 
         for block in self.fe_blocks:
             block.apply(init_weights_final)
-
-        # For concatenate_hiddendim: project 2D -> D after the full forward pass
-        self.out_proj = (
-            torch.nn.Linear(_inner_dim, _diffusion_latent_dim, bias=False) if _concat_hd else None
-        )
 
     def forward(
         self,
@@ -1100,7 +1104,8 @@ class TargetPredictionEngine(nn.Module):
         self.latent_in_norm = nn.LayerNorm(self.cf.ae_global_dim_embed)
         self.final_norm = nn.Identity()  # nn.RMSNorm(self.dims_embed[-1])
         self.dropout = nn.Dropout(0.2)
-        self.pos_embed = nn.Parameter(torch.zeros(1, 9, self.cf.ae_global_dim_embed))
+        self.pos_embed = nn.Parameter(torch.empty(1, 9, self.cf.ae_global_dim_embed))
+        nn.init.zeros_(self.pos_embed)
         dim_aux = self.cf.ae_global_dim_embed
 
         target_readout_num_heads = next(self.cf.streams.values())["target_readout"]["num_heads"]
@@ -1185,6 +1190,9 @@ class TargetPredictionEngine(nn.Module):
                 raise NotImplementedError(
                     f"{self.cf.decoder_type} is not implemented for prediction heads"
                 )
+
+    def reset_parameters(self):
+        nn.init.zeros_(self.pos_embed)
 
     def forward(self, latent, output, latent_lens, output_lens, coordinates):
         latent = (
@@ -1406,17 +1414,17 @@ class LatentPredictionHeadMLP(nn.Module):
 class EfficientBilinear(torch.nn.Module):
     def __init__(self, in_dim_lhs, in_dim_rhs, out, bias=False):
         super().__init__()
-        self.weight = nn.Parameter(torch.randn(out, in_dim_lhs, in_dim_rhs))
-        self.bias = nn.Parameter(torch.zeros(out)) if bias else 0.0
+        self.weight = nn.Parameter(torch.empty(out, in_dim_lhs, in_dim_rhs))
+        self.bias = nn.Parameter(torch.empty(out)) if bias else 0.0
         self.total_in = in_dim_lhs * in_dim_rhs
+        self.reset_parameters()
 
     def forward(self, x_lhs, x_rhs):
         return torch.einsum("bi,oij,bj->bo", x_lhs, self.weight, x_rhs) + self.bias
 
     def reset_parameters(self):
-        if isinstance(self.weight, nn.Parameter):
-            bound = math.sqrt(2.0 / self.total_in)
-            nn.init.uniform_(self.weight, -bound, bound)
+        # N(0, 1) weight and zero bias, as constructed (was torch.randn / torch.zeros)
+        nn.init.normal_(self.weight)
         if isinstance(self.bias, nn.Parameter):
             nn.init.zeros_(self.bias)
 

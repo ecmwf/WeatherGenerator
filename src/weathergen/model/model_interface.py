@@ -35,6 +35,7 @@ from weathergen.model.utils import (
     check_reset_not_frozen,
     freeze_weights,
     log_trainable_summary,
+    reset_all_parameters,
     reset_weights,
 )
 from weathergen.utils.distributed import is_root
@@ -355,7 +356,7 @@ def load_model(cf, model, device, run_id: str, with_ddp: bool, with_fsdp: bool, 
                     logger.info(f"Initializing new module not found in checkpoint: {path}")
                 module_to_init = all_modules[path]
                 module_to_init.to_empty(device="cuda")
-                module_to_init.reset_parameters()
+                reset_all_parameters(module_to_init)
 
     else:
         # fix mismatch between state_dict keys that can occur between interactive/non-interactive

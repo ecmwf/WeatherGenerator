@@ -24,10 +24,7 @@ from torch.utils.checkpoint import checkpoint
 from weathergen.common.config import Config
 from weathergen.datasets.batch import BatchSamples
 from weathergen.datasets.utils import healpix_verts_rots, r3tos2
-from weathergen.model.diffusion import (
-    DiffusionForecastEngine,
-    DiffusionRegisters,
-)
+from weathergen.model.diffusion import DiffusionForecastEngine
 from weathergen.model.encoder import EncoderModule
 from weathergen.model.engines import (
     BilinearDecoder,
@@ -45,7 +42,7 @@ from weathergen.model.engines import (
 from weathergen.model.layers import MLP, NamedLinear
 from weathergen.model.model_output import ModelOutput
 from weathergen.model.norms import strip_norm_affine
-from weathergen.model.utils import get_num_parameters, resolve_num_heads
+from weathergen.model.utils import get_num_parameters, reset_all_parameters, resolve_num_heads
 from weathergen.utils.distributed import is_root
 from weathergen.utils.utils import get_dtype, is_stream_reconstructed
 
@@ -657,13 +654,9 @@ class Model(torch.nn.Module):
             raise ValueError(f"Cannot determine output dim for head type {type(head)}")
 
     def reset_parameters(self):
-        def _reset_params(module):
-            if isinstance(module, nn.Linear | nn.LayerNorm | DiffusionRegisters):
-                module.reset_parameters()
-            else:
-                pass
-
-        self.apply(_reset_params)
+        """Re-initialise all parameters as at construction (e.g. after to_empty for FSDP)."""
+        for child in self.children():
+            reset_all_parameters(child)
 
     def print_num_parameters(self) -> None:
         """Print number of parameters for entire model and each module used to build the model"""

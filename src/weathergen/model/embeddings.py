@@ -124,7 +124,8 @@ class StreamEmbedTransformer(torch.nn.Module):
             assert self.unembed_mode == "block"  # only supported mode at the moment
             # padding needed if the unembedded columns cannot be concatenated to dim_out (e.g GPSRO)
             self.pad = self.dim_out % token_size
-            self.out_pad = torch.nn.Parameter(torch.zeros(self.pad), requires_grad=False)
+            self.out_pad = torch.nn.Parameter(torch.empty(self.pad), requires_grad=False)
+            torch.nn.init.zeros_(self.out_pad)
             self.unembed = torch.nn.Linear(
                 self.dim_embed,
                 self.num_tokens * (self.dim_out // token_size),
@@ -142,6 +143,10 @@ class StreamEmbedTransformer(torch.nn.Module):
             raise ValueError(f"Unknown mode: {mode}")
 
         self.dropout_final = torch.nn.Dropout(self.dropout_final_rate)
+
+    def reset_parameters(self):
+        if hasattr(self, "out_pad"):
+            torch.nn.init.zeros_(self.out_pad)
 
     def forward_channels(self, x_in):
         peh = positional_encoding_harmonic

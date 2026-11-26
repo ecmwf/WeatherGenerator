@@ -199,6 +199,9 @@ class LinearNormConditioning(torch.nn.Module):
             in_features=noise_emb_dim,
             out_features=3 * latent_space_dim,
         )
+        self.reset_parameters()
+
+    def reset_parameters(self):
         # Optional: initialize weights similar to TruncatedNormal(stddev=1e-8)
         torch.nn.init.normal_(self.conditional_linear_layer.weight, std=1e-8)
         torch.nn.init.zeros_(self.conditional_linear_layer.bias)

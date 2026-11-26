@@ -67,13 +67,41 @@ def freeze_weights(block):
         p.requires_grad = False
 
 
+@torch.no_grad()
+def uniform_div_(tensor: torch.Tensor, divisor: float) -> torch.Tensor:
+    """
+    In-place U[0, 1) / divisor, bit-identical to torch.rand(...) / divisor (which uniform_(0,
+    1/divisor) is not unless 1/divisor is exact). The muP init recorder treats it as an init call
+    (InitRecorder), so call it through this module (model_utils.uniform_div_).
+    """
+    torch.nn.init.uniform_(tensor, 0.0, 1.0)
+    return tensor.div_(divisor)
+
+
+def reset_all_parameters(module: torch.nn.Module) -> None:
+    """
+    Re-initialise every parameter of module and its submodules as at construction: calls each
+    module's own reset_parameters() in post-order (children before parents), so that a parent's
+    override of its children's init (e.g. xavier, zero-init of AdaLN modulation) is applied last.
+    """
+    seen = set()
+
+    def visit(m):
+        if id(m) in seen:
+            return
+        seen.add(id(m))
+        for child in m.children():
+            visit(child)
+        if hasattr(m, "reset_parameters"):
+            m.reset_parameters()
+
+    visit(module)
+
+
 def reset_weights(block):
     block_name = getattr(block, "name", type(block).__name__)
-    if hasattr(block, "reset_parameters"):
-        logger.info(f"Reset weights of block {block_name}")
-        block.reset_parameters()
-    else:
-        logger.info(f"Skip reset for block {block_name} (no reset_parameters)")
+    logger.info(f"Reset weights of block {block_name}")
+    reset_all_parameters(block)
 
 
 def set_to_eval(block):
