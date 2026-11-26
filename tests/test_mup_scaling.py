@@ -285,9 +285,9 @@ def _fixed_dims(cf):
     """the shape-affecting keys of cf (outside the width keys) with their values"""
     from weathergen.train.optimizer.mup import shape_affecting_keys, width_keys
 
-    mup = cf.training_config.optimizer.mup
-    scaled = {k for k in width_keys(mup)}
-    return shape_affecting_keys(cf, DATASET_SIZES, exclude=scaled)
+    return shape_affecting_keys(
+        cf, DATASET_SIZES, exclude=set(width_keys(cf.training_config.optimizer.mup))
+    )
 
 
 def test_width_key_probe_and_fixed_dims():
