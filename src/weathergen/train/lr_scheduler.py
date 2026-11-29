@@ -12,7 +12,7 @@ import logging
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
-from torch.optim.lr_scheduler import ExponentialLR, LinearLR, OneCycleLR
+from torch.optim.lr_scheduler import ConstantLR, ExponentialLR, LinearLR, OneCycleLR
 
 from weathergen.utils.distributed import is_root
 
@@ -51,21 +51,6 @@ class LearningRateScheduler:
 
         if is_root():
             logger.debug(f"steps_decay={self.n_steps_decay} lr_steps={lr_steps}")
-        # ensure that steps_decay has a reasonable value
-        if self.n_steps_decay < int(0.2 * lr_steps):
-            self.n_steps_warmup = max(2, int(0.1 * lr_steps))
-            self.n_steps_cooldown = max(1, int(0.05 * lr_steps))
-            self.n_steps_decay = max(1, lr_steps - self.n_steps_warmup - self.n_steps_cooldown)
-            s = (
-                "cf.lr_steps_warmup and cf.lr_steps_cooldown",
-                f" were larger than cf.lr_steps={lr_steps}",
-            )
-            s += (f". The value have been adjusted to lr_steps_warmup={self.n_steps_warmup} and ",)
-            s += (
-                f" lr_steps_cooldown={self.n_steps_cooldown} so steps_decay={self.n_steps_decay}.",
-            )
-            if is_root():
-                logger.warning(s)
 
         assert lr_cfg.lr_final_decay >= lr_cfg.lr_final
 
@@ -142,7 +127,7 @@ class LearningRateScheduler:
 
         elif self.policy_decay == "constant":
             self.decay_factor = 0.0
-            self.scheduler_decay = None
+            self.scheduler_decay = ConstantLR(optimizer, factor=1.0, total_iters=self.n_steps_decay)
 
         else:
             assert False, "Unsupported decay policy for learning rate scheduler"
@@ -158,14 +143,6 @@ class LearningRateScheduler:
                 else 0.0,
                 total_iters=self.n_steps_cooldown,
             )
-        # TODO: this overwrites the cosine scheduler for warmup (seems there are some global vars )
-        # elif policy_cooldown == 'cosine' :
-        # self.scheduler_cooldown = torch.optim.lr_scheduler.OneCycleLR(
-        #     optimizer,
-        #     max_lr=lr_final_decay,
-        #     total_steps=n_steps_cooldown,
-        #     pct_start=0.0,
-        # )
         else:
             if self.n_steps_cooldown > 0:
                 assert "Unsupported cooldown policy for learning rate scheduler"
