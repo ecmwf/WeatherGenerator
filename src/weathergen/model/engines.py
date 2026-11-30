@@ -30,7 +30,7 @@ from weathergen.model.embeddings import (
     StreamEmbedTransformer,
 )
 from weathergen.model.layers import MLP
-from weathergen.model.moe import MoEMLP, create_moe_mlp
+from weathergen.model.moe import MoEBase, create_moe_mlp
 from weathergen.model.utils import ActivationFactory
 from weathergen.utils.utils import get_dtype
 
@@ -585,7 +585,7 @@ class GlobalAssimilationEngine(torch.nn.Module):
                 tokens = checkpoint(block, tokens, use_reentrant=False)
             else:
                 tokens = checkpoint(block, tokens, coords, aux_info, use_reentrant=False)
-            if isinstance(block, MLP | MoEMLP):
+            if isinstance(block, MLP | MoEBase):
                 if self.tap_global_layers and logical_layer in self.tap_global_layers:
                     intermediates.append(tokens)
                 logical_layer += 1
@@ -699,7 +699,7 @@ class ForecastingEngine(torch.nn.Module):
                 torch.nn.init.normal_(m.weight, mean=0, std=0.001)
                 if m.bias is not None:
                     torch.nn.init.normal_(m.bias, mean=0, std=0.001)
-            elif isinstance(m, MoEMLP):
+            elif isinstance(m, MoEBase):
                 m.init_experts_normal(std=0.001)
 
         for block in self.fe_blocks:
@@ -710,9 +710,9 @@ class ForecastingEngine(torch.nn.Module):
             torch.nn.Linear(_inner_dim, _diffusion_latent_dim, bias=False) if _concat_hd else None
         )
 
-    def _create_mlp(self, block_idx: int, dim: int, dim_aux: int | None) -> MLP | MoEMLP:
+    def _create_mlp(self, block_idx: int, dim: int, dim_aux: int | None) -> MLP | MoEBase:
         """
-        Dense MLP, or MoE MLP when fe_mlp_type is "moe" (see moe.create_moe_mlp).
+        Dense MLP, or MoE MLP when fe_mlp_type is "moe" or "mhmoe" (see moe.create_moe_mlp).
         The first fe_moe_num_dense_blocks blocks always stay dense.
         """
         kwargs = dict(
@@ -723,8 +723,8 @@ class ForecastingEngine(torch.nn.Module):
             norm_eps=self.cf.mlp_norm_eps,
         )
 
-        if self.cf.get("fe_mlp_type", "mlp") == "moe" and self.cf.get("fe_diffusion_model", False):
-            raise ValueError("fe_mlp_type moe needs fe_diffusion_model False")
+        if self.cf.get("fe_mlp_type", "mlp") != "mlp" and self.cf.get("fe_diffusion_model", False):
+            raise ValueError("fe_mlp_type moe/mhmoe needs fe_diffusion_model False")
         moe = create_moe_mlp(
             self.cf,
             "fe",

@@ -1,0 +1,61 @@
+# Multi-Head LatentMoE (Cui et al. 2026, arXiv 2602.04870) in every MLP of the encoder (stream
+# embedders, local and global assimilation engines) and the forecasting engine.
+# Per block: W_in projects d -> latent L = 0.5 d, split into 4 heads of d_h = L / 4; each head is an
+# independent MoE with 8 experts (hidden d_e = 8 d_h, no biases), top-2 per head, softmax gates;
+# concat -> W_out (L -> d); plus 1 dense shared expert of hidden 0.5 d on the full token.
+# Compute-matched to the dense MLP (hidden 2 d): 2 d L + 4 * 2 * 2 d_h d_e + 2 d (0.5 d) = 4 d^2 MACs.
+# At d = 2048: d_h = 256, d_e = 2048, 42 M params per block (dense 2x: 16.8 M).
+# Expert backend grouped_mm: on GH200 / torch 2.9.1 the FlexAttention backend (hidden activations never
+# stored, ~40 % less peak memory per block) is 3-8x slower in fwd+bwd (scripts/bench_mh_moe.py,
+# 2026-11-30), so it is only worth it when memory-bound: set <prefix>_moe_expert_backend: flex.
+# Keys per engine prefix (embed, ae_local, ae_global, fe):
+#   <prefix>_mlp_type: "mlp" | "moe" | "mhmoe"
+#   <prefix>_moe_num_heads, _moe_num_experts (per head), _moe_top_k (per head), _moe_latent_factor,
+#   _moe_expert_hidden_factor (d_e / d_h), _moe_shared_hidden_factor (/ d, 0 = none),
+#   _moe_expert_backend (auto | flex | grouped_mm | reference), _moe_num_dense_blocks
+
+# stream embedders (embed.net: transformer streams only, dim 256 or 512)
+embed_mlp_type: "mhmoe"
+embed_moe_num_heads: 4
+embed_moe_num_experts: 8
+embed_moe_top_k: 2
+embed_moe_latent_factor: 0.5
+embed_moe_expert_hidden_factor: 8.0
+embed_moe_shared_hidden_factor: 0.5
+embed_moe_num_dense_blocks: 0
+embed_moe_expert_backend: grouped_mm
+
+# local assimilation engine
+ae_local_mlp_type: "mhmoe"
+ae_local_moe_num_heads: 4
+ae_local_moe_num_experts: 8
+ae_local_moe_top_k: 2
+ae_local_moe_latent_factor: 0.5
+ae_local_moe_expert_hidden_factor: 8.0
+ae_local_moe_shared_hidden_factor: 0.5
+ae_local_moe_num_dense_blocks: 0
+ae_local_moe_expert_backend: grouped_mm
+
+# global assimilation engine
+ae_global_mlp_type: "mhmoe"
+ae_global_moe_num_heads: 4
+ae_global_moe_num_experts: 8
+ae_global_moe_top_k: 2
+ae_global_moe_latent_factor: 0.5
+ae_global_moe_expert_hidden_factor: 8.0
+ae_global_moe_shared_hidden_factor: 0.5
+ae_global_moe_num_dense_blocks: 0
+ae_global_moe_expert_backend: grouped_mm
+
+# forecasting engine (needs fe_diffusion_model False)
+fe_mlp_type: "mhmoe"
+fe_moe_num_heads: 4
+fe_moe_num_experts: 8
+fe_moe_top_k: 2
+fe_moe_latent_factor: 0.5
+fe_moe_expert_hidden_factor: 8.0
+fe_moe_shared_hidden_factor: 0.5
+fe_moe_num_dense_blocks: 0
+fe_moe_expert_backend: grouped_mm
+
+moe_bias_update: "eqb"
