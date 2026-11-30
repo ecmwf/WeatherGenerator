@@ -48,6 +48,10 @@ class LearningRateScheduler:
         self.n_steps_cooldown = lr_cfg.num_steps_cooldown
 
         self.n_steps_decay = lr_steps - self.n_steps_warmup - self.n_steps_cooldown
+        assert self.n_steps_decay >= 0, (
+            "Number of decay steps must be non-negative."
+            + "Adjust lr_steps, num_steps_warmup, or num_steps_cooldown accordingly."
+        )
 
         if is_root():
             logger.debug(f"steps_decay={self.n_steps_decay} lr_steps={lr_steps}")
