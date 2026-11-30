@@ -181,7 +181,8 @@ def _read_sample(
         filled later by an :class:`AnemoiTargetSource`.
     run_id : str
         Run being evaluated. If it ends with ``_persistence`` the "prediction" is the
-        de-normalised source (persistence baseline) instead of the model prediction.
+        de-normalised source (persistence baseline) instead of the model prediction;
+        the source channels are matched to the prediction channels by name.
 
     Returns
     -------
@@ -238,12 +239,22 @@ def _read_sample(
 
         # Direct array access — bypasses OutputDataset/as_xarray/dask entirely
         if run_id.endswith("_persistence"):
-            pred_data = _get_reader(run_id, stream).denormalize_source_channels(
+            reader = _get_reader(run_id, stream)
+            source = reader.denormalize_source_channels(
                 np.asarray(ds[f"{sample}/{stream}/0/source/data"])
             )
+            # source and prediction/target can have different channels: for the requested
+            # prediction channels, take the source column with the same name
+            names = list(ds[f"{base}/prediction"].attrs["channels"])
+            if channel_idxs is not None:
+                names = [names[i] for i in channel_idxs]
+            src_pos = {c: i for i, c in enumerate(reader.source_channels)}
+            if missing := [c for c in names if c not in src_pos]:
+                raise ValueError(f"persistence: {missing} are not source channels of '{stream}'")
+            pred_data = source[:, [src_pos[c] for c in names]]
         else:
             pred_data = _read_channels(ds[f"{base}/prediction/data"], channel_idxs)
-            
+
         target_data = (
             _read_channels(ds[f"{base}/target/data"], channel_idxs) if read_target else None
         )
