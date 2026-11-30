@@ -36,6 +36,26 @@ def experts_grouped_mm(rows, counts, w1, w2):
     return torch._grouped_mm(h, w2.to(rows.dtype), offs=offs)
 
 
+class _GatherRows(torch.autograd.Function):
+    """
+    src.index_select(0, order // k) where order is a permutation of range(len(src) * k), so every
+    row of src is copied k times. The backward gathers through the inverse permutation and sums the
+    k copies, instead of index_select's atomic index_add.
+    """
+
+    @staticmethod
+    def forward(ctx, src, order, inverse, k):
+        ctx.save_for_backward(inverse)
+        ctx.k = k
+        return src.index_select(0, order // k)
+
+    @staticmethod
+    def backward(ctx, grad):
+        (inverse,) = ctx.saved_tensors
+        grad = grad.index_select(0, inverse)
+        return grad.view(-1, ctx.k, grad.shape[-1]).sum(dim=1), None, None, None
+
+
 def _flex_supported(rows, d_h, d_e):
     return rows.is_cuda and d_e % BLOCK == 0 and 16 <= d_h <= 256 and d_h & (d_h - 1) == 0
 
@@ -177,7 +197,10 @@ class MultiHeadLatentMoEMLP(MoEBase):
         """
         # route in fp32 for stability
         with torch.autocast(device_type=z.device.type, enabled=False):
-            logits = torch.einsum("thd,hde->the", z.float(), self.router.float())
+            # one matmul with the block-diagonal router [N_h d_h, N_h N_e]; a batched einsum over
+            # the heads runs as a slow non-tensor-core kernel with only N_e = 8 output columns
+            router = torch.block_diag(*self.router.float().unbind(0))
+            logits = (z.reshape(z.shape[0], -1).float() @ router).view(*z.shape[:2], -1)
             k = self.top_k + (self.bias_update == "eqb")
             biased, idx = torch.topk(logits + self.routing_bias.float(), k, dim=-1)
             expert_idx = idx[..., : self.top_k]
@@ -229,16 +252,17 @@ class MultiHeadLatentMoEMLP(MoEBase):
         ).scatter_add_(0, expert, torch.ones_like(expert))  # not bincount, which syncs
         self._count_tokens(counts)
 
-        # index_select, since the backward of x[idx] uses a slow sort-based kernel
-        rows = z.reshape(num_tokens * self.num_heads, self.dim_head).index_select(
-            0, order // self.top_k
-        )
-        y_sorted = self._run_experts(rows, expert, counts).to(z.dtype)
-
-        # unsort, then gate-weighted sum over the top_k experts of each sub-token
         inverse = torch.empty_like(order)
         inverse[order] = torch.arange(order.numel(), device=x.device)
-        y = y_sorted.index_select(0, inverse).reshape(num_tokens, self.num_heads, self.top_k, -1)
+
+        # sort, with gathers (not atomic index_add) in both directions of the backward
+        z_flat = z.reshape(num_tokens * self.num_heads, self.dim_head)
+        rows = _GatherRows.apply(z_flat, order, inverse, self.top_k)
+        y_sorted = self._run_experts(rows, expert, counts).to(z.dtype)
+
+        # unsort (a permutation, so the same gather trick with k = 1), then gate-weighted sum
+        y = _GatherRows.apply(y_sorted, inverse, order, 1)
+        y = y.reshape(num_tokens, self.num_heads, self.top_k, -1)
         y = (y * gates.unsqueeze(-1).to(y.dtype)).sum(dim=2)
         y = self.w_out(self.dropout(y.reshape(num_tokens, -1)))
         if self.shared is not None:

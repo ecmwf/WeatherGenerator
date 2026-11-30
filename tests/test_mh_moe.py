@@ -26,6 +26,7 @@ from weathergen.model.flex_experts import BLOCK, build_block_mask, flex_experts
 from weathergen.model.layers import MLP
 from weathergen.model.mh_moe import (
     MultiHeadLatentMoEMLP,
+    _GatherRows,
     experts_grouped_mm,
     experts_reference,
 )
@@ -125,6 +126,35 @@ def test_single_expert_per_head_is_dense():
     h = torch.einsum("bthd,hde->bthe", z, m.w1[:, 0])
     y = torch.einsum("bthe,hed->bthd", F.gelu(h), m.w2[:, 0]).reshape(2, 7, -1)
     torch.testing.assert_close(m(x), x + m.w_out(y))
+
+
+@pytest.mark.parametrize("k", [1, 3])
+def test_gather_rows_matches_index_select_with_gradients(k):
+    src = torch.randn(7, 5, requires_grad=True)
+    order = torch.randperm(7 * k)
+    inverse = torch.empty_like(order)
+    inverse[order] = torch.arange(7 * k)
+    dy = torch.randn(7 * k, 5)
+
+    y = _GatherRows.apply(src, order, inverse, k)
+    (g,) = torch.autograd.grad((y * dy).sum(), src)
+    y_ref = src.index_select(0, order // k)
+    (g_ref,) = torch.autograd.grad((y_ref * dy).sum(), src)
+
+    torch.testing.assert_close(y, y_ref)
+    torch.testing.assert_close(g, g_ref)
+
+
+def test_router_logits_match_per_head_einsum():
+    m = _mh(num_experts=8, top_k=2, bias_update="sign")
+    z = torch.randn(50, 4, m.dim_head, requires_grad=True)
+    expert_idx, gates = m.route(z)
+    logits = torch.einsum("thd,hde->the", z, m.router)
+    expected_idx = logits.topk(2, dim=-1).indices
+    torch.testing.assert_close(expert_idx, expected_idx)
+    torch.testing.assert_close(gates, torch.softmax(logits.gather(-1, expert_idx), -1))
+    gates.pow(2).sum().backward()
+    assert m.router.grad is not None and z.grad is not None
 
 
 def test_routing_distinct_experts_per_head_and_softmax_gates():
