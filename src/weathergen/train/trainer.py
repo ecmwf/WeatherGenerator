@@ -699,6 +699,11 @@ class Trainer(TrainerBase):
                 for optimizer in self.optimizers:
                     optimizer.zero_grad()
 
+                if not self.cf.data_loading.get("spoof_empty_streams", True):
+                    # without any targets the loss of this rank does not depend on the model, and
+                    # the other ranks would wait forever for its part of the gradient reduction
+                    loss = loss + preds.zero_anchor()
+
                 self.grad_scaler.scale(loss).backward()
 
                 # gradient clipping
