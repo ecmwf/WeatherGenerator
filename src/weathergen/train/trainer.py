@@ -386,7 +386,7 @@ class Trainer(TrainerBase):
             return forecast_chunk, targets_and_auxs
 
         # Data for validation purposes => accumulates in memory!?
-        preds = ModelOutput(chunk, output_idxs[0], batch.get_source_samples())
+        preds = ModelOutput.empty(chunk, output_idxs[0], batch.get_source_samples())
         assert len(physical) == len(preds.physical), (
             f"Chunks cover {len(physical)} forecast steps, expected {len(preds.physical)}."
         )

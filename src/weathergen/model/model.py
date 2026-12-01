@@ -787,7 +787,7 @@ class Model(torch.nn.Module):
             tokens, fe_meta_info, forecast_offset
         )
 
-        output = ModelOutput(forecast_steps, forecast_offset, source_samples)
+        output = ModelOutput.empty(forecast_steps, forecast_offset, source_samples)
         # posteriors come from encoding the source window, so they exist only on the first chunk
         if posteriors is not None:
             output.add_latent_prediction(0, "posteriors", posteriors)

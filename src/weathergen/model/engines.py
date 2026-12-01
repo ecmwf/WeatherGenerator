@@ -10,6 +10,7 @@ import dataclasses
 import math
 
 import torch
+import torch.export
 import torch.nn as nn
 from omegaconf import OmegaConf
 from torch.utils.checkpoint import checkpoint
@@ -1288,6 +1289,10 @@ class LatentState:
     register_tokens: torch.Tensor
     patch_tokens: torch.Tensor
     z_pre_norm: torch.Tensor
+
+
+# pytree node, so that DDP finds the tensors of a LatentState held by a ModelOutput
+torch.export.register_dataclass(LatentState)
 
 
 class LatentPredictionHeadTransformer(nn.Module):
