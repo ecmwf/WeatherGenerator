@@ -145,6 +145,11 @@ data_loading :
   num_workers: 12
   rng_seed: ???
   repeat_data_in_mini_epoch : False
+  # replace empty stream windows by two dummy points that are masked in the loss; this was a
+  # work around for https://github.com/pytorch/pytorch/issues/158719. When False (requires
+  # torch>=2.13), ranks may skip stream-specific modules: FSDP reduce-scatters zero gradients
+  # for unused parameters and DDP runs with find_unused_parameters=True.
+  spoof_empty_streams: False
 
   # pin GPU memory for faster transfer; it is possible that enabling memory_pinning with 
   # FSDP2 + DINOv2 can cause the job to hang and trigger a PyTorch timeout error.

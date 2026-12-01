@@ -86,15 +86,32 @@ def init_model_and_shard(
         if model.encoder.q_aux is not None:
             model.encoder.q_aux.requires_grad = False
 
+    # Without spoofing, a stream can be empty on some ranks only, so ranks skip different
+    # stream-specific modules (embedding, target token engines) and receive no gradients for them
+    spoof_empty_streams = cf.data_loading.get("spoof_empty_streams", False)
+
     if with_ddp and not with_fsdp:
+        find_unused_parameters = cf.get("ddp_find_unused_parameters", True)
+        static_graph = cf.get("ddp_static_graph", False)
+        if not spoof_empty_streams:
+            if not find_unused_parameters and is_root():
+                logger.warning(
+                    "data_loading.spoof_empty_streams=False requires DDP "
+                    "find_unused_parameters=True; overriding ddp_find_unused_parameters."
+                )
+            find_unused_parameters = True
+            assert not static_graph, (
+                "ddp_static_graph=True is incompatible with data_loading.spoof_empty_streams=False"
+                " since the set of used parameters varies between steps."
+            )
         # create DDP model if running without FSDP
         model = torch.nn.parallel.DistributedDataParallel(
             model,
             broadcast_buffers=True,
-            find_unused_parameters=cf.get("ddp_find_unused_parameters", True),
+            find_unused_parameters=find_unused_parameters,
             gradient_as_bucket_view=True,
             bucket_cap_mb=512,
-            static_graph=cf.get("ddp_static_graph", False),
+            static_graph=static_graph,
         )
 
     elif with_ddp and with_fsdp:
@@ -170,14 +187,25 @@ def init_model_and_shard(
             ),
         }
 
-        for module in model.target_token_engines.modules():
-            if isinstance(module, modules_to_shard) and _has_trainable_params(module):
-                fully_shard(module, **full_precision_fsdp_kwargs)
+        # Without spoofing, ranks skip the target token engines of streams without targets.
+        # Sharded separately, they would issue mismatched all-gathers across ranks (hang or
+        # silently corrupted weights), so keep them in the root group, which is all-gathered by
+        # every rank (as the embedding engines already are).
+        if spoof_empty_streams:
+            for module in model.target_token_engines.modules():
+                if isinstance(module, modules_to_shard) and _has_trainable_params(module):
+                    fully_shard(module, **full_precision_fsdp_kwargs)
 
     if with_ddp and with_fsdp:
         fully_shard(model)
         for tensor in itertools.chain(model.parameters(), model.buffers()):
             assert tensor.device == torch.device("meta")
+
+        if not spoof_empty_streams:
+            # reduce-scatter zero gradients for parameters a rank did not use, so that the
+            # reduce-scatter layout matches across ranks (FSDP2's find_unused_parameters;
+            # applies recursively to all FSDP submodules, requires torch>=2.13)
+            model.set_reduce_scatter_unused_params(True)
 
         # For reasons we do not yet fully understand, when using train continue in some
         # instances, FSDP2 does not register the forward_channels and forward_columns

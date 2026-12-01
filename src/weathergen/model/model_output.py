@@ -7,7 +7,10 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
+import dataclasses
+
 import torch
+import torch.export
 
 from weathergen.datasets.batch import BatchSamples
 from weathergen.model.engines import LatentState
@@ -15,31 +18,44 @@ from weathergen.model.engines import LatentState
 type StreamName = str
 
 
+@dataclasses.dataclass(eq=False)
 class ModelOutput:
     """
     Representation of model output
+
+    A dataclass registered as a pytree node so that torch can find the tensors it holds. DDP
+    with find_unused_parameters=True needs this: it searches the forward output for tensors to
+    tell which parameters were used, and it routes them through its backward hook via pytree.
+    Construct with ModelOutput.empty(); pytree rebuilds instances by passing all fields.
     """
 
+    forecast_steps: list[int]
+    forecast_offset: int
+    batch_samples: BatchSamples
     physical: list[dict[StreamName, torch.Tensor]]
     latent: list[dict[str, torch.Tensor | LatentState]]
-    latent_deep: list[dict[str, list[torch.Tensor]]] | None
+    latent_deep: list[dict[str, list[torch.Tensor]]] | None = None
+    # decoded ODE steps of the diffusion forecast engine, for inference analytics only
+    diffusion_steps_output: "ModelOutput | None" = None
 
-    def __init__(
-        self,
+    @classmethod
+    def empty(
+        cls,
         forecast_steps: list[int],
         forecast_offset: int,
         source_samples: BatchSamples,
-    ) -> None:
-        self.forecast_offset = forecast_offset
+    ) -> "ModelOutput":
         # the first chunk keeps its leading forecast_offset steps as empty slots, so that
         # concatenating the chunks of a rollout stays indexed by global forecast step
         base = 0 if forecast_steps[0] == forecast_offset else forecast_steps[0]
-        self.forecast_steps = list(range(base, forecast_steps[-1] + 1))
-
-        self.physical: list[dict[StreamName, torch.Tensor]] = [{} for _ in self.forecast_steps]
-        self.latent: list[dict[str, torch.Tensor | LatentState]] = [{} for _ in self.forecast_steps]
-        self.batch_samples = source_samples
-        self.latent_deep = None
+        steps = list(range(base, forecast_steps[-1] + 1))
+        return cls(
+            forecast_steps=steps,
+            forecast_offset=forecast_offset,
+            batch_samples=source_samples,
+            physical=[{} for _ in steps],
+            latent=[{} for _ in steps],
+        )
 
     def chunk_idx(self, fstep: int) -> int:
         """Index of forecast step fstep into chunk-local data, e.g. predictions."""
@@ -77,3 +93,6 @@ class ModelOutput:
 
     def get_latent_prediction(self, fstep: int):
         return self.latent[fstep]
+
+
+torch.export.register_dataclass(ModelOutput)
