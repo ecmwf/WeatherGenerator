@@ -178,6 +178,8 @@ link-mode = "symlink"
 # See https://docs.astral.sh/uv/reference/settings/#exclude-newer
 # TODO: pytorch does not publish valid release timestamps, so sadly it does not work.
 exclude-newer = "2026-04-27T00:00:00Z"
+# torch 2.13 (and its triton pin) were released after the cutoff above.
+exclude-newer-package = { triton = "2026-07-15T00:00:00Z", torch = "2026-07-15T00:00:00Z" }
 
 # Keep NCCL at >= 2.29 (only ever override torch's pin upwards, the ABI-safe direction).
 override-dependencies = ["nvidia-nccl-cu13>=2.29; sys_platform == 'linux'"]
