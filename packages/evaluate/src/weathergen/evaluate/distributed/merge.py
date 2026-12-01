@@ -16,7 +16,6 @@ array work on them, no config and no MPI.
 
 import logging
 
-import numpy as np
 import xarray as xr
 
 from weathergen.evaluate.scores.score_orchestration import MetricResult
@@ -25,7 +24,7 @@ _logger = logging.getLogger(__name__)
 
 
 def merge_results(
-    chunks: list[dict[str, dict[str, MetricResult]]], fsteps: list[list[int]] | None = None
+    chunks: list[dict[str, dict[str, MetricResult]]], fsteps: list[list[int]]
 ) -> dict[str, dict[str, MetricResult]]:
     """Merge the per-chunk results of one (run, stream).
 
@@ -34,10 +33,10 @@ def merge_results(
     chunks : list[dict[str, dict[str, MetricResult]]]
         The ``results[region][metric]`` of every chunk, in any order.  The chunks of one
         forecast-step window hold disjoint samples; different windows hold disjoint steps.
-    fsteps : list[list[int]] | None
-        Per chunk, the forecast steps it is responsible for.  Steps it was scored on beyond
-        them, the extra step on the right that ``froct`` / ``troct`` need, are dropped, with
-        their per-step attrs.  ``None`` keeps everything.
+    fsteps : list[list[int]]
+        Per chunk, the forecast steps it is responsible for (all the steps when the forecast
+        steps are not chunked).  Steps it was scored on beyond them, the extra step on the
+        right that ``froct`` / ``troct`` need, are dropped, with their per-step attrs.
 
     Returns
     -------
@@ -58,7 +57,7 @@ def merge_results(
       (``psd`` and the histogram metrics are quantities of one set of samples).
     """
     parts: dict[str, dict[str, list[MetricResult]]] = {}
-    for chunk, window in zip(chunks, fsteps or [None] * len(chunks), strict=True):
+    for chunk, window in zip(chunks, fsteps, strict=True):
         for region, by_metric in chunk.items():
             for metric, r in by_metric.items():
                 parts.setdefault(region, {}).setdefault(metric, []).append(_in_window(r, window))
@@ -68,18 +67,15 @@ def merge_results(
     }
 
 
-def _in_window(r: MetricResult, window: list[int] | None) -> MetricResult:
+def _in_window(r: MetricResult, window: list[int]) -> MetricResult:
     """*r* restricted to the forecast steps of *window* (arrays and per-step attrs)."""
-    if window is None:
-        return r
     keep = [int(f) for f in r.score.forecast_step.values if int(f) in window]
     if len(keep) == len(r.score.forecast_step):
         return r
 
-    def trim(da):
-        return None if da is None else da.sel(forecast_step=keep)
-
-    score = trim(r.score)
+    score = r.score.sel(forecast_step=keep)
+    spatial = None if r.spatial is None else r.spatial.sel(forecast_step=keep)
+    by_init_hour = None if r.by_init_hour is None else r.by_init_hour.sel(forecast_step=keep)
     score.attrs = {
         k: v
         for k, v in r.score.attrs.items()
@@ -88,21 +84,25 @@ def _in_window(r: MetricResult, window: list[int] | None) -> MetricResult:
     attr_fsteps = [f for f in score.attrs.pop("attr_fsteps", []) if f in keep]
     if attr_fsteps:
         score.attrs["attr_fsteps"] = attr_fsteps
-    return MetricResult(
-        r.name, r.region, r.stream, r.run_id, score, trim(r.spatial), trim(r.by_init_hour)
-    )
+    return MetricResult(r.name, r.region, r.stream, r.run_id, score, spatial, by_init_hour)
 
 
 def _merge_metric(parts: list[MetricResult]) -> MetricResult:
     """One MetricResult from the chunks of one (region, metric)."""
     first = parts[0]
     # the forecast-step windows in step order, each with its sample chunks in sample order
-    by_window: dict[tuple[int, ...], list[MetricResult]] = {}
+    # (keyed by their first sample, so "the first chunk" of _merge_attrs does not depend on
+    # the order the chunks come in)
+    by_window: dict[tuple[int, ...], dict[int, MetricResult]] = {}
     for r in parts:
-        by_window.setdefault(tuple(int(f) for f in r.score.forecast_step.values), []).append(r)
-    windows = [
-        sorted(by_window[w], key=lambda r: int(r.score.sample.values[0])) for w in sorted(by_window)
-    ]
+        fsteps = tuple(int(f) for f in r.score.forecast_step.values)
+        first_sample = int(r.score.sample.values[0])
+        if first_sample in by_window.setdefault(fsteps, {}):
+            raise ValueError(
+                f"{first.name}: two chunks of window {fsteps} hold sample {first_sample}."
+            )
+        by_window[fsteps][first_sample] = r
+    windows = [[by_window[w][s] for s in sorted(by_window[w])] for w in sorted(by_window)]
 
     score = _concat([_concat([r.score for r in w], "sample") for w in windows], "forecast_step")
     score.attrs = _merge_attrs([r.score.attrs for w in windows for r in w], first.name)
@@ -121,9 +121,9 @@ def _merge_metric(parts: list[MetricResult]) -> MetricResult:
 
 
 def _concat(arrays: list[xr.DataArray], dim: str) -> xr.DataArray:
-    """Concatenate along *dim* and sort by it; the arrays' other coordinates must agree."""
-    if len(arrays) == 1:
-        return arrays[0]
+    """Concatenate along *dim* and sort by it.  Coordinates that differ between the arrays
+    are concatenated along *dim* too: a one-step window's ``spatial`` / ``by_init_hour``
+    carry ``lead_time`` as a scalar, which becomes ``lead_time`` along ``forecast_step``."""
     return xr.concat(arrays, dim=dim, coords="different", compat="equals").sortby(dim)
 
 
@@ -135,7 +135,7 @@ def _merge_attrs(attrs_list: list[dict], metric: str) -> dict:
     warned = False
     for attrs in attrs_list:
         other = {k: v for k, v in attrs.items() if _is_param(k)}
-        if not _same(other, params):
+        if other != params:
             raise ValueError(f"{metric}: parameters differ between chunks: {params}, {other}")
         attr_fsteps.update(int(f) for f in attrs.get("attr_fsteps", []))
         for k, v in attrs.items():
@@ -143,7 +143,7 @@ def _merge_attrs(attrs_list: list[dict], metric: str) -> dict:
                 continue
             if k not in merged:
                 merged[k] = v
-            elif not warned and not _same(merged[k], v):
+            elif not warned and merged[k] != v:
                 warned = True
                 _logger.warning(
                     f"{metric}: per-step attrs differ between the sample chunks of a window; "
@@ -156,11 +156,3 @@ def _merge_attrs(attrs_list: list[dict], metric: str) -> dict:
 
 def _is_param(key: str) -> bool:
     return not key.startswith("fstep_") and key != "attr_fsteps"
-
-
-def _same(a, b) -> bool:
-    """Equality that also works for list / array attr values."""
-    try:
-        return bool(np.array_equal(np.asarray(a), np.asarray(b)))
-    except (ValueError, TypeError):
-        return a == b
