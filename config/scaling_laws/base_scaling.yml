@@ -66,6 +66,9 @@ mlp_type: "swiglu"
 use_xsa: True
 qk_norm_type: "RMSNorm"
 with_fsdp: False
+# plain DDP: the model returns ModelOutput (not tensors/list/dict/dataclass), so DDP's
+# find_unused_parameters=True sees no outputs and marks every param ready twice (as rrvj7vjv)
+ddp_find_unused_parameters: False
 
 # no dropout in the decoder (target prediction engine)
 pred_dropout_rate: 0.0
