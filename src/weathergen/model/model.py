@@ -709,10 +709,8 @@ class Model(torch.nn.Module):
         if len(batch.latent) == 0:
             source_samples = batch
             tokens, posteriors = self.encoder(model_params, batch)
-            # recover batch dimension and separate input_steps
-            shape = (len(batch), *tokens.shape[1:])
             # collapse along input step dimension
-            tokens = tokens.reshape(shape)
+            tokens = tokens.sum(axis=1)
         # latent space is provided, so just extract
         else:
             source_samples = batch.batch_samples
