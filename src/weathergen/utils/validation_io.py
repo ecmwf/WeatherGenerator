@@ -68,7 +68,7 @@ def _extract_one_tstep(
         targets = target_aux_out.physical[t_idx][sname]["target"]
         preds_s, targets_s, t_coords_s, t_times_s = [], [], [], []
         # extract prediction and targets for different samples in batch
-        for i_batch, (pred, target) in enumerate(zip(preds, targets, strict=False)):
+        for i_batch, (pred, target) in enumerate(zip(preds, targets, strict=True)):
             source_sample = batch.source_samples.samples[i_batch].streams_data[sname]
             t_times = source_sample.target_times_raw[t_idx]
             t_coords = source_sample.target_coords_raw[t_idx]
