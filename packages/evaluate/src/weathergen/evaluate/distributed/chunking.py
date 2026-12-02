@@ -41,7 +41,7 @@ def parse_distributed_config(cfg: dict) -> tuple[bool, int | None, int | None]:
     enabled = block.get("enabled", False)
     if enabled == "auto":
         enabled = False
-    if enabled not in (True, False):
+    if not isinstance(enabled, bool):
         raise ValueError(f"distributed.enabled must be auto, true or false, got {enabled!r}.")
 
     chunks = block.get("chunks") or {}
@@ -50,7 +50,7 @@ def parse_distributed_config(cfg: dict) -> tuple[bool, int | None, int | None]:
         size = chunks.get(name, "all")
         if size in ("all", None):
             sizes.append(None)
-        elif isinstance(size, int) and size > 0:
+        elif isinstance(size, int) and not isinstance(size, bool) and size > 0:
             sizes.append(size)
         else:
             raise ValueError(

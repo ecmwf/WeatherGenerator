@@ -394,21 +394,27 @@ def evaluate_from_config(cfg: dict, mlflow_client: MlflowClient | None) -> None:
     mlflow_client:
         Optional MLFlow client for uploading scores.
     """
-    if parse_distributed_config(cfg)[0]:
-        run_chunked(cfg, mlflow_client)
+    enabled, sample_size, fstep_size = parse_distributed_config(cfg)
+    if enabled:
+        run_chunked(cfg, sample_size, fstep_size, mlflow_client)
         return
     tasks = build_stream_tasks(cfg)
     results = [_process_stream(**task) for task in tasks]
     finalise(cfg, *accumulate_stream_results(results), mlflow_client)
 
 
-def run_chunked(cfg: dict, mlflow_client: MlflowClient | None) -> None:
+def run_chunked(
+    cfg: dict,
+    sample_size: int | None,
+    fstep_size: int | None,
+    mlflow_client: MlflowClient | None,
+) -> None:
     """``evaluate_from_config`` with every (run, stream) cut into chunks (``distributed``).
 
+    *sample_size* and *fstep_size* are the chunk windows (``parse_distributed_config``).
     The chunk tasks run one after the other in this process; an MPI run drives the same
     tasks from ``distributed.runner``.
     """
-    _, sample_size, fstep_size = parse_distributed_config(cfg)
     stream_results = [
         _run_stream_in_chunks(task, sample_size, fstep_size) for task in build_stream_tasks(cfg)
     ]
@@ -464,13 +470,11 @@ def _run_stream_in_chunks(
                 sample_size,
                 fstep_size,
             )
-            computed = merge_results(
-                [
-                    _process_stream(**_log_chunk(t, i, len(tasks), responsible[i]))[2]
-                    for i, t in enumerate(tasks)
-                ],
-                fsteps=responsible,
-            )
+            outputs = []
+            for i, t in enumerate(tasks):
+                _log_chunk(t, i, len(tasks), responsible[i])
+                outputs.append(_process_stream(**t)[2])
+            computed = merge_results(outputs, fsteps=responsible)
             write_missing_scores(reader, stream, computed, recomputable_metrics)
             for region, by_metric in computed.items():
                 results.setdefault(region, {}).update(by_metric)
@@ -486,7 +490,8 @@ def _run_stream_in_chunks(
             fstep_size,
         )
         for i, t in enumerate(tasks):
-            _process_stream(**_log_chunk(t, i, len(tasks)))
+            _log_chunk(t, i, len(tasks))
+            _process_stream(**t)
 
     if plot_score_options.get("plot_score_maps", False) and computed:
         plot_score_maps(reader, stream, computed, global_plotting_options=global_plotting_opts)
@@ -494,8 +499,8 @@ def _run_stream_in_chunks(
     return run_id, stream, results
 
 
-def _log_chunk(task: dict, index: int, count: int, responsible: list[int] | None = None) -> dict:
-    """Log which chunk of the (run, stream) *task* is, and return it.
+def _log_chunk(task: dict, index: int, count: int, responsible: list[int] | None = None) -> None:
+    """Log which chunk of the (run, stream) *task* is.
 
     *responsible* are the forecast steps a scoring chunk answers for; the steps it is scored
     on beyond them are the overlap that ``froct`` / ``troct`` need.
@@ -509,7 +514,6 @@ def _log_chunk(task: dict, index: int, count: int, responsible: list[int] | None
         f"samples {list(window.sample)}, forecast steps {[f for f in fsteps if f not in extra]}"
         + (f" (+ step {extra[0]} for froct/troct)" if extra else "")
     )
-    return task
 
 
 def build_stream_tasks(cfg: dict) -> list[dict]:
