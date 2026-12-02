@@ -766,24 +766,14 @@ class Model(torch.nn.Module):
         # get 1-ring neighborhood for prediction
         batch_size = len(batch)
 
-        if self.cf.cell_1ring_nbor is True:
-            # defining cell 1 ring neighborhood
-            s = [batch_size, self.num_healpix_cells, self.cf.ae_local_num_queries, tokens.shape[-1]]
-            idxs = model_params.hp_nbours.unsqueeze(0).repeat((batch_size, 1, 1)).flatten(0, 1)
-            tokens_nbors = tokens.reshape(s).flatten(0, 1)[idxs.flatten()].flatten(0, 1)
-            # TODO: precompute in model_params?
-            tokens_nbors_lens = torch.full(
-                (s[0] * s[1] + 1,), fill_value=9, dtype=torch.int32, device=tokens_nbors.device
-            )
-            tokens_nbors_lens[0] = 0
-
-        else:
-            # using each hlp cell without a neighborhood structure
-            tokens_nbors = tokens.squeeze()
-            tokens_nbors_lens = torch.ones(
-                len(tokens_nbors) + 1, dtype=torch.int32, device=tokens_nbors.device
-            )
-
+        # defining cell 1 ring neighborhood
+        s = [batch_size, self.num_healpix_cells, self.cf.ae_local_num_queries, tokens.shape[-1]]
+        idxs = model_params.hp_nbours.unsqueeze(0).repeat((batch_size, 1, 1)).flatten(0, 1)
+        tokens_nbors = tokens.reshape(s).flatten(0, 1)[idxs.flatten()].flatten(0, 1)
+        # TODO: precompute in model_params?
+        tokens_nbors_lens = torch.full(
+            (s[0] * s[1] + 1,), fill_value=9, dtype=torch.int32, device=tokens_nbors.device
+        )
         tokens_nbors_lens[0] = 0
 
         # pair with tokens from assimilation engine to obtain target tokens
