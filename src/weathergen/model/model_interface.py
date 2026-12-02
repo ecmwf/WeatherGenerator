@@ -227,8 +227,9 @@ def init_model_and_shard(
         log_trainable_summary(model)
 
     # Optionally overlay the encoder from a separate checkpoint. This runs after the primary
-    # load so it takes precedence for encoder weights regardless of whether this is a fresh
-    # load or a continuation.
+    # load so it takes precedence for encoder weights. On a continuation, the overlay keys are
+    # not inherited from the previous run's config (see load_merge_configs), so they only apply
+    # when explicitly set for the current stage.
     encoder_run_id = cf.get("load_encoder_chkpt", {}).get("run_id", None)
     if encoder_run_id:
         model = load_part_from_checkpoint(
