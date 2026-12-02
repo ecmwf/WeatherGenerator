@@ -183,7 +183,7 @@ def write_output(
             rdata = stream_data.source_raw[0]
             # TODO: support multiple input steps
             if stream_data.is_spoof(0):
-                rdata = rdata.clear()
+                rdata.clear()
             sources[-1] += [stream_data.source_raw[0]]
 
     sample_idxs = [
