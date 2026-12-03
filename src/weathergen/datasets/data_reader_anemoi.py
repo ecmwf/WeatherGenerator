@@ -15,6 +15,7 @@ import anemoi.datasets as anemoi_datasets
 import numpy as np
 from anemoi.datasets import MissingDateError
 from anemoi.datasets.usage.dataset import Dataset
+from anemoi.utils.dates import frequency_to_timedelta
 from numpy.typing import NDArray
 from omegaconf import OmegaConf
 
