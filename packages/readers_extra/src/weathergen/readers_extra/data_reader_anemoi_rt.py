@@ -145,8 +145,8 @@ class DataReaderAnemoiRT(DataReaderTimestep):
             self.mean_geoinfo = np.zeros(0)
             self.stdev_geoinfo = np.ones(0)
 
-        self.mean = ds.statistics["mean"]
-        self.stdev = ds.statistics["stdev"]
+        self.mean = np.asarray(ds.statistics["mean"], dtype=np.float64)
+        self.stdev = np.asarray(ds.statistics["stdev"], dtype=np.float64)
 
     @override
     def length(self) -> int:

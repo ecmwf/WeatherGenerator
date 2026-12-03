@@ -105,12 +105,12 @@ class DataReaderObs(DataReaderBase):
 
         # load additional properties (mean, var)
         self._load_properties()
-        prec_norm = stream_info.get("normalization_fp64", False)
-        prec_norm = np.float64 if prec_norm else np.float32
-        self.mean = np.asarray(self.properties["means"], prec_norm)
-        self.stdev = np.sqrt(np.asarray(self.properties["vars"], prec_norm))
-        self.mean_geoinfo = np.array(self.properties["means"], prec_norm)[self.geoinfo_idx]
-        self.stdev_geoinfo = np.sqrt(np.array(self.properties["vars"], prec_norm)[self.geoinfo_idx])
+        self.mean = np.asarray(self.properties["means"], np.float64)
+        self.stdev = np.sqrt(np.asarray(self.properties["vars"], np.float64))
+        self.mean_geoinfo = np.asarray(self.properties["means"], np.float64)[self.geoinfo_idx]
+        self.stdev_geoinfo = np.sqrt(
+            np.asarray(self.properties["vars"], np.float64)[self.geoinfo_idx]
+        )
 
         # Create index for samples
         self._setup_sample_index()
