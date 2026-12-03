@@ -558,7 +558,11 @@ class DataReaderBase(metaclass=ABCMeta):
             )
 
         idx_lin = list(range(len(idx)))
-        data[..., idx_lin] = (data[..., idx_lin] - mean[idx]) / stdev[idx]
+        if data.dtype == mean.dtype:
+            data[..., idx_lin] = (data[..., idx_lin] - mean[idx]) / stdev[idx]
+        else:
+            for i, ch in enumerate(idx):
+                data[..., i] = (data[..., i] - mean[ch]) / stdev[ch]
 
         return data
 
