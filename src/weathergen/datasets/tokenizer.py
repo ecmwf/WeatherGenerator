@@ -84,11 +84,11 @@ class Tokenizer:
 
         self.hpy_verts_local_target = torch.stack(self.verts_local).transpose(0, 1)
         # compute normalization factors
-        self.hpy_verts_diff_mean = self.hpy_verts_local_target.mean(axis = (0,1,2))
-        self.hpy_verts_diff_std = self.hpy_verts_local_target.std(axis = (0,1,2))
-        
+        self.hpy_verts_diff_mean = self.hpy_verts_local_target.mean(axis=(0, 1, 2))
+        self.hpy_verts_diff_std = self.hpy_verts_local_target.std(axis=(0, 1, 2))
+
         self.hpy_verts_local_target = self.hpy_verts_local_target.flatten(2, 3)
-        
+
         # add local coords wrt to center of neighboring cells
         # (since the neighbors are used in the prediction)
         num_healpix_cells = 12 * 4**self.hl_target

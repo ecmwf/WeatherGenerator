@@ -408,7 +408,7 @@ def get_source_coords_local(
     # posr3[0, 0] = 0.0
     # posr3[0, 1] = 0.0
     # posr3[0, 2] = 0.0
-    
+
     rots = torch.repeat_interleave(hpy_verts_rots, masked_points_per_cell, dim=0)
     # BMM only works for b x n x m and b x m x 1
     # adding a dummy dimension to posr3
@@ -430,7 +430,7 @@ def get_target_coords_local(
     verts_rots,
     verts_local,
     nctrs,
-    verts_diff_norm_factors
+    verts_diff_norm_factors,
 ):
     """Generate local coordinates for target coords w.r.t healpix cell vertices and
     and for healpix cell vertices themselves
@@ -447,7 +447,7 @@ def get_target_coords_local(
     # target_times = torch.cat(target_times)
 
     # Building local coords features tensor for target points
-    cfg_tcoords = stream_info.target_coords
+    cfg_tcoords = stream_info.get("target_coords", {})
     target_points = target_coords.shape[0]
     tcoords_features = []
 
@@ -467,21 +467,30 @@ def get_target_coords_local(
     # geoinfo channels
     tcoords_features.append(target_geoinfos)
 
-    # local coords: each flag enabled in the stream config adds its features
-    local_coords = compute_local_coords(
-        cfg_tcoords.local_coords, verts_rots, tcs, verts_local, nctrs,
-        verts_diff_norm_factors = verts_diff_norm_factors if cfg_tcoords.local_coords.normalization else None
-    )
-    tcoords_features.extend(local_coords)
-
-    if cfg_tcoords.abs_coords in (True, "sincos_deg"):
+    # absolute coordinates
+    cfg_abs_coords = cfg_tcoords.get("abs_coords", False)
+    if cfg_abs_coords in (True, "sincos_deg"):
         # hard-coded sin and cos absolute coordinate encoding
         # ("sincos_deg": sin and cos of lat/lon in degrees, only kept as reference)
-        lat_lon = coords if cfg_tcoords.abs_coords == "sincos_deg" else torch.deg2rad(coords)
+        lat_lon = coords if cfg_abs_coords == "sincos_deg" else torch.deg2rad(coords)
         tcoords_features.append(torch.sin(lat_lon[:, [0]]))
         tcoords_features.append(torch.cos(lat_lon[:, [0]]))
         tcoords_features.append(torch.sin(lat_lon[:, [1]]))
         tcoords_features.append(torch.cos(lat_lon[:, [1]]))
+
+    # local coords: each flag enabled in the stream config adds its features
+    cfg_lcoords = cfg_tcoords.get("local_coords", {})
+    cfg_normalization = cfg_lcoords.get("normalization", True)
+
+    local_coords = compute_local_coords(
+        cfg_lcoords,
+        verts_rots,
+        tcs,
+        verts_local,
+        nctrs,
+        verts_diff_norm_factors=verts_diff_norm_factors if cfg_normalization else None,
+    )
+    tcoords_features.extend(local_coords)
 
     a = torch.cat(tcoords_features, dim=-1).to(torch.float32)
 
@@ -506,24 +515,26 @@ def compute_local_coords(cfg_lcoords, verts_rots, tcs, verts_local, nctrs, verts
         "center": vertsmm_rots,
     }
 
-    if cfg_lcoords.relative_to_reference_point is not False:
-        if cfg_lcoords.relative_to_reference_point != "all":
+    cfg_ref_points = cfg_lcoords.get("relative_to_reference_point", "all")
+    if cfg_ref_points is not False:
+        if cfg_ref_points != "all":
             # use the specified reference points and rotations of healpix cell
-            rots = cfg_lcoords.relative_to_reference_point
+            rots = cfg_ref_points
         else:
             # use all reference points and rotations of healpix cell
             rots = list(cell_points_rots.keys())
 
         for rot in rots:
             lcoord = ref - locs_to_cell_coords_ctrs(cell_points_rots[rot], tcs)
-            
+
             # Normalization
             if verts_diff_norm_factors is not None:
-                lcoord = (lcoord - verts_diff_norm_factors[0])/verts_diff_norm_factors[1]
-            
+                lcoord = (lcoord - verts_diff_norm_factors[0]) / verts_diff_norm_factors[1]
+
             local_coords.append(lcoord)
 
-    if cfg_lcoords.cell_shape is True:
+    cfg_cell_shape = cfg_lcoords.get("cell_shape", True)
+    if cfg_cell_shape is True:
         # positions of the points of healpix cell wrt each other
         tcs_lens = torch.tensor([tt.shape[0] for tt in tcs], dtype=torch.int32)
         tcs_lens_mask = tcs_lens > 0
@@ -538,19 +549,24 @@ def compute_local_coords(cfg_lcoords, verts_rots, tcs, verts_local, nctrs, verts
         )
         # Normalization
         if verts_diff_norm_factors is not None:
-            vls = (vls.reshape(*vls.shape[:2],4,3) - verts_diff_norm_factors[0])/verts_diff_norm_factors[1]
-            vls = vls.flatten(2,3)
+            vls = (
+                vls.reshape(*vls.shape[:2], 4, 3) - verts_diff_norm_factors[0]
+            ) / verts_diff_norm_factors[1]
+            vls = vls.flatten(2, 3)
         local_coords.append(vls.flatten(1, 2))
 
-    if cfg_lcoords.relative_to_nbors is True:
+    cfg_rel_nbors = cfg_lcoords.get("relative_to_nbors", True)
+    if cfg_rel_nbors is True:
         # position of target points wrt centers of neighboring healpix cells
         tcs_ctrs = torch.cat([ref - torch.cat(locs_to_ctr_coords(c, tcs)) for c in nctrs], -1)
-        
+
         # Normalization
         if verts_diff_norm_factors is not None:
-            tcs_ctrs = (tcs_ctrs.reshape(tcs_ctrs.shape[0],8,3) - (2*verts_diff_norm_factors[0]))/(2*verts_diff_norm_factors[1])
-            tcs_ctrs = tcs_ctrs.flatten(1,2)
-            
+            tcs_ctrs = (
+                tcs_ctrs.reshape(tcs_ctrs.shape[0], 8, 3) - (2 * verts_diff_norm_factors[0])
+            ) / (2 * verts_diff_norm_factors[1])
+            tcs_ctrs = tcs_ctrs.flatten(1, 2)
+
         local_coords.append(tcs_ctrs)
-        
+
     return local_coords
