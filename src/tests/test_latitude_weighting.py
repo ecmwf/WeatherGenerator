@@ -33,18 +33,14 @@ def test_grouped_latitude_weighting_follows_sample_positions(supply_weights):
         },
     )
     data = VerifiedData(pred, xr.zeros_like(pred), None, None, None)
-    options = (
-        {"latitude_weights": data.latitude_weights}
-        if supply_weights
-        else {"parameters": {"latitude_weighting": True}}
-    )
-    result = get_score(
-        data,
-        "mae",
-        agg_dims="ipoint",
-        group_by_coord="sample",
-        **options,
-    )
+    if supply_weights:
+        result = get_score(
+            data, "mae", "ipoint", group_by_coord="sample", latitude_weights=data.latitude_weights
+        )
+    else:
+        result = get_score(
+            data, "mae", "ipoint", group_by_coord="sample", parameters={"latitude_weighting": True}
+        )
 
     weights = data.latitude_weights.values
     expected = [
