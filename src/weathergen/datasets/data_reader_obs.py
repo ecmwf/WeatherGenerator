@@ -122,21 +122,14 @@ class DataReaderObs(DataReaderBase):
     def select_channels(
         self, colnames: list[str], cols_select: list[str] | None, cols_exclude: list[str] | None
     ) -> list[str]:
-        """
-        Allow user to specify which columns they want to access.
-        Get functions only returned for these specified columns.
-        """
-        selected_colnames = [
-            c
-            for c in colnames
-            if (
-                np.array([c_sel in c for c_sel in cols_select]).any()
-                if cols_select is not None
-                else True and not np.array([c_nsel in c for c_nsel in cols_exclude]).any()
-            )
+        """Select channels in file order by substring, then apply exclusions."""
+        excluded = cols_exclude or []
+        return [
+            channel
+            for channel in colnames
+            if (cols_select is None or any(pattern in channel for pattern in cols_select))
+            and not any(pattern in channel for pattern in excluded)
         ]
-
-        return selected_colnames
 
     def _setup_sample_index(self) -> None:
         """
