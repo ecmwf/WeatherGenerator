@@ -76,20 +76,18 @@ class iBOTPatchTargetProcessing(nn.Module):
     @torch.no_grad()
     def sinkhorn_knopp_teacher(self, teacher_output, teacher_temp, n_iterations=3):
         teacher_output = teacher_output.float()
-        world_size = dist.get_world_size() if dist.is_initialized() else 1
         batch_size, C, K = teacher_output.shape  # C = num of tokens
         teacher_output = teacher_output.view(batch_size * C, K)
         Q = torch.exp(
             teacher_output / teacher_temp
         ).t()  # Q is K-by-B for consistency with notations from our paper
-        B = Q.shape[1] * world_size  # number of samples to assign
-        # B = n_masked_patches_tensor
-        dist.all_reduce(B)
+        B = torch.tensor(Q.shape[1], device=Q.device)  # local number of tokens to assign
         K = Q.shape[0]  # how many prototypes
 
         # make the matrix sums to 1
         sum_Q = torch.sum(Q)
         if dist.is_initialized():
+            dist.all_reduce(B)
             dist.all_reduce(sum_Q)
         Q /= sum_Q
 
