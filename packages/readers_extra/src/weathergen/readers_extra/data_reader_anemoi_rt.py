@@ -12,9 +12,9 @@ import logging
 from pathlib import Path
 from typing import override
 
-import anemoi.datasets as _anemoi_datasets
+import anemoi.datasets as anemoi_datasets
 import numpy as np
-from anemoi.datasets.data.dataset import Dataset
+from anemoi.datasets.usage.dataset import Dataset
 from earthkit.data.utils.dates import to_datetime
 from numpy.typing import NDArray
 from omegaconf import OmegaConf
@@ -70,7 +70,7 @@ class DataReaderAnemoiRT(DataReaderTimestep):
             filename = OmegaConf.to_container(_anemoi_config, resolve=True)
             # add additional data paths
             for path in data_paths:
-                _anemoi_datasets.add_dataset_path(path)
+                anemoi_datasets.add_dataset_path(path)
             # provide some visibility since we ignore filename
             if is_root():
                 _logger.info("Ignoring filename and using _anemoi_config option.")
@@ -83,7 +83,7 @@ class DataReaderAnemoiRT(DataReaderTimestep):
         )  # np.timedelta64( timedelta_to_str(stream_info["frequency"]))
 
         # open  dataset to peak that it is compatible with requested parameters
-        ds: Dataset = _anemoi_datasets.open_dataset(filename)
+        ds: Dataset = anemoi_datasets.open_dataset(filename)
         self.ds = ds
 
         super().__init__(
