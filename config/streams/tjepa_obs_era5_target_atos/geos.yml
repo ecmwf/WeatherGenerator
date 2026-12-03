@@ -67,7 +67,7 @@ HIMAWARI_AHI_IR:
   type: obs
   forcing: True  # obs2era5: input only, no obs decoder/loss
   stream_id: 12
-  filenames: ['/ec/weathergen/geos/observations-file-2015-2022-himawari8-IR-o256-v1.zarr', '/ec/weathergen/geos/observations-file-2022-2024-himawari9-IR-o256-v1.zarr']
+  filenames: ['/ec/weathergen/geos/observations-file-2015-2022-himawari8-IR-o256-v1.zarr', '/ec/weathergen/himawari/observations-file-2022-2024-himawari9-IR-o256-v1.zarr']
   geoinfo_channels: ['cos_local_time', 'sin_local_time', 'cos_julian_day', 'sin_julian_day', 'zenith', 'cos_sza', 'noise_time']
   loss_weight: 1.0
   token_size: 1024
