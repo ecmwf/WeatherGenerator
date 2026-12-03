@@ -18,21 +18,6 @@ hpc_uv_link_mode() {
   rm -f "$errors"
 }
 
-# Value of a --link-mode argument among the given arguments, if any.
-link_mode_argument() {
-  local argument previous=""
-  for argument in "$@"; do
-    if [[ "$argument" == --link-mode=* ]]; then
-      echo "${argument#--link-mode=}"
-      return
-    elif [[ "$previous" == --link-mode ]]; then
-      echo "$argument"
-      return
-    fi
-    previous="$argument"
-  done
-}
-
 # Git hooks that re-sync the venv when dependencies change, so that `uv run`
 # doesn't sync with symlinks. Needs the venv's Python.
 install_sync_hooks() {
@@ -51,16 +36,11 @@ symlinked_packages() {
 
 case "$1" in
   sync)
-    # Extra arguments go to uv sync.
-    shift
     (
       cd "$SCRIPT_DIR" || exit 1
-      # Link mode: --link-mode argument > UV_LINK_MODE > HPC config > pyproject.toml.
+      # Link mode: UV_LINK_MODE > HPC config > pyproject.toml.
       install_hooks=""
-      link_mode=$(link_mode_argument "$@")
-      if [[ -n "$link_mode" ]]; then
-        :
-      elif [[ -n "${UV_LINK_MODE:-}" ]]; then
+      if [[ -n "${UV_LINK_MODE:-}" ]]; then
         link_mode="$UV_LINK_MODE"
         echo "uv link mode from UV_LINK_MODE in your environment: $link_mode"
       else
@@ -92,11 +72,11 @@ case "$1" in
       # Creates a virtual environment without checking the integrity of the cache.
       # If we are running on a mac, use the cpu extra
       if [[ "$(uname)" == "Darwin" ]]; then
-        uv sync --all-packages --extra cpu "${relink[@]}" "$@"
+        uv sync --all-packages --extra cpu "${relink[@]}"
         exit 0
       fi
       # Otherwise, use the gpu extra
-      uv sync --all-packages --extra gpu "${relink[@]}" "$@" || exit
+      uv sync --all-packages --extra gpu "${relink[@]}" || exit
       [[ -z "$install_hooks" ]] || install_sync_hooks
     )
     ;;
