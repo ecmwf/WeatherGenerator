@@ -35,7 +35,7 @@ WeatherGenerator_DIR = SCRIPT_DIR.parent  # WeatherGenerator/
 WeatherGeneratorPrivate_DIR = WeatherGenerator_DIR.parent / "WeatherGenerator-private"
 
 # Canonical remotes: tags are checked against and pushed to these by default.
-# Matched against each remote's push URL, so the local remote name does not matter.
+# Matched against each remote's fetch and push URLs, so the local remote name does not matter.
 CANONICAL_REMOTE_URLS = {
     WeatherGenerator_DIR: "github.com/ecmwf/WeatherGenerator",
     WeatherGeneratorPrivate_DIR: "gitlab.jsc.fz-juelich.de/esde/WeatherGenerator-private",
@@ -75,10 +75,14 @@ def normalise_remote_url(url: str) -> str:
 
 
 def git_find_remote(repo: Path, canonical_url: str) -> str:
-    """Return the name of the remote whose push URL points to canonical_url."""
+    """Return the name of the remote whose fetch and push URLs point to canonical_url."""
     for name in run(["git", "remote"], cwd=repo).stdout.split():
-        url = run(["git", "remote", "get-url", "--push", name], cwd=repo).stdout
-        if normalise_remote_url(url) == canonical_url.lower():
+        # Tags are listed via the fetch URL and pushed via the push URL: both must match.
+        urls = [
+            run(["git", "remote", "get-url", *flag, name], cwd=repo).stdout
+            for flag in ([], ["--push"])
+        ]
+        if all(normalise_remote_url(url) == canonical_url.lower() for url in urls):
             return name
     logger.error("No remote pointing to %r found in %s.", canonical_url, repo.name)
     sys.exit(1)
@@ -95,6 +99,12 @@ def git_remote_tags(repo: Path, remote: str) -> list:
 def git_local_tags(repo: Path) -> list:
     result = run(["git", "tag", "--list"], cwd=repo)
     return [t.strip() for t in result.stdout.splitlines() if t.strip()]
+
+
+def git_head_on_remote(repo: Path, remote: str) -> bool:
+    """Return True if HEAD is contained in a remote-tracking branch of the remote."""
+    cmd = ["git", "for-each-ref", "--contains", "HEAD", f"refs/remotes/{remote}/"]
+    return bool(run(cmd, cwd=repo).stdout.strip())
 
 
 def git_is_dirty(repo: Path) -> bool:
@@ -206,6 +216,22 @@ def check_tag_absent_locally(repos: list, full_tag: str) -> None:
             sys.exit(1)
 
 
+def check_head_on_remote(repos: list, remotes: dict) -> None:
+    """Fail if HEAD is not on the remote: pushing the tag would also upload its commits."""
+    for repo in repos:
+        remote = remotes[repo]
+        if not git_head_on_remote(repo, remote):
+            logger.error(
+                "HEAD of %s is not on any branch of remote %r, so pushing the tag would "
+                "also upload unpublished commits. Push or merge the commit first; if it "
+                "is already there, update the local view with: git fetch %s",
+                repo.name,
+                remote,
+                remote,
+            )
+            sys.exit(1)
+
+
 def check_no_smaller_version(tags, release_name: str, new_ver: str) -> None:
     """Refuse to release a version older than one that already exists."""
     prefix = f"{release_name}-"
@@ -270,7 +296,10 @@ def parse_args() -> argparse.Namespace:
         help="Git remote to use for WeatherGenerator-private instead of the canonical remote. "
         "Intended for testing against a fork.",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if bool(args.remote_public) != bool(args.remote_private):
+        parser.error("--remote-public and --remote-private must be given together")
+    return args
 
 
 # ---------------------------------------------------------------------------
@@ -334,9 +363,10 @@ def main() -> None:
     check_no_smaller_version(all_tags, name, ver)
     check_tag_absent_locally(repos, full_tag)
 
-    # 6 – Repos must be clean
-    logger.info("[6/6] Checking repositories are clean …")
+    # 6 – Repos must be clean and HEAD must already be on the remote
+    logger.info("[6/6] Checking repositories are clean and published …")
     check_not_dirty(repos)
+    check_head_on_remote(repos, remotes)
 
     if dry_run:
         logger.info("DRY RUN complete – all checks passed. No tags were created.")
