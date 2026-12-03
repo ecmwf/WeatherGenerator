@@ -27,7 +27,7 @@ evaluation:
 | `print_summary` | bool | yes | `false` | Print score values to stdout. |
 | `log_scale` | bool | yes | `false` | Logarithmic y-axis on summary line plots. |
 | `add_grid` | bool | yes | `false` | Add background grid to summary line plots. |
-| `agg_dims` | str\|list[str] | yes | `"ipoint"` | Advanced aggregation dims. Supported: `"ipoint"`, `"sample"`, `"forecast_step"`, `"ensemble"`. |
+| `agg_dims` | str\|list[str] | yes | `"ipoint"` | Dimension names to aggregate. With `"all"`, deterministic scores reduce every forecast dimension. Probabilistic scores compute over ensemble members first, then aggregate over the remaining dimensions. |
 
 ## `score_plots` values
 

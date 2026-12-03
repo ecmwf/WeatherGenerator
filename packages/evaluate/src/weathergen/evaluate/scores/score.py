@@ -8,6 +8,7 @@
 # nor does it submit to any jurisdiction.
 import inspect
 import logging
+from copy import copy
 from dataclasses import dataclass
 
 import dask.array as da
@@ -132,7 +133,6 @@ def get_score(
 ) -> xr.DataArray:
     """
     Get the score for the given data and score name.
-    Note that the scores are aggregated over all dimensions of the prediction data by default.
 
     Parameters
     ----------
@@ -142,7 +142,8 @@ def get_score(
         Name of the score to calculate.
     agg_dims : str | List[str]
         List of dimension names over which the score will be aggregated (most often averaged).
-        If set to 'all', aggregation will be performed over all dimensions of the forecast data.
+        Use 'all' to reduce every forecast dimension. Probabilistic scores handle the
+        ensemble dimension internally and aggregate over the remaining dimensions.
     group_by_coord : str
         Name of the coordinate to group by.
     ens_dim : str
@@ -185,7 +186,8 @@ class Scores:
         ----------
         agg_dims : str | List[str]
             List of dimension names over which the score will be aggregated (most often averaged).
-            If set to 'all', aggregation will be performed over all dimensions of the forecast data.
+            Use 'all' to reduce every forecast dimension. Probabilistic scores handle the
+            ensemble dimension internally and aggregate over the remaining dimensions.
         ens_dim: str
             Name of the ensemble dimension in the forecast data. Only used for probablistic scores.
 
@@ -296,8 +298,14 @@ class Scores:
             )
 
         if self._agg_dims == "all":
-            # Aggregate over all dimensions of the prediction data
-            self._agg_dims = list(data.prediction.dims)
+            # Resolve dimensions on a per-call copy so Scores can be reused across metrics.
+            if inspect.ismethod(f) and f.__self__ is self:
+                scorer = copy(self)
+                dims = list(data.prediction.dims)
+                if score_name in self.prob_metrics_dict:
+                    dims = [dim for dim in dims if dim != self._ens_dim]
+                scorer._agg_dims = dims
+                f = f.__func__.__get__(scorer)
         else:
             # Check if _agg_dims is in prediction data
             for dim in self._agg_dims:
