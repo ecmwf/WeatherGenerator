@@ -17,26 +17,43 @@ hpc_uv_link_mode() {
   rm -f "$errors"
 }
 
-# Warns loudly if the venv is symlinked (UV_LINK_MODE unset or symlink) on
-# an HPC that expects another link mode.
-warn_uv_link_mode() {
-  [[ "${UV_LINK_MODE:-symlink}" == symlink ]] || return 0
-  local expected
-  expected=$(hpc_uv_link_mode)
-  [[ -n "$expected" && "$expected" != symlink ]] || return 0
+# Stops if this HPC expects a link mode and UV_LINK_MODE is unset.
+require_uv_link_mode() {
+  local expected="$1"
+  [[ -n "$expected" && -z "${UV_LINK_MODE:-}" ]] || return 0
   cat >&2 <<EOF
 
 ########################################################################
-#  WARNING: your venv is symlinked into the shared uv cache.
-#  This HPC expects UV_LINK_MODE=$expected.
+#  ERROR: UV_LINK_MODE is not set. This HPC expects
+#  UV_LINK_MODE=$expected.
 #
-#  Symlinked venvs will likely break when the cache is cleaned up.
-#  Continuing is at your own risk.
-#
-#  Fix: add this line to your ~/.bashrc, open a new shell and run
+#  Add this line to your ~/.bashrc, open a new shell and run
 #  ./scripts/actions.sh sync again:
 #
 #      export UV_LINK_MODE=$expected
+#
+#  Or keep a symlinked venv, at your own risk: it will likely break
+#  when the shared uv cache is cleaned up.
+#
+#      export UV_LINK_MODE=symlink
+########################################################################
+
+EOF
+  exit 1
+}
+
+# Warns loudly if the venv is symlinked on an HPC that expects another mode.
+warn_symlinked_venv() {
+  local expected="$1"
+  [[ -n "$expected" && "$expected" != symlink ]] || return 0
+  [[ "${UV_LINK_MODE:-}" == symlink ]] || return 0
+  cat >&2 <<EOF
+
+########################################################################
+#  WARNING: UV_LINK_MODE=symlink, this HPC expects $expected.
+#
+#  Your venv is symlinked into the shared uv cache and will likely
+#  break when the cache is cleaned up. Continuing at your own risk.
 ########################################################################
 
 EOF
@@ -56,6 +73,8 @@ case "$1" in
   sync)
     (
       cd "$SCRIPT_DIR" || exit 1
+      expected_link_mode=$(hpc_uv_link_mode)
+      require_uv_link_mode "$expected_link_mode"
       # Link mode: UV_LINK_MODE, otherwise pyproject.toml's.
       link_mode="${UV_LINK_MODE:-}"
       # Reinstall symlinked packages in the chosen link mode.
@@ -85,7 +104,7 @@ case "$1" in
       # Otherwise, use the gpu extra
       uv sync --all-packages --extra gpu "${relink[@]}"
       status=$?
-      warn_uv_link_mode
+      warn_symlinked_venv "$expected_link_mode"
       exit $status
     )
     ;;
