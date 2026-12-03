@@ -353,11 +353,22 @@ class Scores:
                     )
 
         if group_by_coord is not None and self._validate_groupby_coord(data, group_by_coord):
-            # Apply groupby to all DataArrays in args
+            parameters = dict(parameters)
+            weights = args.pop("latitude_weights", None)
+            weights = parameters.pop("latitude_weights", weights)
             grouped_args = {
                 k: (v.groupby(group_by_coord) if isinstance(v, xr.DataArray) else v)
                 for k, v in args.items()
             }
+            if weights is not None:
+                group_coord = data.prediction[group_by_coord]
+                if set(weights.dims).isdisjoint(group_coord.dims):
+                    parameters["latitude_weights"] = weights
+                else:
+                    # Point labels can repeat across samples. Group by forecast position.
+                    grouped_args["latitude_weights"] = weights.broadcast_like(group_coord).groupby(
+                        group_coord
+                    )
 
             # Apply function f to each group and concatenate results
             group_names = list(next(iter(grouped_args.values())).groups.keys())
@@ -472,8 +483,7 @@ class Scores:
         return data.mean(dim=self._agg_dims)
 
     def _weighted_mean(self, data: xr.DataArray, weights: xr.DataArray) -> xr.DataArray:
-        _, w = xr.broadcast(data, weights)
-        return (data * w).mean(dim=self._agg_dims) / w.mean(dim=self._agg_dims)
+        return data.weighted(weights.fillna(0)).mean(dim=self._agg_dims)
 
     def get_2x2_event_counts(
         self,
