@@ -4,24 +4,42 @@
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && cd .. && pwd)"
 PRIVATE_REPO_PATH="${WEATHERGEN_PRIVATE_REPO_PATH:-$SCRIPT_DIR/../WeatherGenerator-private}"
 
-# uv_link_mode from WeatherGenerator-private's hpc/<hpc>/config/paths.yml, if set.
-# Warns if platform-env.py fails, e.g. on JUPITER without `jutil env`.
+# The uv link mode this HPC expects (uv_link_mode in WeatherGenerator-private's
+# hpc/<hpc>/config/paths.yml), if any.
 hpc_uv_link_mode() {
   local platform_env="$PRIVATE_REPO_PATH/hpc/platform-env.py"
   [[ -x "$platform_env" ]] || return 0
   local errors
   errors=$(mktemp)
   if ! "$platform_env" uv-link-mode 2> "$errors"; then
-    echo "Could not read the HPC's uv link mode ($(tail -n 1 "$errors"));" \
-      "using pyproject.toml's." >&2
+    echo "Could not check the HPC's uv link mode ($(tail -n 1 "$errors"))." >&2
   fi
   rm -f "$errors"
 }
 
-# Git hooks that re-sync the venv when dependencies change, so that `uv run`
-# doesn't sync with symlinks. Needs the venv's Python.
-install_sync_hooks() {
-  .venv/bin/python -I scripts/git-hooks/sync-venv.py install || true
+# Warns loudly if the venv is symlinked (UV_LINK_MODE unset or symlink) on
+# an HPC that expects another link mode.
+warn_uv_link_mode() {
+  [[ "${UV_LINK_MODE:-symlink}" == symlink ]] || return 0
+  local expected
+  expected=$(hpc_uv_link_mode)
+  [[ -n "$expected" && "$expected" != symlink ]] || return 0
+  cat >&2 <<EOF
+
+########################################################################
+#  WARNING: your venv is symlinked into the shared uv cache.
+#  This HPC expects UV_LINK_MODE=$expected.
+#
+#  Symlinked venvs will likely break when the cache is cleaned up.
+#  Continuing is at your own risk.
+#
+#  Fix: add this line to your ~/.bashrc, open a new shell and run
+#  ./scripts/actions.sh sync again:
+#
+#      export UV_LINK_MODE=$expected
+########################################################################
+
+EOF
 }
 
 # Venv packages installed as symlinks.
@@ -38,19 +56,8 @@ case "$1" in
   sync)
     (
       cd "$SCRIPT_DIR" || exit 1
-      # Link mode: UV_LINK_MODE > HPC config > pyproject.toml.
-      install_hooks=""
-      if [[ -n "${UV_LINK_MODE:-}" ]]; then
-        link_mode="$UV_LINK_MODE"
-        echo "uv link mode from UV_LINK_MODE in your environment: $link_mode"
-      else
-        link_mode=$(hpc_uv_link_mode)
-        if [[ -n "$link_mode" ]]; then
-          echo "uv link mode from the HPC config: $link_mode"
-          export UV_LINK_MODE="$link_mode"
-          install_hooks=1
-        fi
-      fi
+      # Link mode: UV_LINK_MODE, otherwise pyproject.toml's.
+      link_mode="${UV_LINK_MODE:-}"
       # Reinstall symlinked packages in the chosen link mode.
       relink=()
       if [[ -n "$link_mode" && "$link_mode" != symlink ]]; then
@@ -76,8 +83,10 @@ case "$1" in
         exit 0
       fi
       # Otherwise, use the gpu extra
-      uv sync --all-packages --extra gpu "${relink[@]}" || exit
-      [[ -z "$install_hooks" ]] || install_sync_hooks
+      uv sync --all-packages --extra gpu "${relink[@]}"
+      status=$?
+      warn_uv_link_mode
+      exit $status
     )
     ;;
   sync-safe)
