@@ -108,7 +108,8 @@ case "$1" in
   toml-check)
     (
       cd "$SCRIPT_DIR" || exit 1
-      uv run --no-project python scripts/check_tomls.py
+      uv run --no-project python -m unittest discover -s tests -p test_check_tomls.py &&
+        uv run --no-project python scripts/check_tomls.py
     )
     ;;
   wg-install)
