@@ -16,11 +16,6 @@ import torch
 import torch.nn as nn
 
 from weathergen.common.config import get_path_model
-from weathergen.model.engines import (
-    LatentPredictionHeadIdentity,
-    LatentPredictionHeadMLP,
-    LatentPredictionHeadTransformer,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +29,12 @@ def _create_teacher_heads(
         iBOT: use_class_token=True, use_patch_token=True
         DINO: use_class_token=True, use_patch_token=False
     """
+    from weathergen.model.engines import (
+        LatentPredictionHeadIdentity,
+        LatentPredictionHeadMLP,
+        LatentPredictionHeadTransformer,
+    )
+
     if name == "iBOT":
         use_class_token, use_patch_token = True, True
     elif name == "DINO":
@@ -65,6 +66,8 @@ def prepare_encoder_teacher(model: nn.Module, training_cfg, override_cfg) -> Non
     2. Ensures latent_pre_norm exists
     3. Creates fresh latent_heads based on the student's SSL loss config
     """
+    from weathergen.model.engines import LatentPredictionHeadIdentity
+
     # Strip non-encoder components
     teacher_dim_embed = override_cfg.ae_global_dim_embed
     model.forecast_engine = None
@@ -106,7 +109,11 @@ def load_encoder_from_checkpoint(
     Filters checkpoint to encoder.* and latent_pre_norm* keys only, then loads with
     strict=False. Moves the model to the given device afterwards.
     """
-    path_run = Path(cf.get("model_path", get_path_model(run_id=teacher_run_id))) / teacher_run_id
+    model_path = cf.get("model_path")
+    if model_path is None:
+        path_run = get_path_model(run_id=teacher_run_id)
+    else:
+        path_run = Path(model_path) / teacher_run_id
     mini_epoch_id = (
         f"chkpt{teacher_mini_epoch:05d}"
         if teacher_mini_epoch is not None and teacher_mini_epoch != -1
