@@ -797,6 +797,7 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
                 # student teacher has no classical targets
                 mode = self.mode_cfg.get("training_mode")
                 not_valid = batch.sources_empty() or batch.is_nan()
+                # allow empty targets for inference where they might not exist, e.g. in real-time
                 if self._stage == TRAIN:
                     not_valid = not_valid or (batch.targets_empty() if "masking" in mode else False)
 
