@@ -192,15 +192,16 @@ def _process_stream(
     metrics: dict[str, object],
     plot_score_options: dict[str, object],
     chunk: bool = False,
+    collect_colour_ranges: bool = False,
 ) -> tuple[str, str, dict[str, dict[str, MetricResult]], dict[int, dict]]:
     """
     Worker function for a single stream of a single run, or for one chunk of it.
 
     Returns ``(run_id, stream, results, colour_ranges)`` with ``results[region][metric] ->
     MetricResult``: the scores loaded from the JSON files, overridden by the ones computed
-    here, empty when the stream is not scored; and, for a chunk that loaded data, the
-    ``data_colour_ranges`` of that data per forecast step (empty otherwise), from which the
-    chunked run sets the colour ranges of the whole (run, stream).
+    here, empty when the stream is not scored; and, with *collect_colour_ranges*, the
+    ``data_colour_ranges`` of the data loaded per forecast step (empty otherwise), from
+    which the chunked run sets the colour ranges of the whole (run, stream).
     Parameters
     ----------
 
@@ -225,6 +226,10 @@ def _process_stream(
         (``distributed.chunking``): the ``metrics`` given are computed for all ``regions``
         without consulting the JSON score files, nothing is written to them, and the score
         maps and videos are left to the end of the whole (run, stream).
+    collect_colour_ranges:
+        Return the colour ranges of the data loaded for scoring, for the ones the config
+        does not fix: set by ``_run_stream_in_chunks`` on the scoring chunks of a stream
+        that is also plotted (the chunk's own run config no longer has the plotting block).
     """
     type_ = run.get("type", "zarr")
     reader = get_reader(type_, run, run_id, private_paths, regions, metrics)
@@ -270,7 +275,15 @@ def _process_stream(
     # the colour ranges of this chunk's data, per forecast step: the chunked run merges
     # them over the chunks and the plotting forecast steps (_run_stream_in_chunks)
     colour_ranges: dict[int, dict] = {}
-    if chunk and output_data is not None:
+    if (
+        collect_colour_ranges
+        and output_data is not None
+        and not colour_ranges_configured(
+            global_plotting_opts.get(stream) or {},
+            [str(c) for c in available_data.channels],
+            any("ens" in da.dims for da in output_data.prediction.values()),
+        )
+    ):
         for fstep, target in output_data.target.items():
             prediction = output_data.prediction[fstep]
             colour_ranges[fstep] = data_colour_ranges(
@@ -496,7 +509,9 @@ def _run_stream_in_chunks(
             outputs = []
             for i, t in enumerate(tasks):
                 _log_chunk(t, i, len(tasks), responsible[i])
-                outputs.append(_process_stream(**t))
+                outputs.append(
+                    _process_stream(**t, collect_colour_ranges=bool(stream_cfg.get("plotting")))
+                )
             computed = merge_results([o[2] for o in outputs], fsteps=responsible)
             chunk_ranges = [o[3] for o in outputs]
             write_missing_scores(reader, stream, computed, recomputable_metrics)
@@ -511,11 +526,11 @@ def _run_stream_in_chunks(
         # the ens dimension is dropped on loading only for an ensemble reduced to [mean] / [std]
         has_ens = list(available.ensemble) not in (["mean"], ["std"])
         stream_opts = task["global_plotting_opts"].get(stream) or {}
-        if not colour_ranges and not colour_ranges_configured(
-            stream_opts, available.channels, has_ens
-        ):
-            # not scored here: the ranges of the plotting subset, one chunk at a time
-            chunk_ranges = []
+        if not colour_ranges_configured(stream_opts, available.channels, has_ens, colour_ranges):
+            # ranges neither configured nor from the scoring chunks (stream not scored here,
+            # or e.g. plotted channels / ensemble members the scoring did not load): those of
+            # the plotting subset, one chunk at a time, filling only the missing ones
+            plot_ranges = []
             for fsteps in windows(available.fsteps, fstep_size):
                 for samples in windows(available.samples, sample_size):
                     data = reader.get_data(
@@ -525,10 +540,12 @@ def _run_stream_in_chunks(
                         channels=available.channels,
                         ensemble=available.ensemble,
                     )
-                    chunk_ranges.append(
+                    plot_ranges.append(
                         data_colour_ranges(data.target, data.prediction, available.channels)
                     )
-            colour_ranges = merge_colour_ranges(chunk_ranges)
+            for channel, by_key in merge_colour_ranges(plot_ranges).items():
+                for key, value in by_key.items():
+                    colour_ranges.setdefault(channel, {}).setdefault(key, value)
         tasks = build_plotting_chunk_tasks(
             task,
             available.samples,

@@ -109,16 +109,23 @@ def configured_colour_range(
 
 
 def colour_ranges_configured(
-    stream_opts: oc.DictConfig | dict, channels: list[str], has_ens: bool
+    stream_opts: oc.DictConfig | dict,
+    channels: list[str],
+    has_ens: bool,
+    known: dict[str, dict] | None = None,
 ) -> bool:
     """Whether the stream's plotting options fix every colour range of *channels*.
 
     Then the data need not be read for them.  The ensemble-std ranges count only when the
-    data has an ``ens`` dimension (*has_ens*).
+    data has an ``ens`` dimension (*has_ens*).  A range missing from the options also
+    counts when *known* (``data_colour_ranges`` already computed) has it.
     """
+    known = known or {}
     keys = ("vmin", "vmax", "bias_vmax") + (("std_vmin", "std_vmax") if has_ens else ())
     return all(
-        configured_colour_range(stream_opts, ch, k) is not None for ch in channels for k in keys
+        configured_colour_range(stream_opts, ch, k) is not None or k in known.get(ch, {})
+        for ch in channels
+        for k in keys
     )
 
 

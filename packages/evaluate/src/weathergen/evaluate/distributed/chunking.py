@@ -217,13 +217,14 @@ def build_plotting_chunk_tasks(
         else task["global_plotting_opts"]
     )
     if colour_ranges:
-        if stream not in global_plotting_opts:
+        # a stream or channel entry whose options are all commented out loads as None
+        if not isinstance(global_plotting_opts.get(stream), oc.DictConfig):
             global_plotting_opts[stream] = {}
         stream_opts = global_plotting_opts[stream]
         for channel, by_key in colour_ranges.items():
             for key, value in by_key.items():
                 if configured_colour_range(stream_opts, channel, key) is None:
-                    if channel not in stream_opts:
+                    if not isinstance(stream_opts.get(channel), oc.DictConfig):
                         stream_opts[channel] = {}
                     stream_opts[channel][key] = value
 
