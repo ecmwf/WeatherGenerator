@@ -285,7 +285,7 @@ class Trainer(TrainerBase):
 
         # make sure number of loaders does not exceed requested samples
         loader_num_workers = min(
-            self.test_cfg.samples_per_mini_epoch, cf.data_loading.num_workers_validation
+            self.test_cfg.samples_per_mini_epoch, cf.data_loading.get("num_workers_validation", 0)
         )
         loader_params = {
             "batch_size": None,
