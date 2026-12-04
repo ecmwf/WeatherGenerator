@@ -44,6 +44,7 @@ def _extract_one_tstep(
     batch,
     target_aux_out,
     dn_data,
+    chunked_inference,
 ):
     """
     Extract data for one time step
@@ -58,10 +59,9 @@ def _extract_one_tstep(
     # handle spoof data: do not write since it might corrupt validation (spoofing invisible
     # there), also handle non-output streams
     not_reconstructed = not is_stream_reconstructed(streams[sname])
-    is_spoof = target_aux_out.physical[t_idx][sname]["is_spoof"][0]
 
     # empty, no predition or spoofed step
-    if t_idx < forecast_offset or not_reconstructed or preds is None or is_spoof:
+    if t_idx < forecast_offset or not_reconstructed or preds is None:
         preds_s, targets_s, t_coords_s, t_times_s = _empty_step(n_samples, n_ens, n_channels)
 
     else:
@@ -69,6 +69,20 @@ def _extract_one_tstep(
         preds_s, targets_s, t_coords_s, t_times_s = [], [], [], []
         # extract prediction and targets for different samples in batch
         for i_batch, (pred, target) in enumerate(zip(preds, targets, strict=True)):
+            # empty sample for spoofed data
+            if chunked_inference:
+                sample = batch.source_samples.samples[i_batch]
+                is_spoof = sample.streams_data[sname].is_spoof(t_idx)
+            else:
+                is_spoof = target_aux_out.physical[t_idx][sname]["is_spoof"][i_batch]
+
+            if is_spoof:
+                preds_s += [np.zeros((0, n_channels), dtype=np.float32)]
+                targets_s += [np.zeros((0, n_channels), dtype=np.float32)]
+                t_coords_s += [np.zeros((0, 2), dtype=np.float32)]
+                t_times_s += [np.array([]).astype("datetime64[ns]")]
+                continue
+
             source_sample = batch.source_samples.samples[i_batch].streams_data[sname]
             t_times = source_sample.target_times_raw[t_idx]
             t_coords = source_sample.target_coords_raw[t_idx]
@@ -105,6 +119,7 @@ def write_output(
     batch,
     model_output,
     target_aux_out,
+    chunked_inference,
 ):
     """
     Interface for writing model output
@@ -161,6 +176,7 @@ def write_output(
                 batch,
                 target_aux_out,
                 dn_data,
+                chunked_inference,
             )
 
             targets_lens[-1] += [[]]

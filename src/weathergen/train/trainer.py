@@ -258,6 +258,7 @@ class Trainer(TrainerBase):
                     batch,
                     forecast_chunk,
                     targets_and_auxs,
+                    True,
                 )
 
             forecast_chunk.physical.clear()
@@ -752,6 +753,7 @@ class Trainer(TrainerBase):
                                 batch,
                                 preds,
                                 targets_and_auxs,
+                                mode_cfg.forecast.get("chunk_size") is not None,
                             )
 
                     pbar.update(batch_size)
