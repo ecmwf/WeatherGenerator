@@ -37,6 +37,11 @@ from weathergen.evaluate.io.wegen_reader import (
     WeatherGenZarrReader,
 )
 from weathergen.evaluate.plotting.animations import build_animations
+from weathergen.evaluate.plotting.colour_ranges import (
+    colour_ranges_configured,
+    data_colour_ranges,
+    merge_colour_ranges,
+)
 from weathergen.evaluate.plotting.plot_orchestration import plot_evaluation, plot_stream_data
 from weathergen.evaluate.plotting.score_maps import plot_score_maps
 from weathergen.evaluate.scores.init_hour import compute_scores_by_init_hour
@@ -187,13 +192,16 @@ def _process_stream(
     metrics: dict[str, object],
     plot_score_options: dict[str, object],
     chunk: bool = False,
-) -> tuple[str, str, dict[str, dict[str, MetricResult]]]:
+    collect_colour_ranges: bool = False,
+) -> tuple[str, str, dict[str, dict[str, MetricResult]], dict[int, dict]]:
     """
     Worker function for a single stream of a single run, or for one chunk of it.
 
-    Returns ``(run_id, stream, results)`` with ``results[region][metric] -> MetricResult``:
-    the scores loaded from the JSON files, overridden by the ones computed here.  Empty
-    when the stream is not scored.
+    Returns ``(run_id, stream, results, colour_ranges)`` with ``results[region][metric] ->
+    MetricResult``: the scores loaded from the JSON files, overridden by the ones computed
+    here, empty when the stream is not scored; and, with *collect_colour_ranges*, the
+    ``data_colour_ranges`` of the data loaded per forecast step (empty otherwise), from
+    which the chunked run sets the colour ranges of the whole (run, stream).
     Parameters
     ----------
 
@@ -218,6 +226,10 @@ def _process_stream(
         (``distributed.chunking``): the ``metrics`` given are computed for all ``regions``
         without consulting the JSON score files, nothing is written to them, and the score
         maps and videos are left to the end of the whole (run, stream).
+    collect_colour_ranges:
+        Return the colour ranges of the data loaded for scoring, for the ones the config
+        does not fix: set by ``_run_stream_in_chunks`` on the scoring chunks of a stream
+        that is also plotted (the chunk's own run config no longer has the plotting block).
     """
     type_ = run.get("type", "zarr")
     reader = get_reader(type_, run, run_id, private_paths, regions, metrics)
@@ -225,7 +237,7 @@ def _process_stream(
     stream_dict = reader.get_stream(stream)
     if not stream_dict:
         _logger.info(f"Stream {stream} not found for run {run_id}. Skipping.")
-        return run_id, stream, {}
+        return run_id, stream, {}, {}
 
     # Data plots, score maps and init-hour scores need the data: readers that load it only
     reads_data = type_ in ("zarr", "anemoi-target")
@@ -259,6 +271,24 @@ def _process_stream(
                 ensemble=available_data.ensemble,
             )
             _logger.info(f"RUN {run_id} - {stream}: Data loaded successfully.")
+
+    # the colour ranges of this chunk's data, per forecast step: the chunked run merges
+    # them over the chunks and the plotting forecast steps (_run_stream_in_chunks)
+    colour_ranges: dict[int, dict] = {}
+    if (
+        collect_colour_ranges
+        and output_data is not None
+        and not colour_ranges_configured(
+            global_plotting_opts.get(stream) or {},
+            [str(c) for c in available_data.channels],
+            any("ens" in da.dims for da in output_data.prediction.values()),
+        )
+    ):
+        for fstep, target in output_data.target.items():
+            prediction = output_data.prediction[fstep]
+            colour_ranges[fstep] = data_colour_ranges(
+                {fstep: target}, {fstep: prediction}, [str(c) for c in target.channel.values]
+            )
 
     # Field plots: pass pre-loaded data if available, otherwise plot_data loads its own subset
     if needs_plotting:
@@ -299,7 +329,7 @@ def _process_stream(
 
     for region, by_metric in computed.items():
         results.setdefault(region, {}).update(by_metric)
-    return run_id, stream, results
+    return run_id, stream, results, colour_ranges
 
 
 def cached_scores_and_metrics_to_compute(
@@ -423,13 +453,18 @@ def run_chunked(
 
 def _run_stream_in_chunks(
     task: dict, sample_size: int | None, fstep_size: int | None
-) -> tuple[str, str, dict[str, dict[str, MetricResult]]]:
+) -> tuple[str, str, dict[str, dict[str, MetricResult]], dict]:
     """``_process_stream`` of one (run, stream), as chunk tasks.
 
     Scoring chunk tasks first (their results merged, the missing scores written), then the
-    plotting chunk tasks, then the score maps and videos of the whole (run, stream).  A run
-    whose reader does not load data has nothing to chunk and goes through ``_process_stream``
-    as it is.
+    plotting chunk tasks with the colour ranges of the whole (run, stream), then the score
+    maps and videos.  A run whose reader does not load data has nothing to chunk and goes
+    through ``_process_stream`` as it is.
+
+    The colour ranges are those a serial run uses: the ranges of the evaluation samples
+    over the plotting forecast steps when the stream was scored here (returned by the
+    scoring chunk tasks), else the ranges of the plotting subset, loaded chunk by chunk; a
+    range the config fixes is never computed.
     """
     run_id, run, stream = task["run_id"], task["run"], task["stream"]
     type_ = run.get("type", "zarr")
@@ -444,6 +479,7 @@ def _run_stream_in_chunks(
 
     results: dict[str, dict[str, MetricResult]] = {}
     computed: dict[str, dict[str, MetricResult]] = {}
+    chunk_ranges: list[dict[int, dict]] = []  # colour ranges per scoring chunk, per step
     if stream_cfg.get("evaluation"):
         available = reader.check_availability(stream, mode="evaluation")
         if len(windows(available.samples, sample_size)) > 1:
@@ -473,14 +509,43 @@ def _run_stream_in_chunks(
             outputs = []
             for i, t in enumerate(tasks):
                 _log_chunk(t, i, len(tasks), responsible[i])
-                outputs.append(_process_stream(**t)[2])
-            computed = merge_results(outputs, fsteps=responsible)
+                outputs.append(
+                    _process_stream(**t, collect_colour_ranges=bool(stream_cfg.get("plotting")))
+                )
+            computed = merge_results([o[2] for o in outputs], fsteps=responsible)
+            chunk_ranges = [o[3] for o in outputs]
             write_missing_scores(reader, stream, computed, recomputable_metrics)
             for region, by_metric in computed.items():
                 results.setdefault(region, {}).update(by_metric)
 
     if stream_cfg.get("plotting"):
         available = reader.check_availability(stream, mode="plotting")
+        colour_ranges = merge_colour_ranges(
+            [by_fstep[f] for by_fstep in chunk_ranges for f in available.fsteps if f in by_fstep]
+        )
+        # the ens dimension is dropped on loading only for an ensemble reduced to [mean] / [std]
+        has_ens = list(available.ensemble) not in (["mean"], ["std"])
+        stream_opts = task["global_plotting_opts"].get(stream) or {}
+        if not colour_ranges_configured(stream_opts, available.channels, has_ens, colour_ranges):
+            # ranges neither configured nor from the scoring chunks (stream not scored here,
+            # or e.g. plotted channels / ensemble members the scoring did not load): those of
+            # the plotting subset, one chunk at a time, filling only the missing ones
+            plot_ranges = []
+            for fsteps in windows(available.fsteps, fstep_size):
+                for samples in windows(available.samples, sample_size):
+                    data = reader.get_data(
+                        stream,
+                        fsteps=fsteps,
+                        samples=samples,
+                        channels=available.channels,
+                        ensemble=available.ensemble,
+                    )
+                    plot_ranges.append(
+                        data_colour_ranges(data.target, data.prediction, available.channels)
+                    )
+            for channel, by_key in merge_colour_ranges(plot_ranges).items():
+                for key, value in by_key.items():
+                    colour_ranges.setdefault(channel, {}).setdefault(key, value)
         tasks = build_plotting_chunk_tasks(
             task,
             available.samples,
@@ -488,6 +553,7 @@ def _run_stream_in_chunks(
             available.channels,
             sample_size,
             fstep_size,
+            colour_ranges,
         )
         for i, t in enumerate(tasks):
             _log_chunk(t, i, len(tasks))
@@ -496,7 +562,7 @@ def _run_stream_in_chunks(
     if plot_score_options.get("plot_score_maps", False) and computed:
         plot_score_maps(reader, stream, computed, global_plotting_options=global_plotting_opts)
     build_animations(reader, stream, global_plotting_opts, plot_score_options)
-    return run_id, stream, results
+    return run_id, stream, results, {}
 
 
 def _log_chunk(task: dict, index: int, count: int, responsible: list[int] | None = None) -> None:
@@ -580,14 +646,15 @@ def build_stream_tasks(cfg: dict) -> list[dict]:
 
 
 def accumulate_stream_results(
-    stream_results: list[tuple[str, str, dict[str, dict[str, MetricResult]]]],
+    stream_results: list[tuple[str, str, dict[str, dict[str, MetricResult]], dict]],
 ) -> tuple[dict, dict]:
     """Nest the ``_process_stream`` results of all (run, stream) for the cross-run steps.
 
     Parameters
     ----------
     stream_results:
-        ``(run_id, stream, results[region][metric] -> MetricResult)`` per (run, stream).
+        ``(run_id, stream, results[region][metric] -> MetricResult, colour_ranges)`` per
+        (run, stream), as ``_process_stream`` returns them.
 
     Returns
     -------
@@ -598,7 +665,7 @@ def accumulate_stream_results(
     scores_dict = defaultdict(lambda: defaultdict(lambda: defaultdict(dict)))
     # init_hour_scores[metric][region][stream][run_id] = xr.DataArray(init_hour, forecast_step, ...)
     init_hour_scores: dict = {}
-    for _run_id, _stream, results in stream_results:
+    for _run_id, _stream, results, _colour_ranges in stream_results:
         for metric, regions_dict in results_to_dict(results, "score").items():
             for region, streams_dict in regions_dict.items():
                 for stream_key, runs_dict in streams_dict.items():
