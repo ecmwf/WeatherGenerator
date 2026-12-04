@@ -318,7 +318,7 @@ class OutputItem:
     def __init__(
         self,
         key: ItemKey,
-        forecast_offset=int | None,
+        forecast_offset: int | None,
         target: OutputDataset | None = None,
         prediction: OutputDataset | None = None,
         source: OutputDataset | None = None,
@@ -799,7 +799,7 @@ def zarrio_reader(store_path: pathlib.Path) -> ZarrIO:
         store_path: Full path to the storage location.
     """
 
-    return _get_backend(store_path, read_only=True)
+    return _get_backend(store_path, {}, read_only=True)
 
 
 def zarrio_writer(store_path: pathlib.Path, output_options: dict) -> ZarrIO:
