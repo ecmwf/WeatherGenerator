@@ -405,9 +405,6 @@ def get_source_coords_local(
 
     # remove padding from coords
     posr3 = s2tor3(*theta_phi_to_standard_coords(coords))
-    # posr3[0, 0] = 0.0
-    # posr3[0, 1] = 0.0
-    # posr3[0, 2] = 0.0
 
     rots = torch.repeat_interleave(hpy_verts_rots, masked_points_per_cell, dim=0)
     # BMM only works for b x n x m and b x m x 1
