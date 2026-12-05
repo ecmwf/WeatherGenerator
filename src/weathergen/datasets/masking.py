@@ -770,7 +770,8 @@ class Masker:
         num_parent_cells = 12 * (4**hl_mask)
         level_diff = hl_data - hl_mask
         num_children_per_parent = 4**level_diff
-        # number of parents to keep
-        num_parents_to_keep = int(np.round(keep_rate * num_parent_cells))
+        num_parents_to_keep = cfg.get(
+            "num_parents_to_keep", int(np.round(keep_rate * num_parent_cells))
+        )
 
         return hl_mask, num_parent_cells, num_children_per_parent, num_parents_to_keep
