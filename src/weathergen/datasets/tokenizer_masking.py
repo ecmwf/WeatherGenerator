@@ -167,7 +167,7 @@ class TokenizerMasking(Tokenizer):
 
         # TODO: split up
         _, _, _, coords_local, coords_per_cell = tokenize_apply_mask_target(
-            stream_info["stream_id"],
+            stream_info,
             self.hl_target,
             idxs_cells,
             idxs_cells_lens,
@@ -178,6 +178,7 @@ class TokenizerMasking(Tokenizer):
             self.hpy_verts_rots_target,
             self.hpy_verts_local_target,
             self.hpy_nctrs_target,
+            [self.hpy_verts_diff_mean, self.hpy_verts_diff_std],
             encode_times_target,
         )
 
@@ -199,7 +200,7 @@ class TokenizerMasking(Tokenizer):
         )
 
         data, datetimes, coords, _, _ = tokenize_apply_mask_target(
-            stream_info["stream_id"],
+            stream_info,
             self.hl_target,
             idxs_cells,
             idxs_cells_lens,
@@ -210,6 +211,7 @@ class TokenizerMasking(Tokenizer):
             self.hpy_verts_rots_target,
             self.hpy_verts_local_target,
             self.hpy_nctrs_target,
+            [self.hpy_verts_diff_mean, self.hpy_verts_diff_std],
             encode_times_target,
         )
 

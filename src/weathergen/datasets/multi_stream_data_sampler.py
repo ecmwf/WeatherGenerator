@@ -222,6 +222,14 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
         streams_datasets: dict[StreamName, _Stream] = {}
         for stream_name, stream_info in cf.streams.items():
             stream_info["data_paths"] = cf.get("data_paths", [])
+            cfg_stream_abs_coords = stream_info.get("target_coords", {}).get("abs_coords", False)
+            if cfg_stream_abs_coords == "geoinfo":
+                # absolute coords as additional, hard-coded geoinfo channels
+                abs_coords = ["cos_latitude", "sin_latitude", "cos_longitude", "sin_longitude"]
+                geoinfos = list(stream_info.get("geoinfo_channels") or [])
+                stream_info["geoinfo_channels"] = geoinfos + [
+                    c for c in abs_coords if c not in geoinfos
+                ]
             # list of sources for current stream
             streams_datasets[stream_name] = _Stream(stream_info, [])
             kwargs = {
@@ -367,12 +375,64 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
         return [ds.readers[0].get_target_num_channels() for ds in self.streams_datasets.values()]
 
     def get_targets_coords_size(self):
-        # TODO: avoid hard coding magic values
-        # +6 at the end for stream_id and time encoding
-        return [
-            (ds.readers[0].get_geoinfo_size() + (5 * (3 * 5)) + 3 * 8) + 6
-            for ds in self.streams_datasets.values()
-        ]
+        # computing target coords size based on the features specified in the stream config
+
+        targets_coords_size = []
+        for ds in self.streams_datasets.values():
+            features_per_stream = 0
+            # each flag enabled in the stream config adds its features
+            cfg_tcoords = ds.info.get("target_coords", {})
+
+            # stream id constant value
+            features_per_stream += 1
+
+            # sin and cos temporal encoding
+            features_per_stream += 5
+
+            # geoinfo channels
+            features_per_stream += ds.readers[0].get_geoinfo_size()
+
+            # absolute coordinates
+            cfg_abs_coords = cfg_tcoords.get("abs_coords", False)
+            assert cfg_abs_coords in (False, True, "sincos_deg", "geoinfo")
+            if cfg_abs_coords in (True, "sincos_deg"):
+                # hard-coded sin and cos absolute coordinate encoding
+                features_per_stream += 4
+
+            # local coords
+            cfg_lcoords = cfg_tcoords.get("local_coords", {})
+
+            # relative position wrt reference point
+            cfg_ref_points = cfg_lcoords.get("relative_to_reference_point", "all")
+            assert (
+                cfg_ref_points is False
+                or cfg_ref_points == "all"
+                or OmegaConf.is_list(cfg_ref_points)
+            ), "Valid velues are True, False, 'all', or a list of vertices"
+
+            if cfg_ref_points is not False:
+                if cfg_ref_points != "all":
+                    # position of target points wrt the specified reference points of healpix cell
+                    features_per_stream += 3 * len(cfg_ref_points)
+                else:
+                    # position of target points wrt all reference points of healpix cell
+                    features_per_stream += 5 * 3
+
+            cfg_cell_shape = cfg_lcoords.get("cell_shape", True)
+            assert cfg_cell_shape in (False, True)
+            if cfg_cell_shape is True:
+                # positions of the points of healpix cell wrt each other
+                features_per_stream += 5 * (4 * 3)
+
+            cfg_rel_nbors = cfg_lcoords.get("relative_to_nbors", True)
+            assert cfg_rel_nbors in (False, True)
+            if cfg_rel_nbors is True:
+                # position of target points wrt centers of neighboring healpix cells
+                features_per_stream += 8 * 3
+
+            targets_coords_size.append(features_per_stream)
+
+        return targets_coords_size
 
     def denormalize_source_channels(self, stream_name, data) -> torch.Tensor:
         # [0]: with multiple ds per stream we use the first one
