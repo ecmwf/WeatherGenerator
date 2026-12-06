@@ -33,7 +33,7 @@ from weathergen.datasets.utils import (
     get_tokens_lens,
 )
 from weathergen.readers_extra.registry import get_extra_reader
-from weathergen.train.utils import TRAIN, Stage, get_batch_size_from_config
+from weathergen.train.utils import TRAIN, VAL, Stage, get_batch_size_from_config
 from weathergen.utils.distributed import is_root
 from weathergen.utils.utils import is_stream_diagnostic, is_stream_forcing
 
@@ -798,7 +798,7 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
                 mode = self.mode_cfg.get("training_mode")
                 not_valid = batch.sources_empty() or batch.is_nan()
                 # allow empty targets for inference where they might not exist, e.g. in real-time
-                if self._stage == TRAIN:
+                if self._stage == TRAIN or self._stage == VAL:
                     not_valid = not_valid or (batch.targets_empty() if "masking" in mode else False)
 
                 # skip completely empty batch item or when all targets are empty -> no grad

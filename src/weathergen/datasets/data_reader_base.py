@@ -561,6 +561,8 @@ class DataReaderBase(metaclass=ABCMeta):
         data[..., idx_lin] = (
             (data[..., idx_lin].astype(mean.dtype) - mean[idx]) / stdev[idx]
         ).astype(data.dtype)
+        for i, ch in enumerate(idx):
+            data[..., i] = (data[..., i] - mean[ch]) / stdev[ch]
 
         return data
 

@@ -77,7 +77,7 @@ def _extract_one_tstep(
                 is_spoof = target_aux_out.physical[t_idx][sname]["is_spoof"][i_batch]
 
             if is_spoof:
-                preds_s += [np.zeros((0, n_channels), dtype=np.float32)]
+                preds_s += [np.zeros((0, 0, n_channels), dtype=np.float32)]
                 targets_s += [np.zeros((0, n_channels), dtype=np.float32)]
                 t_coords_s += [np.zeros((0, 2), dtype=np.float32)]
                 t_times_s += [np.array([]).astype("datetime64[ns]")]
@@ -198,7 +198,7 @@ def write_output(
         for _, stream_data in sample.streams_data.items():
             rdata = stream_data.source_raw[0]
             # TODO: support multiple input steps
-            if stream_data.is_spoof(0):
+            if rdata is not None and any(stream_data.source_is_spoof):
                 rdata.clear()
             sources[-1] += [stream_data.source_raw[0]]
 

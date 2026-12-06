@@ -36,6 +36,7 @@ from weathergen.train.lr_scheduler import LearningRateScheduler
 from weathergen.train.target_and_aux_utils import get_target_aux_calculator
 from weathergen.train.trainer_base import TrainerBase
 from weathergen.train.utils import (
+    TEST,
     TRAIN,
     VAL,
     NoOpGradScaler,
@@ -280,7 +281,7 @@ class Trainer(TrainerBase):
         self.dataset = MultiStreamDataSampler(
             cf,
             self.test_cfg,
-            stage=VAL,
+            stage=TEST,
         )
         self.dataset_val = self.dataset
 
@@ -319,7 +320,7 @@ class Trainer(TrainerBase):
         if is_root():
             config.save(self.cf, mini_epoch=0)
 
-        logger.info(f"Starting inference with id={self.cf.general.run_id}.")
+        logger.info(f"Starting inference with id: {self.cf.general.run_id}.")
 
         # inference validation set
         self.validate(0, self.test_cfg, self.batch_size_test_per_gpu)
