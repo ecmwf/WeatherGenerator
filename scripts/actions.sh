@@ -8,6 +8,8 @@ case "$1" in
   sync)
     (
       cd "$SCRIPT_DIR" || exit 1
+      # Modules can put old packages on PYTHONPATH, which source builds pick up (#3132).
+      unset PYTHONPATH
       # Creates a virtual environment without checking the integrity of the cache.
       # If we are running on a mac, use the cpu extra
       if [[ "$(uname)" == "Darwin" ]]; then
