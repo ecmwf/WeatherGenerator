@@ -596,6 +596,14 @@ class ForecastEngineBase(torch.nn.Module):
         """
         return tokens.sum(axis=1), meta_info
 
+    def is_applied_at(self, step: int) -> bool:
+        """Whether the engine runs for global forecast step ``step``.
+
+        Default: a forecast engine advances the state by one time step, so step 0, the source
+        window itself (auto-encoding with forecast offset 0), is decoded without it.
+        """
+        return step > 0
+
     def decode_spec(self, training: bool, training_mode: list[str]) -> "DecodeSpec":
         """Instructions for Model.forward on how to decode a forecast step.
         """

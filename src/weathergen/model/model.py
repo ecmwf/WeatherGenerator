@@ -800,25 +800,27 @@ class Model(torch.nn.Module):
             without_grad = p_fwd and self.training and step != final_step
             if without_grad:
                 # Pushforward mode: advance tokens without grad; no decoding
-                with torch.no_grad():
-                    tokens = self.forecast_engine(
-                        tokens,
-                        step,
-                        meta_info=fe_meta_info,
-                        coords=model_params.rope_coords,
-                    )
+                if self.forecast_engine.is_applied_at(step):
+                    with torch.no_grad():
+                        tokens = self.forecast_engine(
+                            tokens,
+                            step,
+                            meta_info=fe_meta_info,
+                            coords=model_params.rope_coords,
+                        )
                 continue
             # Predict tokens for the next time step with the forecast engine
-            tokens = self.forecast_engine(
-                tokens,
-                step,
-                meta_info=fe_meta_info,
-                coords=model_params.rope_coords,
-                model=self,
-                model_params=model_params,
-                batch=source_samples,
-                output=output,
-            )
+            if self.forecast_engine.is_applied_at(step):
+                tokens = self.forecast_engine(
+                    tokens,
+                    step,
+                    meta_info=fe_meta_info,
+                    coords=model_params.rope_coords,
+                    model=self,
+                    model_params=model_params,
+                    batch=source_samples,
+                    output=output,
+                )
             # Instantiate decode specifications then decode the tokens
             decode_spec = self.forecast_engine.decode_spec(
                 self.training, self.cf.training_config.training_mode

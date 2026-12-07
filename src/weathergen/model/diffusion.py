@@ -369,6 +369,11 @@ class DiffusionForecastEngine(ForecastEngineBase):
                 f"({self.train_noise_distribution})."
             )
 
+    def is_applied_at(self, step: int) -> bool:
+        """Diffusion generates the state of every output step, including step 0 (e.g. with
+        date/time conditioning, which requires forecast offset 0)."""
+        return True
+
     def prepare_fe_input(
         self, tokens: torch.Tensor, meta_info: dict, forecast_offset: int
     ) -> tuple[torch.Tensor, dict]:
