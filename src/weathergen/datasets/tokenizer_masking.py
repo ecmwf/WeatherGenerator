@@ -16,6 +16,7 @@ from weathergen.datasets.batch import SampleMetaData
 from weathergen.datasets.masking import Masker
 from weathergen.datasets.tokenizer import Tokenizer
 from weathergen.datasets.tokenizer_utils import (
+    TargetCoordsConfig,
     encode_times_source,
     encode_times_target,
     tokenize_apply_mask_source,
@@ -181,6 +182,7 @@ class TokenizerMasking(Tokenizer):
         # TODO: split up
         _, _, _, coords_local, coords_per_cell = tokenize_apply_mask_target(
             stream_info["stream_id"],
+            TargetCoordsConfig.from_stream_info(stream_info),
             self.hl_target,
             idxs_cells,
             idxs_cells_lens,
@@ -191,6 +193,7 @@ class TokenizerMasking(Tokenizer):
             self.hpy_verts_rots_target,
             self.hpy_verts_local_target,
             self.hpy_nctrs_target,
+            self.local_coords_stats_target,
             encode_times_target,
         )
 
@@ -213,6 +216,7 @@ class TokenizerMasking(Tokenizer):
 
         data, datetimes, coords, _, _ = tokenize_apply_mask_target(
             stream_info["stream_id"],
+            TargetCoordsConfig.from_stream_info(stream_info),
             self.hl_target,
             idxs_cells,
             idxs_cells_lens,
@@ -223,6 +227,7 @@ class TokenizerMasking(Tokenizer):
             self.hpy_verts_rots_target,
             self.hpy_verts_local_target,
             self.hpy_nctrs_target,
+            self.local_coords_stats_target,
             encode_times_target,
         )
 

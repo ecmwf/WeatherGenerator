@@ -1,3 +1,5 @@
+import dataclasses
+
 import numpy as np
 import pandas as pd
 import torch
@@ -14,6 +16,89 @@ from weathergen.datasets.utils import (
 # on some clusters our numpy version is pinned to be 1.x.x where the np.argsort does not
 # the stable=True argument
 numpy_argsort_args = {"stable": True} if int(np.__version__.split(".")[0]) >= 2 else {}
+
+
+# number of features of the target time encoding (see encode_times_target)
+NUM_TARGET_TIME_FEATURES = 5
+
+# reference points of a healpix cell, in the order of the cell rotations (Tokenizer.hpy_verts_*)
+CELL_REFERENCE_POINTS = ("south_vertex", "east_vertex", "north_vertex", "west_vertex", "center")
+# number of neighbouring cells of a healpix cell (1-ring)
+NUM_CELL_NEIGHBORS = 8
+ABS_COORDS_OPTIONS = (False, True, "sincos_deg", "geoinfo")
+# geoinfo channels appended for abs_coords: geoinfo (the dataset has to provide them)
+ABS_COORDS_GEOINFO_CHANNELS = ("cos_latitude", "sin_latitude", "cos_longitude", "sin_longitude")
+
+
+@dataclasses.dataclass(frozen=True)
+class TargetCoordsConfig:
+    """Which features describe a target point for the decoder queries.
+
+    Parsed from the optional ``target_coords`` entry of a stream config; the defaults give the
+    full set of local coordinates, normalized, without absolute coordinates:
+
+        target_coords:
+          abs_coords: False   # False | True | sincos_deg | geoinfo
+          local_coords:
+            relative_to_reference_point: all  # False | all | list of CELL_REFERENCE_POINTS
+            cell_shape: True
+            relative_to_nbors: True
+            normalization: True
+
+    abs_coords: True appends sin/cos of latitude and longitude in radians, sincos_deg the same of
+    the values in degrees (kept to reproduce earlier runs), geoinfo reads the channels in
+    ABS_COORDS_GEOINFO_CHANNELS from the dataset as geoinfos.
+    relative_to_reference_point: position of the point relative to these points of its cell.
+    cell_shape: positions of the reference points of the cell relative to each other.
+    relative_to_nbors: position of the point relative to the centers of the neighbouring cells.
+    normalization: z-score the local coordinates with statistics of the healpix grid.
+    """
+
+    abs_coords: bool | str = False
+    reference_points: tuple[str, ...] = CELL_REFERENCE_POINTS
+    cell_shape: bool = True
+    relative_to_nbors: bool = True
+    normalization: bool = True
+
+    def __post_init__(self):
+        assert self.abs_coords in ABS_COORDS_OPTIONS, (
+            f"target_coords.abs_coords must be one of {ABS_COORDS_OPTIONS}, got {self.abs_coords}"
+        )
+        unknown = set(self.reference_points) - set(CELL_REFERENCE_POINTS)
+        assert not unknown, f"Unknown reference points {unknown}, valid: {CELL_REFERENCE_POINTS}"
+
+    @classmethod
+    def from_stream_info(cls, stream_info) -> "TargetCoordsConfig":
+        cfg = stream_info.get("target_coords", None) or {}
+        local_cfg = cfg.get("local_coords", None) or {}
+        ref_points = local_cfg.get("relative_to_reference_point", "all")
+        if ref_points is False:
+            ref_points = ()
+        elif ref_points == "all":
+            ref_points = CELL_REFERENCE_POINTS
+        else:
+            ref_points = tuple(ref_points)
+        return cls(
+            abs_coords=cfg.get("abs_coords", False),
+            reference_points=ref_points,
+            cell_shape=local_cfg.get("cell_shape", True),
+            relative_to_nbors=local_cfg.get("relative_to_nbors", True),
+            normalization=local_cfg.get("normalization", True),
+        )
+
+    def num_features(self, num_geoinfos: int) -> int:
+        """Size of the target coords feature vector built by get_target_coords_local."""
+        num_points = len(CELL_REFERENCE_POINTS)
+        return (
+            1  # stream id
+            + NUM_TARGET_TIME_FEATURES
+            + num_geoinfos
+            + (4 if self.abs_coords in (True, "sincos_deg") else 0)
+            + 3 * len(self.reference_points)
+            # each reference point relative to the other ones
+            + (num_points * (num_points - 1) * 3 if self.cell_shape else 0)
+            + (NUM_CELL_NEIGHBORS * 3 if self.relative_to_nbors else 0)
+        )
 
 
 def theta_phi_to_standard_coords(coords):
@@ -85,7 +170,7 @@ def encode_times_target(times, time_win) -> torch.tensor:
     """Encode times in the format used for target (relative time in window)
 
     Return:
-        len(times) x 5
+        len(times) x NUM_TARGET_TIME_FEATURES
     """
     dt = pd.to_datetime(times)
     dt_win = pd.to_datetime(time_win)
@@ -344,6 +429,7 @@ def tokenize_apply_mask_source(
 
 def tokenize_apply_mask_target(
     stream_id,
+    coords_cfg: TargetCoordsConfig,
     hl,
     idxs_cells,
     idxs_cells_lens,
@@ -354,6 +440,7 @@ def tokenize_apply_mask_target(
     hpy_verts_rots,
     hpy_verts_local,
     hpy_nctrs,
+    local_coords_stats,
     enc_time,
 ):
     """
@@ -413,7 +500,7 @@ def tokenize_apply_mask_target(
     if torch.tensor(idxs_lens).sum() > 0:
         coords_local = get_target_coords_local(
             stream_id,
-            hl,
+            coords_cfg,
             masked_points_per_cell,
             coords,
             geoinfos,
@@ -421,6 +508,7 @@ def tokenize_apply_mask_target(
             hpy_verts_rots,
             hpy_verts_local,
             hpy_nctrs,
+            local_coords_stats,
         )
         coords_local.requires_grad = False
     else:
@@ -436,11 +524,7 @@ def get_source_coords_local(
 ) -> list[Tensor]:
     """Compute simple local coordinates for a set of 3D positions on the unit sphere."""
 
-    # remove padding from coords
     posr3 = s2tor3(*theta_phi_to_standard_coords(coords))
-    posr3[0, 0] = 0.0
-    posr3[0, 1] = 0.0
-    posr3[0, 2] = 0.0
 
     rots = torch.repeat_interleave(hpy_verts_rots, masked_points_per_cell, dim=0)
     # BMM only works for b x n x m and b x m x 1
@@ -469,7 +553,7 @@ def _rotate_points_per_cell(cell_rots, points, points_per_cell):
 
 def get_target_coords_local(
     stream_id,
-    hlc,
+    coords_cfg: TargetCoordsConfig,
     masked_points_per_cell,
     coords,
     target_geoinfos,
@@ -477,9 +561,17 @@ def get_target_coords_local(
     verts_rots,
     verts_local,
     nctrs,
+    local_coords_stats: tuple[Tensor, Tensor] | None,
 ):
-    """Generate local coordinates for target coords w.r.t healpix cell vertices and
-    and for healpix cell vertices themselves
+    """Features of the target points used as decoder queries, selected by coords_cfg.
+
+    Layout (each block only if enabled): stream id, time encoding, geoinfos, absolute coords,
+    position relative to the cell's reference points, cell shape, position relative to the
+    neighbouring cell centers.
+
+    verts_local: <cells, num reference points, (num reference points - 1) * 3>
+    local_coords_stats: per-axis mean and std of the cell shape coordinates, used to normalize
+        the local coordinates if coords_cfg.normalization
     """
 
     target_coords = s2tor3(*theta_phi_to_standard_coords(coords))
@@ -487,92 +579,56 @@ def get_target_coords_local(
     if target_coords.shape[0] == 0:
         return torch.tensor([])
 
-    verts00_rots, verts10_rots, verts11_rots, verts01_rots, vertsmm_rots = verts_rots
+    num_points = target_coords.shape[0]
+    features = [
+        torch.full((num_points, 1), float(stream_id), dtype=torch.float32),
+        target_times,
+        target_geoinfos,
+    ]
 
-    a = torch.zeros(
-        [
-            *target_coords.shape[:-1],
-            1 + target_geoinfos.shape[1] + target_times.shape[1] + 5 * (3 * 5) + 3 * 8,
-        ]
-    )
-    a[0] = stream_id
-    geoinfo_offset = 1
-    a[..., geoinfo_offset : geoinfo_offset + target_times.shape[1]] = target_times
-    geoinfo_offset += target_times.shape[1]
-    a[..., geoinfo_offset : geoinfo_offset + target_geoinfos.shape[1]] = target_geoinfos
-    geoinfo_offset += target_geoinfos.shape[1]
+    if coords_cfg.abs_coords in (True, "sincos_deg"):
+        lat_lon = torch.as_tensor(coords, dtype=torch.float32)
+        if coords_cfg.abs_coords is True:
+            lat_lon = torch.deg2rad(lat_lon)
+        lat, lon = lat_lon[:, :1], lat_lon[:, 1:2]
+        features += [torch.sin(lat), torch.cos(lat), torch.sin(lon), torch.cos(lon)]
+
+    def normalize(xyz: Tensor, scale: float = 1.0) -> Tensor:
+        """z-score <points, ..., 3> coordinates, whose typical size is scale times that of the
+        cell shape coordinates; returns <points, -1>"""
+        xyz = xyz.reshape(xyz.shape[0], -1, 3)
+        if coords_cfg.normalization:
+            mean, std = local_coords_stats
+            xyz = (xyz - scale * mean) / (scale * std)
+        return xyz.flatten(1)
 
     ref = torch.tensor([1.0, 0.0, 0.0])
     counts = masked_points_per_cell
 
-    occupied = counts > 0
-    vls = torch.repeat_interleave(verts_local[occupied], counts[occupied], dim=0).transpose(0, 1)
+    for name in coords_cfg.reference_points:
+        rots = verts_rots[CELL_REFERENCE_POINTS.index(name)]
+        features.append(normalize(ref - _rotate_points_per_cell(rots, target_coords, counts)))
 
-    zi = 0
-    a[..., (geoinfo_offset + zi) : (geoinfo_offset + zi + 3)] = ref - _rotate_points_per_cell(
-        verts00_rots, target_coords, counts
-    )
+    if coords_cfg.cell_shape:
+        features.append(normalize(torch.repeat_interleave(verts_local, counts, dim=0)))
 
-    zi = 3
-    a[..., (geoinfo_offset + zi) : (geoinfo_offset + zi + vls.shape[-1])] = vls[0]
+    if coords_cfg.relative_to_nbors:
+        # Eight neighbor-center frames: one vecs_to_rots + batched matmul instead of
+        # eight list-split round trips through locs_to_ctr_coords.
+        n_nbors, n_cells, _ = nctrs.shape
+        nbor_rots = (
+            vecs_to_rots(nctrs.reshape(-1, 3)).to(torch.float32).reshape(n_nbors, n_cells, 3, 3)
+        )
+        cell_index = torch.repeat_interleave(
+            torch.arange(n_cells, device=target_coords.device),
+            counts.to(device=target_coords.device, dtype=torch.int64),
+        )
+        rotated_nbors = torch.matmul(
+            nbor_rots[:, cell_index],
+            target_coords.unsqueeze(0).unsqueeze(-1).expand(n_nbors, -1, -1, -1),
+        ).squeeze(-1)
+        tcs_ctrs = (ref - rotated_nbors).permute(1, 0, 2).reshape(num_points, -1)
+        # neighbor centers are about twice as far away as the points of the own cell
+        features.append(normalize(tcs_ctrs, scale=2.0))
 
-    zi = 15
-    a[..., (geoinfo_offset + zi) : (geoinfo_offset + zi + 3)] = ref - _rotate_points_per_cell(
-        verts10_rots, target_coords, counts
-    )
-
-    zi = 18
-    a[..., (geoinfo_offset + zi) : (geoinfo_offset + zi + vls.shape[-1])] = vls[1]
-
-    zi = 30
-    a[..., (geoinfo_offset + zi) : (geoinfo_offset + zi + 3)] = ref - _rotate_points_per_cell(
-        verts11_rots, target_coords, counts
-    )
-
-    zi = 33
-    a[..., (geoinfo_offset + zi) : (geoinfo_offset + zi + vls.shape[-1])] = vls[2]
-
-    zi = 45
-    a[..., (geoinfo_offset + zi) : (geoinfo_offset + zi + 3)] = ref - _rotate_points_per_cell(
-        verts01_rots, target_coords, counts
-    )
-
-    zi = 48
-    a[..., (geoinfo_offset + zi) : (geoinfo_offset + zi + vls.shape[-1])] = vls[3]
-
-    zi = 60
-    a[..., (geoinfo_offset + zi) : (geoinfo_offset + zi + 3)] = ref - _rotate_points_per_cell(
-        vertsmm_rots, target_coords, counts
-    )
-
-    zi = 63
-    a[..., (geoinfo_offset + zi) : (geoinfo_offset + zi + vls.shape[-1])] = vls[4]
-
-    # Eight neighbor-center frames: one vecs_to_rots + batched matmul instead of
-    # eight list-split round trips through locs_to_ctr_coords.
-    n_nbors, n_cells, _ = nctrs.shape
-    nbor_rots = vecs_to_rots(nctrs.reshape(-1, 3)).to(torch.float32).reshape(n_nbors, n_cells, 3, 3)
-    cell_index = torch.repeat_interleave(
-        torch.arange(n_cells, device=target_coords.device),
-        counts.to(device=target_coords.device, dtype=torch.int64),
-    )
-    rotated_nbors = torch.matmul(
-        nbor_rots[:, cell_index],
-        target_coords.unsqueeze(0).unsqueeze(-1).expand(n_nbors, -1, -1, -1),
-    ).squeeze(-1)
-    tcs_ctrs = (ref - rotated_nbors).permute(1, 0, 2).reshape(target_coords.shape[0], -1)
-    zi = 75
-    a[..., (geoinfo_offset + zi) : (geoinfo_offset + zi + (3 * 8))] = tcs_ctrs
-
-    # remaining geoinfos (zenith angle etc)
-    zi = 99
-    a[..., (geoinfo_offset + zi) :] = target_coords[..., (geoinfo_offset + 2) :]
-
-    # Careful when merging develop-ssl into develop.
-    # This is not to be merged in to develop.
-    a[..., 98] = np.sin(coords[:, 0])
-    a[..., 97] = np.cos(coords[:, 0])
-    a[..., 96] = np.sin(coords[:, 1])
-    a[..., 95] = np.cos(coords[:, 1])
-
-    return a
+    return torch.cat(features, -1).to(torch.float32)

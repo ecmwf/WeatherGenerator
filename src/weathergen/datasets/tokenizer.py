@@ -98,6 +98,9 @@ class Tokenizer:
             self.verts_local.append(t2.flatten(1, 2))
 
         self.hpy_verts_local_target = torch.stack(self.verts_local).transpose(0, 1)
+        # per-axis statistics of the cell shape coordinates, used to normalize local coordinates
+        verts_local_xyz = self.hpy_verts_local_target.reshape(-1, 3).to(torch.float32)
+        self.local_coords_stats_target = (verts_local_xyz.mean(0), verts_local_xyz.std(0))
 
         # add local coords wrt to center of neighboring cells
         # (since the neighbors are used in the prediction)

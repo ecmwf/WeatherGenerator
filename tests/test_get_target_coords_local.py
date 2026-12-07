@@ -1,8 +1,11 @@
-"""Tests for vectorized get_target_coords_local.
+"""Tests for get_target_coords_local.
 
-Equivalence cases compare against the frozen split/cat path. The standalone
-two-cell case asserts hand-checked columns and does not call the original.
+Equivalence cases compare the values of each feature block against the frozen split/cat path
+(which interleaves the blocks and overwrote some columns). The standalone two-cell case
+asserts hand-checked columns and does not call the original.
 """
+
+import dataclasses
 
 import numpy as np
 import pytest
@@ -11,6 +14,8 @@ from astropy_healpix.healpy import ang2pix
 
 from weathergen.datasets.tokenizer import Tokenizer
 from weathergen.datasets.tokenizer_utils import (
+    CELL_REFERENCE_POINTS,
+    TargetCoordsConfig,
     _rotate_points_per_cell,
     get_target_coords_local,
     theta_phi_to_standard_coords,
@@ -178,6 +183,7 @@ def target_geometry():
         "verts_rots": tok.hpy_verts_rots_target,
         "verts_local": tok.hpy_verts_local_target,
         "nctrs": tok.hpy_nctrs_target,
+        "stats": tok.local_coords_stats_target,
     }
 
 
@@ -213,6 +219,9 @@ def test_rotate_points_per_cell_toy_example():
     assert torch.equal(got, expected)
 
 
+RAW = TargetCoordsConfig(normalization=False)
+
+
 def test_get_target_coords_local_known_two_cells():
     """Two packed points, identity vertex frames, north-pole neighbor centers.
 
@@ -224,7 +233,7 @@ def test_get_target_coords_local_known_two_cells():
     Vertex rotations are I, so each vertex offset is ``ref - p`` with ref=(1,0,0).
     Neighbor centers are (0,0,1); ``vecs_to_rots`` then maps (x,y,z) -> (z,y,-x),
     so the 8 neighbor offsets are ``ref - (z, y, -x)``.
-    ``verts_local`` is 0.1 in cell 0 and 0.2 in cell 1 (copied into each vertex block).
+    ``verts_local`` is 0.1 in cell 0 and 0.2 in cell 1.
     """
     coords = torch.tensor([[0.0, -180.0], [90.0, 0.0]], dtype=torch.float32)
     counts = torch.tensor([1, 1], dtype=torch.int32)
@@ -240,10 +249,11 @@ def test_get_target_coords_local_known_two_cells():
     verts_local[0] = 0.1
     verts_local[1] = 0.2
     nctrs = torch.tensor([0.0, 0.0, 1.0]).expand(8, n_cells, 3).contiguous()
+    cfg = TargetCoordsConfig(abs_coords=True, normalization=False)
 
     got = get_target_coords_local(
         stream_id=7.0,
-        hlc=0,
+        coords_cfg=cfg,
         masked_points_per_cell=counts,
         coords=coords,
         target_geoinfos=geo,
@@ -251,38 +261,38 @@ def test_get_target_coords_local_known_two_cells():
         verts_rots=verts_rots,
         verts_local=verts_local,
         nctrs=nctrs,
+        local_coords_stats=None,
     )
 
     p = s2tor3(*theta_phi_to_standard_coords(coords))
     torch.testing.assert_close(p[0], torch.tensor([1.0, 0.0, 0.0]), atol=1e-5, rtol=0)
     torch.testing.assert_close(p[1], torch.tensor([0.0, 0.0, 1.0]), atol=1e-5, rtol=0)
 
-    assert got.shape == (2, 105)
-    assert got[0, 0].item() == 7.0
-    assert got[1, 0].item() == 0.0
+    assert got.shape == (2, cfg.num_features(0)) == (2, 109)
+    assert torch.all(got[:, 0] == 7.0)
     torch.testing.assert_close(got[:, 1:6], times)
+
+    lat_lon = torch.deg2rad(coords)
+    abs_coords = torch.stack(
+        [
+            torch.sin(lat_lon[:, 0]),
+            torch.cos(lat_lon[:, 0]),
+            torch.sin(lat_lon[:, 1]),
+            torch.cos(lat_lon[:, 1]),
+        ],
+        -1,
+    )
+    torch.testing.assert_close(got[:, 6:10], abs_coords)
 
     ref = torch.tensor([1.0, 0.0, 0.0])
     vertex_off = ref - p
-    neighbor_off = ref - torch.stack(
-        [torch.tensor([p[i, 2], p[i, 1], -p[i, 0]]) for i in range(2)]
-    )
+    neighbor_off = ref - torch.stack([torch.tensor([p[i, 2], p[i, 1], -p[i, 0]]) for i in range(2)])
     for row, cell in ((0, 0), (1, 1)):
-        local = torch.full((12,), 0.1 if cell == 0 else 0.2)
-        for base in (6, 21, 36, 51, 66):
-            torch.testing.assert_close(got[row, base : base + 3], vertex_off[row], atol=1e-5, rtol=0)
-            torch.testing.assert_close(got[row, base + 3 : base + 15], local, atol=0, rtol=0)
-        # First four neighbor triples (81:93). Columns 95-98 are then overwritten
-        # with sin/cos of lat/lon (production layout).
-        for k in range(4):
-            col = 81 + 3 * k
-            torch.testing.assert_close(got[row, col : col + 3], neighbor_off[row], atol=1e-5, rtol=0)
-
-    # Production overwrites these four columns after the neighbor block.
-    torch.testing.assert_close(got[:, 98], torch.sin(coords[:, 0]))
-    torch.testing.assert_close(got[:, 97], torch.cos(coords[:, 0]))
-    torch.testing.assert_close(got[:, 96], torch.sin(coords[:, 1]))
-    torch.testing.assert_close(got[:, 95], torch.cos(coords[:, 1]))
+        torch.testing.assert_close(got[row, 10:25], vertex_off[row].repeat(5), atol=1e-5, rtol=0)
+        torch.testing.assert_close(
+            got[row, 25:85], torch.full((60,), 0.1 if cell == 0 else 0.2), atol=0, rtol=0
+        )
+        torch.testing.assert_close(got[row, 85:109], neighbor_off[row].repeat(8), atol=1e-5, rtol=0)
 
 
 def test_get_target_coords_local_empty():
@@ -293,7 +303,9 @@ def test_get_target_coords_local_empty():
     nctrs = torch.zeros((8, counts.shape[0], 3))
     geo, times = torch.zeros((0, 0)), torch.zeros((0, 5))
 
-    got = get_target_coords_local(1.0, 2, counts, empty, geo, times, dummy_rots, verts_local, nctrs)
+    got = get_target_coords_local(
+        1.0, RAW, counts, empty, geo, times, dummy_rots, verts_local, nctrs, None
+    )
     old = _get_target_coords_local_original(
         1.0, 2, counts, empty, geo, times, dummy_rots, verts_local, nctrs
     )
@@ -309,15 +321,12 @@ CASES = [
 ]
 
 
-@pytest.mark.parametrize("n_points, n_geo, seed", CASES)
-def test_get_target_coords_local_matches_original(target_geometry, n_points, n_geo, seed):
+def _inputs(target_geometry, n_points, n_geo, seed):
     hl = target_geometry["hl"]
     coords, counts = _pack_coords_by_cell(_random_latlon(n_points, seed), hl)
     geo, times = _geo_times(coords.shape[0], n_geo, seed + 10)
-
-    kwargs = dict(
+    return dict(
         stream_id=3.0,
-        hlc=hl,
         masked_points_per_cell=counts,
         coords=coords,
         target_geoinfos=geo,
@@ -326,7 +335,90 @@ def test_get_target_coords_local_matches_original(target_geometry, n_points, n_g
         verts_local=target_geometry["verts_local"],
         nctrs=target_geometry["nctrs"],
     )
-    old = _get_target_coords_local_original(**kwargs)
-    new = get_target_coords_local(**kwargs)
+
+
+@pytest.mark.parametrize("n_points, n_geo, seed", CASES)
+def test_get_target_coords_local_matches_original(target_geometry, n_points, n_geo, seed):
+    """Each feature block holds the values of the original, which interleaved reference point
+    and cell shape blocks, set the stream id only in row 0 and overwrote columns 95-98."""
+    kwargs = _inputs(target_geometry, n_points, n_geo, seed)
+    old = _get_target_coords_local_original(hlc=target_geometry["hl"], **kwargs)
+    new = get_target_coords_local(coords_cfg=RAW, local_coords_stats=None, **kwargs)
     assert old.shape == new.shape
-    torch.testing.assert_close(new, old, atol=0.0, rtol=0.0, equal_nan=True)
+
+    off = 1 + 5 + n_geo
+    old_ref = torch.cat([old[:, off + 15 * v : off + 15 * v + 3] for v in range(5)], -1)
+    old_cell = torch.cat([old[:, off + 15 * v + 3 : off + 15 * (v + 1)] for v in range(5)], -1)
+    old_blocks = torch.cat([old[:, 1:off], old_ref, old_cell, old[:, off + 75 :]], -1)
+    new_blocks = new[:, 1:]
+    # map the columns the original overwrote with sin/cos of lat/lon to the new layout
+    overwritten = torch.zeros(old.shape[1], dtype=torch.bool)
+    overwritten[95:99] = True
+    old_ref_cols = torch.cat([torch.arange(off + 15 * v, off + 15 * v + 3) for v in range(5)])
+    old_cell_cols = torch.cat(
+        [torch.arange(off + 15 * v + 3, off + 15 * (v + 1)) for v in range(5)]
+    )
+    old_cols = torch.cat(
+        [torch.arange(1, off), old_ref_cols, old_cell_cols, torch.arange(off + 75, old.shape[1])]
+    )
+    keep = ~overwritten[old_cols]
+
+    torch.testing.assert_close(new_blocks[:, keep], old_blocks[:, keep], atol=0.0, rtol=0.0)
+    assert torch.all(new[:, 0] == 3.0)
+
+
+@pytest.mark.parametrize(
+    "cfg",
+    [
+        TargetCoordsConfig(),
+        TargetCoordsConfig(abs_coords="sincos_deg"),
+        TargetCoordsConfig(abs_coords=True, reference_points=("center",), cell_shape=False),
+        TargetCoordsConfig(reference_points=(), relative_to_nbors=False, normalization=False),
+    ],
+)
+def test_num_features_matches_output(target_geometry, cfg):
+    kwargs = _inputs(target_geometry, 50, 3, 4)
+    got = get_target_coords_local(
+        coords_cfg=cfg, local_coords_stats=target_geometry["stats"], **kwargs
+    )
+    assert got.shape == (50, cfg.num_features(3))
+    assert torch.isfinite(got).all()
+
+
+def test_normalization(target_geometry):
+    kwargs = _inputs(target_geometry, 50, 0, 5)
+    mean, std = target_geometry["stats"]
+    cfg = TargetCoordsConfig(reference_points=(), relative_to_nbors=False)
+    raw = get_target_coords_local(
+        coords_cfg=dataclasses.replace(cfg, normalization=False), local_coords_stats=None, **kwargs
+    )
+    normed = get_target_coords_local(
+        coords_cfg=cfg, local_coords_stats=target_geometry["stats"], **kwargs
+    )
+    cell_raw = raw[:, 6:].reshape(50, -1, 3)
+    torch.testing.assert_close(normed[:, 6:].reshape(50, -1, 3), (cell_raw - mean) / std)
+
+
+def test_config_from_stream_info():
+    assert TargetCoordsConfig.from_stream_info({}) == TargetCoordsConfig()
+    cfg = TargetCoordsConfig.from_stream_info(
+        {
+            "target_coords": {
+                "abs_coords": "geoinfo",
+                "local_coords": {
+                    "relative_to_reference_point": ["center", "north_vertex"],
+                    "cell_shape": False,
+                },
+            }
+        }
+    )
+    assert cfg.abs_coords == "geoinfo"
+    assert cfg.reference_points == ("center", "north_vertex")
+    assert not cfg.cell_shape and cfg.relative_to_nbors and cfg.normalization
+    no_ref = {"target_coords": {"local_coords": {"relative_to_reference_point": False}}}
+    assert TargetCoordsConfig.from_stream_info(no_ref).reference_points == ()
+    assert TargetCoordsConfig().reference_points == CELL_REFERENCE_POINTS
+    with pytest.raises(AssertionError):
+        TargetCoordsConfig(reference_points=("corner",))
+    with pytest.raises(AssertionError):
+        TargetCoordsConfig(abs_coords="radians")

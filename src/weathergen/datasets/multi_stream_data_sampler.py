@@ -29,6 +29,7 @@ from weathergen.datasets.data_reader_obs import DataReaderObs
 from weathergen.datasets.masking import Masker
 from weathergen.datasets.stream_data import StreamData, spoof
 from weathergen.datasets.tokenizer_masking import TokenizerMasking
+from weathergen.datasets.tokenizer_utils import ABS_COORDS_GEOINFO_CHANNELS, TargetCoordsConfig
 from weathergen.datasets.utils import (
     get_tokens_lens,
 )
@@ -232,6 +233,12 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
         """Load dataset readers for all streams from config."""
         streams_datasets: dict[StreamName, _Stream] = {}
         for stream_name, stream_info in cf.streams.items():
+            if TargetCoordsConfig.from_stream_info(stream_info).abs_coords == "geoinfo":
+                # absolute target coords are read from the dataset as additional geoinfos
+                geoinfos = list(stream_info.get("geoinfo_channels") or [])
+                stream_info["geoinfo_channels"] = geoinfos + [
+                    c for c in ABS_COORDS_GEOINFO_CHANNELS if c not in geoinfos
+                ]
             # list of sources for current stream
             streams_datasets[stream_name] = _Stream(stream_info, [])
 
@@ -404,10 +411,10 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
         return [ds.readers[0].get_target_num_channels() for ds in self.streams_datasets.values()]
 
     def get_targets_coords_size(self):
-        # TODO: avoid hard coding magic values
-        # +6 at the end for stream_id and time encoding
         return [
-            (ds.readers[0].get_geoinfo_size() + (5 * (3 * 5)) + 3 * 8) + 6
+            TargetCoordsConfig.from_stream_info(ds.info).num_features(
+                ds.readers[0].get_geoinfo_size()
+            )
             for ds in self.streams_datasets.values()
         ]
 
