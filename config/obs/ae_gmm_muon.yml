@@ -1,7 +1,6 @@
 # Auto-encoding obs -> ERA5 (on top of config_forecasting_obs_base.yml) with a Gaussian mixture
-# decoder for ERA5, trained with its negative log-likelihood, and the Muon optimizer.
-
-streams_directory: "./config/streams/obs_v1_gmm/"
+# decoder for ERA5 (pred_head in config/streams/obs_v1_gmm/era5_out.yml), trained with its negative
+# log-likelihood, and the Muon optimizer.
 
 training_config:
 
