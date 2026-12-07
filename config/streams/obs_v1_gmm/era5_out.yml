@@ -34,6 +34,10 @@ ERA5 :
     num_layers : 4
     num_heads : 4
   pred_head :
+    # Gaussian mixture with diagonal covariance over the channels, trained with gmm_nll
+    distribution : gmm
+    num_components : 4
+    min_std : 1e-3
     ens_size : 1
     num_layers : 1
   channel_weights :

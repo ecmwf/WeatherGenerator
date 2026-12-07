@@ -1,0 +1,25 @@
+# Auto-encoding obs -> ERA5 (on top of config_forecasting_obs_base.yml) with a Gaussian mixture
+# decoder for ERA5, trained with its negative log-likelihood, and the Muon optimizer.
+
+streams_directory: "./config/streams/obs_v1_gmm/"
+
+training_config:
+
+  optimizer:
+    name: muon
+    # best setting of the Nov 2026 Muon ablations (sl2_muon_lr2.5e-3_wd0.03b)
+    weight_decay: 0.03
+    muon:
+      lr_max: 2.5e-3
+      momentum: 0.95
+      nesterov: True
+      ns_steps: 5
+
+  losses : {
+    "physical": {
+        type: LossPhysical,
+        # mse of the mixture mean is only monitored (weight 0), for comparison with
+        # deterministic runs; the base config's mse cannot be removed by merging
+        loss_fcts: { "gmm_nll": { weight: 1.0 }, "mse": { weight: 0.0 }, },
+        },
+    }
