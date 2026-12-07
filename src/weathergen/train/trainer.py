@@ -323,7 +323,7 @@ class Trainer(TrainerBase):
             "Chunked non-full validation requires one LossPhysical term."
         )
 
-        physical, latent = [], []
+        physical, physical_dist, latent = [], [], []
         forecast_chunk = batch.get_source_samples()
 
         if not compute_full_loss:
@@ -370,12 +370,15 @@ class Trainer(TrainerBase):
 
             if compute_full_loss:
                 physical += forecast_chunk.physical
+                physical_dist += forecast_chunk.physical_dist
                 latent += forecast_chunk.latent
             elif chunk_idx == len(chunks) - 1:
                 physical = forecast_chunk.physical
+                physical_dist = forecast_chunk.physical_dist
                 latent = forecast_chunk.latent
             else:
                 forecast_chunk.physical.clear()
+                forecast_chunk.physical_dist.clear()
                 forecast_chunk.latent = [forecast_chunk.latent[-1]]
 
             if not compute_full_loss:
@@ -391,6 +394,7 @@ class Trainer(TrainerBase):
             f"Chunks cover {len(physical)} forecast steps, expected {len(preds.physical)}."
         )
         preds.physical = physical
+        preds.physical_dist = physical_dist
         preds.latent = latent
 
         if not compute_full_loss:

@@ -157,7 +157,8 @@ class LossPhysical(LossModuleBase):
             # accumulate loss
             loss_lfct = loss_lfct + loss
             losses_chs = losses_chs + loss_chs.detach() if len(loss_chs) > 0 else losses_chs
-            ctr_substeps += 1 if loss > 0.0 else 0
+            # != 0: likelihood based losses can be negative
+            ctr_substeps += 1 if loss != 0.0 else 0
 
         # normalize over forecast steps in window
         losses_chs /= ctr_substeps if ctr_substeps > 0 else 1.0
@@ -248,8 +249,14 @@ class LossPhysical(LossModuleBase):
 
                 # loss_timestep: loss for given timestep
                 loss_timestep = torch.tensor(0.0, device=self.device, requires_grad=True)
+                # parameters of the predicted distributions, for distributional loss functions
+                dists_batch = preds.physical_dist[timestep_idx].get(stream_name)
+                dists_batch = dists_batch or [None] * len(preds_batch)
+
                 ctr_batch = 0
-                for pred, pred_params in zip(preds_batch, output_info, strict=True):
+                for pred, dist, pred_params in zip(
+                    preds_batch, dists_batch, output_info, strict=True
+                ):
                     # source has a unique target but index is not invariant with multiple
                     # target_aux calculators
                     target_idx_native = pred_params.global_params.get("correspondence", -1)
@@ -300,6 +307,15 @@ class LossPhysical(LossModuleBase):
                         pred = pred.reshape([pred.shape[0], *target.shape])
                         assert pred.shape[1] > 0
 
+                        if getattr(loss_fct, "is_distributional", False):
+                            assert dist is not None, (
+                                f"{loss_fct_name} needs a distributional prediction head for "
+                                f"{stream_name} (pred_head.distribution)"
+                            )
+                            loss_input = dist
+                        else:
+                            loss_input = pred
+
                         losses_all[stream_name][str(timestep_idx)][loss_fct_name] = defaultdict(
                             dict
                         )
@@ -308,7 +324,7 @@ class LossPhysical(LossModuleBase):
                         loss_lfct, loss_lfct_chs = self._loss_per_loss_function(
                             loss_fct,
                             target,
-                            pred,
+                            loss_input,
                             substep_masks,
                             weights_channels,
                             weights_locations,
@@ -323,7 +339,7 @@ class LossPhysical(LossModuleBase):
                         # batch loss
                         loss_cur_w = spoof_weight * loss_fct_weight * loss_lfct * output_step_weight
                         loss_st_corr = loss_st_corr + loss_cur_w
-                        ctr_loss_fcts += 1 if (loss_cur_w > 0.0 and not is_spoof) else 0
+                        ctr_loss_fcts += 1 if (loss_cur_w != 0.0 and not is_spoof) else 0
 
                     loss_timestep = loss_timestep + loss_st_corr
                     ctr_batch += 1 if ctr_loss_fcts > 0.0 else 0

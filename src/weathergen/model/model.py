@@ -32,8 +32,10 @@ from weathergen.model.encoder import EncoderModule
 from weathergen.model.engines import (
     BilinearDecoder,
     DeepSSLFusion,
+    DistributionPredictionHead,
     EnsPredictionHead,
     ForecastingEngine,
+    GMMPredictionHead,
     IdentityEngine,
     LatentPredictionHeadIdentity,
     LatentPredictionHeadMLP,
@@ -502,20 +504,8 @@ class Model(torch.nn.Module):
 
                     self.target_token_engines[stream_name] = tte
 
-                    # ensemble prediction heads to provide probabilistic prediction
-                    final_activation = si["pred_head"].get("final_activation", "Identity")
-                    if is_root():
-                        logger.debug(
-                            f"{final_activation} activation of pred head of {si['name']} stream"
-                        )
-                    self.pred_heads[stream_name] = EnsPredictionHead(
-                        dims_embed[-1],
-                        self.targets_num_channels[i_stream],
-                        si["pred_head"]["num_layers"],
-                        si["pred_head"]["ens_size"],
-                        norm_type=cf.norm_type,
-                        final_activation=final_activation,
-                        stream_name=stream_name,
+                    self.pred_heads[stream_name] = self._create_pred_head(
+                        si, stream_name, dims_embed[-1], self.targets_num_channels[i_stream]
                     )
 
             # iterate again to setup shared spatial pred heads if specified in config
@@ -557,20 +547,8 @@ class Model(torch.nn.Module):
                         si_other["embed_target_coords"]["dim_embed"] for _ in range(num_layers + 1)
                     ]
 
-                    # ensemble prediction heads to provide probabilistic prediction
-                    final_activation = si["pred_head"].get("final_activation", "Identity")
-                    if is_root():
-                        logger.debug(
-                            f"{final_activation} activation of pred head of {si['name']} stream"
-                        )
-                    self.pred_heads[stream_name] = EnsPredictionHead(
-                        dims_embed[-1],
-                        self.targets_num_channels[i_stream],
-                        si["pred_head"]["num_layers"],
-                        si["pred_head"]["ens_size"],
-                        norm_type=cf.norm_type,
-                        final_activation=final_activation,
-                        stream_name=stream_name,
+                    self.pred_heads[stream_name] = self._create_pred_head(
+                        si, stream_name, dims_embed[-1], self.targets_num_channels[i_stream]
                     )
 
         # Latent heads for losses
@@ -922,6 +900,49 @@ class Model(torch.nn.Module):
 
         return output
 
+    def _create_pred_head(
+        self, si, stream_name: str, dim_embed: int, num_channels: int
+    ) -> torch.nn.Module:
+        """Prediction head mapping decoder tokens to the stream's target channels.
+
+        pred_head.distribution selects the kind of prediction: unset for an ensemble of
+        (point) predictions, gmm for a Gaussian mixture with diagonal covariance with
+        num_components components and standard deviations of at least min_std.
+        """
+        cfg = si["pred_head"]
+        distribution = cfg.get("distribution", None)
+        if distribution is None:
+            final_activation = cfg.get("final_activation", "Identity")
+            if is_root():
+                logger.debug(f"{final_activation} activation of pred head of {si['name']} stream")
+            return EnsPredictionHead(
+                dim_embed,
+                num_channels,
+                cfg["num_layers"],
+                cfg["ens_size"],
+                norm_type=self.cf.norm_type,
+                final_activation=final_activation,
+                stream_name=stream_name,
+            )
+
+        assert self.cf.decoder_type != "Linear", (
+            "pred_head.distribution requires a decoder with prediction heads, not Linear"
+        )
+        assert cfg.get("ens_size", 1) == 1, "pred_head.distribution requires ens_size 1"
+        assert cfg.get("final_activation", None) is None, (
+            "pred_head.final_activation is not supported with pred_head.distribution"
+        )
+        if distribution == "gmm":
+            return GMMPredictionHead(
+                dim_embed,
+                num_channels,
+                cfg["num_layers"],
+                cfg.get("num_components", 4),
+                stream_name,
+                min_std=cfg.get("min_std", 1e-3),
+            )
+        raise ValueError(f"Unknown pred_head.distribution {distribution} for {stream_name}")
+
     def predict_decoders(
         self,
         model_params: ModelParams,
@@ -1004,6 +1025,9 @@ class Model(torch.nn.Module):
             if len(t_coords) == 0:
                 continue
 
+            # parameters of the predicted distribution, if the prediction head has one
+            dist_params = None
+
             # embed token coords
             tc_embed = self.embed_target_coords[stream_name]
             tc_tokens = checkpoint(tc_embed, t_coords, use_reentrant=False)
@@ -1050,13 +1074,18 @@ class Model(torch.nn.Module):
                     )
 
                     # final prediction head to map back to physical space
-                    pred = self.pred_heads[stream_name](tc_tokens)
+                    pred_head = self.pred_heads[stream_name]
+                    pred = pred_head(tc_tokens)
+                    if isinstance(pred_head, DistributionPredictionHead):
+                        dist_params, pred = pred, pred_head.point_prediction(pred)
 
             # recover batch dimension (ragged, so as list)
             pred = torch.split(pred, t_coords_lens, dim=1)
+            if dist_params is not None:
+                dist_params = torch.split(dist_params, t_coords_lens, dim=1)
             # out_step (not chunk_idx derived from the constant `step`) so that decoding the
             # same real forecast step at several out_steps (e.g. one per ODE denoising step in
             # diffusion) doesn't repeatedly overwrite a single slot.
-            output.add_physical_prediction(out_step, stream_name, pred)
+            output.add_physical_prediction(out_step, stream_name, pred, dist_params)
 
         return output

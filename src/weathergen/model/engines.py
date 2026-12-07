@@ -29,6 +29,7 @@ from weathergen.model.embeddings import (
     StreamEmbedTransformer,
 )
 from weathergen.model.layers import MLP, KwargLayerNorm
+from weathergen.model.parametrised_prob_dist import DiagonalGaussianMixture
 from weathergen.model.utils import ActivationFactory, compile_block
 from weathergen.utils.utils import get_dtype
 
@@ -605,8 +606,7 @@ class ForecastEngineBase(torch.nn.Module):
         return step > 0
 
     def decode_spec(self, training: bool, training_mode: list[str]) -> "DecodeSpec":
-        """Instructions for Model.forward on how to decode a forecast step.
-        """
+        """Instructions for Model.forward on how to decode a forecast step."""
         return DecodeSpec(
             decode_physical="masking" in training_mode,
             decode_latent="student_teacher" in training_mode,
@@ -672,7 +672,6 @@ def merge_ensemble_physical(output, step: int) -> None:
 
 class IdentityEngine(ForecastEngineBase):
     """Identity engine that passes tokens through unchanged."""
-
 
     def __init__(self):
         super().__init__()
@@ -930,6 +929,55 @@ class EnsPredictionHead(torch.nn.Module):
         preds = torch.stack(preds, 0)
 
         return preds
+
+
+class DistributionPredictionHead(torch.nn.Module):
+    """Base class of prediction heads that predict the parameters of a distribution per target
+    point instead of point or ensemble predictions.
+
+    Model.predict_decoders stores the parameters in ModelOutput.physical_dist, where losses
+    marked as distributional (loss_functions.distributional) evaluate them, and the result of
+    point_prediction in ModelOutput.physical for all other consumers (losses, metrics, output).
+    """
+
+    def point_prediction(self, params: torch.Tensor) -> torch.Tensor:
+        """Prediction <1, N, C> derived from the parameters returned by forward."""
+        raise NotImplementedError
+
+
+class GMMPredictionHead(DistributionPredictionHead):
+    """Gaussian mixture with diagonal covariance over the channels of each target point,
+    as DiagonalGaussianMixture parameters <K, N, 1 + 2C>; its point prediction is the mean.
+    """
+
+    def __init__(
+        self,
+        dim_embed: int,
+        dim_out: int,
+        num_layers: int,
+        num_components: int,
+        stream_name: str,
+        min_std: float,
+    ):
+        super().__init__()
+        self.name = f"GMMPredictionHead_{stream_name}"
+        self.num_components = num_components
+        self.dim_out = dim_out
+        self.min_std = min_std
+        # per component: mixture logit, means, unconstrained stds
+        self.net = EnsPredictionHead(
+            dim_embed, num_components * (1 + 2 * dim_out), num_layers, 1, stream_name
+        )
+
+    def forward(self, toks: torch.Tensor) -> torch.Tensor:
+        # parametrize in fp32: the stds and mixture weights are sensitive to rounding
+        raw = self.net(toks)[0].float().reshape(toks.shape[0], self.num_components, -1)
+        raw = raw.transpose(0, 1)
+        logits, means, raw_stds = raw.split([1, self.dim_out, self.dim_out], dim=-1)
+        return DiagonalGaussianMixture.pack(logits.squeeze(-1), means, raw_stds, self.min_std)
+
+    def point_prediction(self, params: torch.Tensor) -> torch.Tensor:
+        return DiagonalGaussianMixture(params).mean().unsqueeze(0)
 
 
 class TargetPredictionEngineClassic(nn.Module):

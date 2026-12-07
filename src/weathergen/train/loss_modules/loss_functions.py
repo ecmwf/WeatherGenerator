@@ -12,6 +12,17 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from weathergen.model.parametrised_prob_dist import DiagonalGaussianMixture
+
+
+def distributional(loss_fct):
+    """Marks a loss function that evaluates the parameters of a predicted distribution
+    (ModelOutput.physical_dist, from a DistributionPredictionHead) instead of point or ensemble
+    predictions. Its signature is otherwise that of the other loss functions."""
+    loss_fct.is_distributional = True
+    return loss_fct
+
+
 stat_loss_fcts = ["stats", "kernel_crps"]  # Names of loss functions that need std computed
 
 
@@ -201,6 +212,56 @@ def lp_loss(
     loss = torch.mean(loss_chs * weights_channels if weights_channels is not None else loss_chs)
 
     return loss, loss_chs
+
+
+@distributional
+def gmm_nll(
+    target: torch.Tensor,
+    pred: torch.Tensor,
+    weights_channels: torch.Tensor | None = None,
+    weights_points: torch.Tensor | None = None,
+):
+    """
+    Negative log-likelihood of the target under a predicted Gaussian mixture with diagonal
+    covariance (DiagonalGaussianMixture).
+
+    loss = Mean_{data_pts}( weights_points *
+                -log( Sum_k pi_k Prod_{channels} N(target | mu_k, sigma_k)^weights_channels )
+           ) / num_channels
+
+    Missing (NaN) target channels are marginalized out, which is exact for a diagonal
+    covariance. Channel weights temper the likelihood of each channel; with weights of one this
+    is the NLL of the joint distribution, per channel.
+
+    Params:
+        target : tensor of shape ( num_data_points , num_channels )
+        pred : mixture parameters (DiagonalGaussianMixture) of shape
+               ( num_components , num_data_points , 1 + 2 * num_channels )
+        weights_channels (optional): tensor of shape = (num_channels,)
+        weights_points (optional): tensor of shape = (num_data_points)
+
+    Return:
+        loss : (weighted) scalar loss
+        loss_chs : NLL of the marginal distribution of each channel (for monitoring)
+    """
+    gmm = DiagonalGaussianMixture(pred.float())
+    target = target.float()
+    mask = ~torch.isnan(target)
+
+    # log densities of the target channels under each component, zero for missing channels
+    log_probs = gmm.component_log_probs(torch.where(mask, target, 0.0))
+    log_probs = torch.where(mask, log_probs, 0.0)
+    log_probs_w = log_probs * weights_channels if weights_channels is not None else log_probs
+
+    nll = -torch.logsumexp(gmm.log_weights + log_probs_w.sum(-1), dim=0) / target.shape[-1]
+    with torch.no_grad():
+        nll_chs = -torch.logsumexp(gmm.log_weights.unsqueeze(-1) + log_probs, dim=0)
+
+    if weights_points is not None:
+        nll = nll * weights_points
+        nll_chs = nll_chs * weights_points.unsqueeze(-1)
+
+    return nll.mean(), nll_chs.mean(0)
 
 
 def mse(

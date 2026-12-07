@@ -77,6 +77,46 @@ class DiagonalGaussianDistribution:
         return self.mean
 
 
+class DiagonalGaussianMixture:
+    """Mixture of K Gaussians with diagonal covariance over C channels, one per point.
+
+    Packed as one tensor params <K, N, 1 + 2C>: for component k and point n the log mixture
+    weight, the C means and the C standard deviations. This is the layout of the predicted
+    distributions in ModelOutput.physical_dist, so it is sliced over points like predictions.
+    """
+
+    def __init__(self, params: torch.Tensor):
+        num_channels = (params.shape[-1] - 1) // 2
+        assert params.shape[-1] == 1 + 2 * num_channels, f"Invalid shape {params.shape}"
+        self.log_weights = params[..., 0]
+        self.means = params[..., 1 : 1 + num_channels]
+        self.stds = params[..., 1 + num_channels :]
+
+    @staticmethod
+    def pack(
+        logits: torch.Tensor, means: torch.Tensor, raw_stds: torch.Tensor, min_std: float
+    ) -> torch.Tensor:
+        """Valid parameters from unconstrained ones: logits <K, N>, means and raw_stds
+        <K, N, C>; the mixture weights sum to one over K and the stds are at least min_std."""
+        return torch.cat(
+            [
+                torch.log_softmax(logits, dim=0).unsqueeze(-1),
+                means,
+                nn.functional.softplus(raw_stds) + min_std,
+            ],
+            dim=-1,
+        )
+
+    def mean(self) -> torch.Tensor:
+        """Mean of the mixture <N, C>."""
+        return (self.log_weights.exp().unsqueeze(-1) * self.means).sum(0)
+
+    def component_log_probs(self, x: torch.Tensor) -> torch.Tensor:
+        """Per-channel log densities <K, N, C> of x <N, C> under each component."""
+        z = (x.unsqueeze(0) - self.means) / self.stds
+        return -0.5 * (np.log(2.0 * np.pi) + z.pow(2)) - torch.log(self.stds)
+
+
 class LatentInterpolator(nn.Module):
     """
     Code taken and adapted from: https://github.com/Jiawei-Yang/DeTok/tree/main

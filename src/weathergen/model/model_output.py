@@ -21,6 +21,9 @@ class ModelOutput:
     """
 
     physical: list[dict[StreamName, torch.Tensor]]
+    # parameters of the predicted distributions of streams with a DistributionPredictionHead
+    # (physical then holds the point predictions derived from them)
+    physical_dist: list[dict[StreamName, torch.Tensor]]
     latent: list[dict[str, torch.Tensor | LatentState]]
     latent_deep: list[dict[str, list[torch.Tensor]]] | None
 
@@ -37,6 +40,7 @@ class ModelOutput:
         self.forecast_steps = list(range(base, forecast_steps[-1] + 1))
 
         self.physical: list[dict[StreamName, torch.Tensor]] = [{} for _ in self.forecast_steps]
+        self.physical_dist: list[dict[StreamName, torch.Tensor]] = [{} for _ in self.forecast_steps]
         self.latent: list[dict[str, torch.Tensor | LatentState]] = [{} for _ in self.forecast_steps]
         self.batch_samples = source_samples
         self.latent_deep = None
@@ -50,9 +54,15 @@ class ModelOutput:
         return fstep
 
     def add_physical_prediction(
-        self, fstep: int, stream_name: StreamName, pred: torch.Tensor
+        self,
+        fstep: int,
+        stream_name: StreamName,
+        pred: torch.Tensor,
+        dist_params: torch.Tensor | None = None,
     ) -> None:
         self.physical[fstep][stream_name] = pred
+        if dist_params is not None:
+            self.physical_dist[fstep][stream_name] = dist_params
 
     def add_latent_prediction(self, fstep: int, latent_name: str, pred: torch.Tensor) -> None:
         self.latent[fstep][latent_name] = pred
