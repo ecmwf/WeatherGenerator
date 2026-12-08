@@ -51,7 +51,7 @@ def test_train(setup, test_run_id):
     main(
         [
             "train",
-            f"--config={WEATHERGEN_HOME}/integration_tests/jepa1.yaml",
+            f"--base-config={WEATHERGEN_HOME}/integration_tests/jepa1.yaml",
             "--run-id",
             test_run_id,
         ]
