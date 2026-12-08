@@ -60,14 +60,14 @@ def merge_results(
     for chunk, window in zip(chunks, fsteps, strict=True):
         for region, by_metric in chunk.items():
             for metric, r in by_metric.items():
-                parts.setdefault(region, {}).setdefault(metric, []).append(_in_window(r, window))
+                parts.setdefault(region, {}).setdefault(metric, []).append(in_window(r, window))
     return {
         region: {metric: _merge_metric(rs) for metric, rs in by_metric.items()}
         for region, by_metric in parts.items()
     }
 
 
-def _in_window(r: MetricResult, window: list[int]) -> MetricResult:
+def in_window(r: MetricResult, window: list[int]) -> MetricResult:
     """*r* restricted to the forecast steps of *window* (arrays and per-step attrs)."""
     keep = [int(f) for f in r.score.forecast_step.values if int(f) in window]
     if len(keep) == len(r.score.forecast_step):

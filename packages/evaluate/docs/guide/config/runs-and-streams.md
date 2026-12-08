@@ -123,6 +123,13 @@ ERA5:
 | `sample` | str\|list[int] | yes | `"all"` | Samples to score. |
 | `ensemble` | str\|list[int] | yes | `"all"` | Ensemble members to include. |
 
+`forecast_step` (here and under `plotting`) lists the forecast steps of the zarr output. A
+gridded stream whose steps hold several valid times is split into one sub-step per valid
+time: sub-step `i` (from 0) of step `fs` is labelled `(fs - 1) * n_sub + i + 1` in the data,
+the plots and the score files, so `forecast_step: [2]` with 6 sub-steps scores and plots the
+labels 7 to 12. Every forecast step and sample of a stream must have the same number of
+sub-steps.
+
 ### plotting sub-block
 
 | Key | Type | Optional | Default | Description |

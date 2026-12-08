@@ -180,6 +180,14 @@ class Reader(ABC):
         """
         return True
 
+    def substep_labels(self, stream: str, fsteps: list[int]) -> list[int]:
+        """The forecast-step labels of the data and scores of the forecast steps *fsteps*.
+
+        A reader that splits a forecast step into sub-steps overrides this; here the data
+        keeps the forecast steps of the config.
+        """
+        return [int(f) for f in fsteps]
+
     @abstractmethod
     def load_scores(
         self, stream: str, regions: list[str], metrics: dict[str, object]
