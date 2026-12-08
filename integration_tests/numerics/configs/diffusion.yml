@@ -1,6 +1,9 @@
 # Numerics test: latent diffusion forecasting (mirrors config_diffusion_tiny.yml of
 # develop-ssl-diffusion-v1 at tiny scale, without checkpoint loading and module freezing)
 
+# 2D RoPE coordinate scale of new runs (sdnbfpve-pathway configs use the 1.0 of older runs)
+rope_2D_coord_scale: 30.0
+
 ae_local_num_blocks: 0
 
 with_step_conditioning: True

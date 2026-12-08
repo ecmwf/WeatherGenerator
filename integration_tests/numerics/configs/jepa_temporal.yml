@@ -1,9 +1,16 @@
-# Numerics test: temporal JEPA, teacher sees the next time window (mirrors
-# temporal_jepa_pretraining of weathergen-configs at tiny scale)
+# Numerics test: temporal JEPA with deep SSL, the teacher sees the next time window. Mirrors stage 1
+# (wduc34ev) of sdnbfpve at tiny scale, see config/repro_sdnbfpve/stage1_jepa_pretrain.yml of
+# develop-ssl-diffusion-v1: register tokens, trailing global layer norm, aggregation engine,
+# RMSNorm qk-norm, step conditioning, a linear-embedded ERA5_in stream without space-time
+# tokenisation, and NPP ATMS and synop observation streams (input and target, as in stage 1).
 
 ae_aggregation_num_blocks: 1
+ae_global_trailing_layer_norm: True
 num_register_tokens: 4
 qk_norm_type: "RMSNorm"
+with_step_conditioning: True
+
+streams_directory: "streams/sdnbfpve_pretrain/"
 
 training_config:
   training_mode: ["student_teacher"]
@@ -16,7 +23,8 @@ training_config:
       - "global:0"
       - "global:1"
     fusion_hidden_factor: 4
-    level_weights: [0.25, 0.25, 0.25, 0.25]
+    # distinct weights (sdnbfpve: all 0.25) so that a mix-up of the levels is detected
+    level_weights: [0.4, 0.3, 0.2, 0.1]
 
   context_loss:
     enabled: false

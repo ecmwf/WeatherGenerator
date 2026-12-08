@@ -2,6 +2,9 @@
 # weathergen-configs at tiny scale). context_loss warmup is 0 so that the context loss
 # contributes to the gradient at step 0.
 
+# 2D RoPE coordinate scale of new runs (sdnbfpve-pathway configs use the 1.0 of older runs)
+rope_2D_coord_scale: 30.0
+
 ae_aggregation_num_blocks: 1
 num_register_tokens: 4
 qk_norm_type: "RMSNorm"

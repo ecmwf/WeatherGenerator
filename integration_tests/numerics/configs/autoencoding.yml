@@ -1,0 +1,32 @@
+# Numerics test: masked autoencoding, i.e. physical reconstruction of HEALPix-masked input without a
+# forecast step (mirrors config/config_era5_georing_avhrr_masking.yml at tiny scale). hl_mask is the
+# HEALPix level of the masked cells, below healpix_level 4 of the model.
+
+rope_2D_coord_scale: 30.0
+
+training_config:
+  training_mode: ["masking"]
+
+  losses : {
+    "physical": {
+        type: LossPhysical,
+        loss_fcts: { "mse": { }, },
+        },
+    }
+
+  model_input: {
+    "source_masking" : {
+      masking_strategy: "healpix",
+      masking_strategy_config : {
+        rate : 0.7,
+        hl_mask: 2,
+        rate_sampling: False
+      },
+    },
+  }
+
+  forecast :
+      time_step: 06:00:00
+      offset: 0
+      num_steps: 0
+      policy: "fixed"
