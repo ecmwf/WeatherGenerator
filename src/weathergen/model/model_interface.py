@@ -211,14 +211,13 @@ def init_model_and_shard(
             logger.info(f"Continuing run with id={run_id_contd} at mini_epoch {mini_epoch_contd}.")
         model = load_model(cf, model, device, run_id_contd, with_ddp, with_fsdp, mini_epoch_contd)
         loaded_from_run_id = run_id_contd
-
-    if base is not None:
+    elif base is not None:
         run_id, mini_epoch = base["run_id"], base["mini_epoch"]
         if is_root():
             logger.info(f"Loading checkpoint from id={run_id} at mini_epoch {mini_epoch}.")
         model = load_model(cf, model, device, run_id, with_ddp, with_fsdp, mini_epoch)
         loaded_from_run_id = run_id
-    elif loaded_from_run_id is None:
+    else:
         if with_ddp and with_fsdp:
             model.to_empty(device="cuda")
             if with_fsdp:
