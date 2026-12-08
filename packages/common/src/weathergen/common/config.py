@@ -437,9 +437,35 @@ def load_merge_configs(
         base_config = load_run_config(from_run_id, mini_epoch, None)
         from_run_id = get_run_id_from_config(base_config)
         with open_dict(base_config):
-            # one-shot action keys: must be set per stage, not inherited from the previous run
-            for key in ("reset_modules", "load_encoder_chkpt", "load_decoder_chkpt"):
-                base_config.pop(key, None)
+            # one-shot action key: must be set per stage, not inherited from the previous run
+            base_config.pop("reset_modules", None)
+        # inherited load_chkpt entries are disabled to avoid replacing trained weights and kept
+        # for traceability only
+        load_chkpt = base_config.get("load_chkpt", None) or {}
+        # TODO: drop `load_chkpt` from this list once the legacy flat layout is removed
+        for entry in [load_chkpt, *load_chkpt.values()]:
+            if hasattr(entry, "get") and entry.get("run_id", None) is not None:
+                with open_dict(entry):
+                    entry.enabled = False
+
+        # Inherited entries are disabled and kept as the record. A load_chkpt entry in this job's
+        # own configs is only for loading on top of that run, so it must set `enabled: True`
+        own = OmegaConf.merge(
+            OmegaConf.create(),
+            *[o.load_chkpt for o in overwrite_configs if o.get("load_chkpt", None)],
+        )
+        entries = {f"load_chkpt.{k}": v for k, v in own.items() if hasattr(v, "get")}
+        # legacy flat layout `load_chkpt: {run_id, mini_epoch}`: the block itself is an entry
+        # TODO: drop this `if` once the legacy flat layout is removed
+        if any(own.get(k, None) is not None for k in ("run_id", "mini_epoch")):
+            entries["load_chkpt"] = own
+        for path, entry in entries.items():
+            if entry.get("enabled", None) is not True:
+                raise ValueError(
+                    f"{path} is set for a run started from an existing run (from_run_id). Set "
+                    f"`{path}.enabled: True` to load it, or remove it (the inherited entries are "
+                    f"kept as a record and not loaded)."
+                )
     with open_dict(base_config):
         base_config.from_run_id = from_run_id
     # use OmegaConf.unsafe_merge if too slow

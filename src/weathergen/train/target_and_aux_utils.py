@@ -3,7 +3,12 @@ import torch
 
 from weathergen.common.config import Config, merge_configs
 from weathergen.model.ema import EMAModel
-from weathergen.model.model_interface import init_model_and_shard
+from weathergen.model.model_interface import (
+    CheckpointSources,
+    get_model,
+    init_model_and_shard,
+    load_part_from_checkpoint,
+)
 from weathergen.train.target_and_aux_diffusion import DiffusionLatentTargetEncoder
 from weathergen.train.target_and_aux_module_base import PhysicalTargetAndAux
 from weathergen.train.target_and_aux_ssl_teacher import EMATeacher, FrozenTeacher
@@ -36,16 +41,44 @@ def get_target_aux_calculator(
         target_aux = PhysicalTargetAndAux(loss_cfg, model)
 
     elif target_and_aux_calc == "DiffusionLatentTargetEncoder":
-        model, _ = init_model_and_shard(
+        # Frozen target encoder from `target_encoder_run_id` if set, else from load_chkpt.encoder
+        # or load_chkpt.base. Not checkpointed, so reloaded on every start (also continuations).
+        target_encoder_run_id = target_and_aux_calc_params.get("target_encoder_run_id", None)
+        if target_encoder_run_id is not None:
+            source = {
+                "run_id": target_encoder_run_id,
+                "mini_epoch": target_and_aux_calc_params.get("target_encoder_mini_epoch", -1),
+            }
+            cfg_key = "DiffusionLatentTargetEncoder.target_encoder_run_id"
+        else:
+            # the record of load_chkpt, regardless of `enabled`
+            entries = CheckpointSources(cf).entries
+            source = entries.get("encoder", None) or entries.get("base", None)
+            cfg_key = "load_chkpt (DiffusionLatentTargetEncoder)"
+            if source is None:
+                raise ValueError(
+                    "DiffusionLatentTargetEncoder requires target_encoder_run_id, "
+                    "load_chkpt.encoder or load_chkpt.base: the encoder providing the targets."
+                )
+        with torch.device(device):
+            model = get_model(
+                cf,
+                "student",
+                dataset,
+                target_and_aux_calc_params.get("model_param_overrides", {}),
+            )
+        model = load_part_from_checkpoint(
             cf,
-            dataset,
-            cf.get("load_chkpt", {}).get("run_id", None),
-            cf.get("load_chkpt", {}).get("mini_epoch", -1),
-            "student",
+            model,
             device,
-            with_ddp=False,
-            with_fsdp=False,
-            overrides=target_and_aux_calc_params.get("model_param_overrides", {}),
+            source["run_id"],
+            False,
+            False,
+            source["mini_epoch"],
+            prefixes=CheckpointSources.PART_PREFIXES["encoder"],
+            part="target encoder",
+            cfg_key=cfg_key,
+            strict_missing=True,  # frozen: missing parameters would stay random
         )
         # Free components not needed by DiffusionLatentTargetEncoder (only uses the encoder)
         for attr in (
