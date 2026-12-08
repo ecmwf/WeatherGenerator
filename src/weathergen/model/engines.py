@@ -458,7 +458,7 @@ class QueryAggregationEngine(torch.nn.Module):
 class GlobalAssimilationEngine(torch.nn.Module):
     name: "GlobalAssimilationEngine"
 
-    def __init__(self, cf: Config, num_healpix_cells: int) -> None:
+    def __init__(self, cf: Config, num_healpix_cells: int, *, context_group=None) -> None:
         """
         Initialize the GlobalAssimilationEngine with the configuration.
 
@@ -489,6 +489,7 @@ class GlobalAssimilationEngine(torch.nn.Module):
                         norm_eps=self.cf.norm_eps,
                         attention_dtype=get_dtype(self.cf.attention_dtype),
                         with_2d_rope=self.cf.get("rope_2D", False),
+                        context_group=context_group,
                     )
                 )
             else:
@@ -546,7 +547,15 @@ class IdentityEngine(torch.nn.Module):
 class ForecastingEngine(torch.nn.Module):
     name: "ForecastingEngine"
 
-    def __init__(self, cf: Config, mode_cfg, num_healpix_cells: int, dim_aux: int = None) -> None:
+    def __init__(
+        self,
+        cf: Config,
+        mode_cfg,
+        num_healpix_cells: int,
+        dim_aux: int = None,
+        *,
+        context_group=None,
+    ) -> None:
         """
         Initialize the ForecastingEngine with the configuration.
 
@@ -555,6 +564,7 @@ class ForecastingEngine(torch.nn.Module):
         """
         super(ForecastingEngine, self).__init__()
         self.cf = cf
+        self.context_group = context_group
         self.num_healpix_cells = num_healpix_cells
         self.fe_blocks = torch.nn.ModuleList()
 
@@ -576,6 +586,7 @@ class ForecastingEngine(torch.nn.Module):
                             norm_eps=self.cf.norm_eps,
                             attention_dtype=get_dtype(self.cf.attention_dtype),
                             with_2d_rope=self.cf.get("rope_2D", False),
+                            context_group=context_group,
                         )
                     )
                 else:
@@ -628,7 +639,16 @@ class ForecastingEngine(torch.nn.Module):
             # Impute noise to the latent state
             noise_std = self.cf.get("fe_impute_latent_noise_std", 0.0)
             if noise_std > 0.0:
-                tokens = tokens + torch.randn_like(tokens) * torch.norm(tokens) * noise_std
+                norm = torch.norm(tokens)
+                if self.context_group is not None:
+                    from torch.distributed.nn.functional import all_gather
+
+                    shard_norms = all_gather(
+                        torch.linalg.vector_norm(tokens.float()).reshape(1),
+                        group=self.context_group,
+                    )
+                    norm = torch.linalg.vector_norm(torch.cat(shard_norms))
+                tokens = tokens + torch.randn_like(tokens) * norm * noise_std
 
         aux_info = None
         for _b_idx, block in enumerate(self.fe_blocks):

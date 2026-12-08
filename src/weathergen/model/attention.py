@@ -541,6 +541,7 @@ class MultiSelfAttentionHead(torch.nn.Module):
         norm_eps=1e-5,
         attention_dtype=torch.bfloat16,
         with_2d_rope=False,
+        context_group=None,
     ):
         super(MultiSelfAttentionHead, self).__init__()
 
@@ -581,6 +582,26 @@ class MultiSelfAttentionHead(torch.nn.Module):
         self.lnorm_k = lnorm(self.dim_head_proj, eps=norm_eps)
 
         self.dtype = attention_dtype
+        self.ring_attention = None
+        if context_group is not None:
+            from torch.distributed import get_process_group_ranks
+            from transformer_engine.pytorch import DotProductAttention
+
+            if softcap != 0.0:
+                raise ValueError("Context-parallel attention requires softcap=0.")
+            self.ring_attention = DotProductAttention(
+                num_attention_heads=num_heads,
+                kv_channels=self.dim_head_proj,
+                attention_dropout=dropout_rate,
+                qkv_format="bshd",
+                attn_mask_type="no_mask",
+            )
+            self.ring_attention.set_context_parallel_group(
+                context_group,
+                get_process_group_ranks(context_group),
+                torch.cuda.Stream(),
+                cp_comm_type="p2p",
+            )
         if with_flash:
             self.att = torch.nn.functional.scaled_dot_product_attention
         else:
@@ -604,11 +625,11 @@ class MultiSelfAttentionHead(torch.nn.Module):
                 raise ValueError("coords must be provided when with_2d_rope=True")
             qs, ks = rotary_pos_emb_2d(qs, ks, coords, unsqueeze_dim=2)
 
-        # set dropout rate according to training/eval mode as required by flash_attn
-        dropout_rate = self.dropout_rate if self.training else 0.0
-
-        # ordering of tensors (seq, heads, embed) (which differs from torch's flash attention implt)
-        outs = flash_attn_func(qs, ks, vs, softcap=self.softcap, dropout_p=dropout_rate)
+        if self.ring_attention is None:
+            dropout_rate = self.dropout_rate if self.training else 0.0
+            outs = flash_attn_func(qs, ks, vs, softcap=self.softcap, dropout_p=dropout_rate)
+        else:
+            outs = self.ring_attention(qs, ks, vs).reshape_as(vs)
 
         out = self.proj_out(outs.flatten(-2, -1))
         if self.with_residual:

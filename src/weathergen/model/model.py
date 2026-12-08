@@ -41,6 +41,7 @@ from weathergen.model.engines import (
 )
 from weathergen.model.layers import MLP, NamedLinear
 from weathergen.model.spatial_parallel import (
+    exchange_healpix_neighborhood_shard,
     reassemble_packed_cell_shards,
     select_healpix_neighborhood_shard,
     select_packed_cell_shard,
@@ -393,7 +394,9 @@ class Model(torch.nn.Module):
 
         mode_cfg = cf.training_config
         if cf.fe_num_blocks > 0:
-            self.forecast_engine = ForecastingEngine(cf, mode_cfg, self.num_healpix_cells)
+            self.forecast_engine = ForecastingEngine(
+                cf, mode_cfg, self.num_healpix_cells, context_group=self.encoder.context_group
+            )
         else:
             self.forecast_engine = IdentityEngine()
 
@@ -411,6 +414,9 @@ class Model(torch.nn.Module):
             loss_terms += [
                 v.type for _, v in cf.validation_config.losses.items() if v.get("enabled", True)
             ]
+
+        if self.encoder.use_kv_ring and any(loss.startswith("LossLatent") for loss in loss_terms):
+            raise ValueError("Spatial KV ring attention requires physical prediction losses.")
 
         if "LossPhysical" in loss_terms:
             for i_stream, (stream_name, si) in enumerate(self.streams.items()):
@@ -707,14 +713,15 @@ class Model(torch.nn.Module):
         # Allow for pushforward trick
         p_fwd = self.cf.training_config.get("forecast", {}).get("pushforward", False)
         # roll-out in latent space, iterate and generate output over requested output steps
+        rope_coords = self.encoder.select_rope_coords(model_params.rope_coords)
         for step in batch.get_output_idxs():
             without_grad = p_fwd and self.training and step != max(batch.get_output_idxs())
             if without_grad:
                 # Pushforward mode: advance tokens without grad; no decoding with torch.no_grad():
-                tokens = self.forecast_engine(tokens, step, model_params.rope_coords)
+                tokens = self.forecast_engine(tokens, step, rope_coords)
                 continue
 
-            tokens = self.forecast_engine(tokens, step, model_params.rope_coords)
+            tokens = self.forecast_engine(tokens, step, rope_coords)
             # decoder predictions
             output = self.predict_decoders(model_params, step, tokens, batch, output)
             # latent predictions (raw and with SSL heads)
@@ -781,16 +788,25 @@ class Model(torch.nn.Module):
         # Get the 1-ring neighbourhoods for the HEALPix cells owned by this
         # spatial rank. Each row contains the cell itself plus eight neighbours.
         batch_size = len(batch)
-        s = [batch_size, self.num_healpix_cells, self.cf.ae_local_num_queries, tokens.shape[-1]]
+        cells = (
+            spatial_parallel.local_num_cells if self.encoder.use_kv_ring else self.num_healpix_cells
+        )
+        s = [batch_size, cells, self.cf.ae_local_num_queries, tokens.shape[-1]]
         local_hp_nbours = model_params.hp_nbours[
             spatial_parallel.cell_start : spatial_parallel.cell_end
         ]
-        tokens_nbors = select_healpix_neighborhood_shard(
-            tokens.reshape(s),
-            model_params.hp_nbours,
-            spatial_parallel.cell_start,
-            spatial_parallel.cell_end,
-        )
+        if self.cf.decoder_type != "Linear":
+            if self.encoder.use_kv_ring:
+                tokens_nbors = exchange_healpix_neighborhood_shard(
+                    tokens.reshape(s), model_params.hp_nbours, spatial_parallel
+                )
+            else:
+                tokens_nbors = select_healpix_neighborhood_shard(
+                    tokens.reshape(s),
+                    model_params.hp_nbours,
+                    spatial_parallel.cell_start,
+                    spatial_parallel.cell_end,
+                )
         num_decoder_cells = batch_size * spatial_parallel.local_num_cells
         tokens_nbors_lens = torch.full(
             (num_decoder_cells + 1,),
@@ -863,10 +879,12 @@ class Model(torch.nn.Module):
             if self.cf.decoder_type == "Linear":
                 if self.cf.ae_local_num_queries != 1:
                     raise NotImplementedError("Linear decoder requires ae_local_num_queries == 1")
-                local_tokens = tokens.reshape(s)[
-                    :,
-                    spatial_parallel.cell_start : spatial_parallel.cell_end,
-                ].reshape(-1, s[-1])
+                local_tokens = tokens.reshape(s)
+                if not self.encoder.use_kv_ring:
+                    local_tokens = local_tokens[
+                        :, spatial_parallel.cell_start : spatial_parallel.cell_end
+                    ]
+                local_tokens = local_tokens.reshape(-1, s[-1])
                 pred = self.target_token_engines[stream_name](
                     tc_tokens,
                     local_tokens,

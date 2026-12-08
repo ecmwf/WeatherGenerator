@@ -76,6 +76,8 @@ distributed:
     # Split the model's HEALPix/location dimension across this many consecutive
     # distributed ranks.
     size: 4
+    # Keep HEALPix shards across assimilation, forecast and decoder via TE's KV ring.
+    kv_ring_attention: False
 
 # Use 2D RoPE instead of traditional global positional encoding
 # When True: uses 2D RoPE based on healpix cell coordinates (lat/lon)

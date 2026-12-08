@@ -80,6 +80,51 @@ def select_healpix_neighborhood_shard(
     return tokens[:, local_neighbours].flatten(0, 3)
 
 
+def exchange_healpix_neighborhood_shard(
+    tokens: torch.Tensor,
+    hp_neighbours: torch.Tensor,
+    spatial,
+) -> torch.Tensor:
+    """Fetch only the remote cells needed by this shard's decoder neighbourhoods."""
+    from torch.distributed.nn.functional import all_to_all_single
+
+    cells = spatial.local_num_cells
+    start, end = spatial.cell_start, spatial.cell_end
+    neighbours = hp_neighbours[start:end].to(dtype=torch.long)
+    required = neighbours.flatten().unique(sorted=True)
+    # All ranks have the same fixed neighbourhood table. Derive both sides of
+    # the exchange from it so no separate exchange of HEALPix IDs is needed.
+    sends = []
+    receives = []
+    for rank in range(spatial.size):
+        if rank == spatial.rank:
+            sends.append(required[:0])
+            receives.append(required[:0])
+            continue
+        low, high = rank * cells, (rank + 1) * cells
+        peer_neighbours = hp_neighbours[low:high].flatten().to(dtype=torch.long)
+        sends.append(peer_neighbours[(peer_neighbours >= start) & (peer_neighbours < end)].unique())
+        receives.append(required[(required >= low) & (required < high)])
+
+    by_cell = tokens.transpose(0, 1)
+    send = by_cell.index_select(0, torch.cat(sends) - start).contiguous()
+    receive = by_cell.new_empty((sum(ids.numel() for ids in receives), *by_cell.shape[1:]))
+    receive = all_to_all_single(
+        receive,
+        send,
+        [ids.numel() for ids in receives],
+        [ids.numel() for ids in sends],
+        group=spatial.group,
+    )
+    remote_ids = torch.cat(receives)
+    local_ids = required[(required >= start) & (required < end)]
+    ids = torch.cat((local_ids, remote_ids))
+    order = ids.argsort()
+    available = torch.cat((by_cell.index_select(0, local_ids - start), receive), dim=0)
+    packed = available.index_select(0, order[torch.searchsorted(required, neighbours.flatten())])
+    return packed.transpose(0, 1).flatten(0, 2)
+
+
 def reassemble_packed_cell_shards(
     shards: list[torch.Tensor],
     shard_cell_lens: list[torch.Tensor],

@@ -73,6 +73,19 @@ class EncoderModule(torch.nn.Module):
         assert cf.ae_global_att_dense_rate == 1.0, "Local attention not adapted for register tokens"
         self.num_register_tokens = cf.num_register_tokens
         self.num_class_tokens = cf.num_class_tokens
+        self.use_kv_ring = cf.distributed.spatial_parallel.get("kv_ring_attention", False)
+        if self.use_kv_ring and (
+            self.spatial_parallel.group is None
+            or cf.distributed.data_parallel.with_fsdp
+            or self.num_register_tokens
+            or self.num_class_tokens
+            or cf.ae_aggregation_num_blocks
+            or cf.forecast_att_dense_rate != 1.0
+        ):
+            raise ValueError(
+                "Spatial KV ring attention requires multiple spatial ranks, dense forecast "
+                "attention, and a model without FSDP, auxiliary tokens, or query aggregation."
+            )
 
         # local assimilation engine
         self.ae_local_engine = LocalAssimilationEngine(cf)
@@ -123,7 +136,21 @@ class EncoderModule(torch.nn.Module):
         self.ae_aggregation_engine = QueryAggregationEngine(cf, self.num_healpix_cells)
 
         # global assimilation engine
-        self.ae_global_engine = GlobalAssimilationEngine(cf, self.num_healpix_cells)
+        self.ae_global_engine = GlobalAssimilationEngine(
+            cf, self.num_healpix_cells, context_group=self.context_group
+        )
+
+    @property
+    def context_group(self):
+        return self.spatial_parallel.group if self.use_kv_ring else None
+
+    def select_rope_coords(self, coords):
+        if coords is None or not self.use_kv_ring:
+            return coords
+        queries = self.cf.ae_local_num_queries
+        start = self.spatial_parallel.cell_start * queries
+        end = self.spatial_parallel.cell_end * queries
+        return coords[:, start:end]
 
     def _prepare_local_cell_tokens(
         self,
@@ -200,7 +227,7 @@ class EncoderModule(torch.nn.Module):
         tokens_global = checkpoint(
             self.ae_global_engine,
             tokens_global,
-            coords=model_params.rope_coords,
+            coords=self.select_rope_coords(model_params.rope_coords),
             use_reentrant=False,
         )
 
@@ -389,8 +416,11 @@ class EncoderModule(torch.nn.Module):
         """
 
         batch_num_cells = batch.tokens_lens.shape[-1]
-        tokens_lens_global = self._get_global_tokens_lens(batch.tokens_lens)
-        cell_lens = torch.sum(tokens_lens_global, 2).flatten()
+        if not self.use_kv_ring or (
+            cell_lens_local is None and batch_num_cells != self.spatial_parallel.local_num_cells
+        ):
+            tokens_lens_global = self._get_global_tokens_lens(batch.tokens_lens)
+            cell_lens = torch.sum(tokens_lens_global, 2).flatten()
 
         num_steps_input = batch.get_num_source_steps()
         rs = num_steps_input * len(batch)
@@ -452,6 +482,8 @@ class EncoderModule(torch.nn.Module):
             self.q_cells.shape[-2],
             self.q_cells.shape[-1],
         )
+        if self.use_kv_ring:
+            return tokens_global.flatten(1, 2), posteriors
         if self.spatial_parallel.size > 1:
             tokens_global = torch.cat(
                 all_gather(tokens_global, group=self.spatial_parallel.group),
