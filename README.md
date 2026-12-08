@@ -44,21 +44,21 @@ looked up in `data_paths`, which can contain URLs as well as local directories.
 
 1. Put the checkpoint and the model config of the trained run in
    `<path_shared_working_dir>/models/<run_id>/`, where `path_shared_working_dir` is set in
-   `private_config.yaml`. For run `mz7oyrr5` with the default `private_config.yaml`:
+   your private config. For run `mz7oyrr5`:
     ```
-    shared_working_dir/models/mz7oyrr5/mz7oyrr5_latest.chkpt
-    shared_working_dir/models/mz7oyrr5/model_mz7oyrr5_latest.json
+    <path_shared_working_dir>/models/mz7oyrr5/mz7oyrr5_latest.chkpt
+    <path_shared_working_dir>/models/mz7oyrr5/model_mz7oyrr5_latest.json
     ```
 2. Run inference from the root of the repository, with
    [config/jsc_catalog_data.yml](config/jsc_catalog_data.yml) to read the data from the
    catalog and [config/inference_one_sample.yml](config/inference_one_sample.yml) to forecast
    a single sample:
     ```bash
-    WEATHERGEN_PRIVATE_CONF=$(pwd)/private_config.yaml uv run inference \
+    WEATHERGEN_PRIVATE_CONF=/path/to/private_config.yaml uv run inference \
       --from-run-id mz7oyrr5 \
       --config config/jsc_catalog_data.yml config/inference_one_sample.yml
     ```
-   The forecast is written to `shared_working_dir/results/<new run_id>/`.
+   The forecast is written to `<path_shared_working_dir>/results/<new run_id>/`.
 
 `config/inference_one_sample.yml` runs one sample with a single forecast step (+6h) from
 2023-03-01. Change `test_config` for other dates or more forecast steps. Note that:
