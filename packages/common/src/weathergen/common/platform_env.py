@@ -9,7 +9,7 @@ import importlib.util
 from functools import lru_cache
 from typing import Protocol
 
-from weathergen.common.paths import get_wg_private_path
+from weathergen.common.paths import get_platform_env_script
 
 
 class PlatformEnv(Protocol):
@@ -32,8 +32,12 @@ class PlatformEnv(Protocol):
 def get_platform_env() -> PlatformEnv:
     """
     Loads the platform environment module from the private repository.
+
+    Raises FileNotFoundError if there is none, as in the public setup.
     """
-    env_script_path = get_wg_private_path() / "hpc" / "platform-env.py"
+    env_script_path = get_platform_env_script()
+    if env_script_path is None:
+        raise FileNotFoundError("No HPC platform environment (hpc/platform-env.py) found.")
     spec = importlib.util.spec_from_file_location("platform_env", env_script_path)
     platform_env = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(platform_env)  # type: ignore

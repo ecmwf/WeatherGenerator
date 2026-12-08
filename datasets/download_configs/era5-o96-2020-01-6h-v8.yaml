@@ -1,0 +1,25 @@
+# One month (2020-01) of the public ERA5 O96 anemoi dataset, about 1.1 GB. Build it with
+# the command in INSTALL.md.
+
+description: |
+ ECMWF Anemoi ERA5 O96 dataset, January 2020, 6-hourly.
+
+name: era5-o96-2020-01-6h-v8
+licence: CC-BY-4.0
+attribution: ECMWF
+
+dates:
+  start: "2020-01-01T00:00:00"
+  end: "2020-01-31T18:00:00"
+  frequency: 6h
+
+input:
+  anemoi-dataset:
+    dataset: "https://data.ecmwf.int/anemoi-datasets/era5-o96-1979-2023-6h-v8.zarr"
+
+output:
+  layout: gridded
+  dtype: float32
+
+build:
+  group_by: 10

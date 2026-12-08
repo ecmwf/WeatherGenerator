@@ -23,6 +23,9 @@ More details coming soon. Please open an issue if you are interested in using th
 The model is currently being developed by the WeatherGenerator Consortium. If you want to
 engage, you are encouraged to contact us first by opening an issue on Github.
 
+To install WeatherGenerator and train it on public ERA5 data on your own machine, see
+[INSTALL.md](INSTALL.md#public-weathergenerator-setup).
+
 # Development guidelines
 
 The [main branch](https://github.com/ecmwf/WeatherGenerator/tree/main) is the most stable version. If you are running experiments, you should use this branch.

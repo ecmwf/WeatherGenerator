@@ -5,6 +5,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && cd .. && pwd)"
 PRIVATE_REPO_PATH="${WEATHERGEN_PRIVATE_REPO_PATH:-$SCRIPT_DIR/../WeatherGenerator-private}"
 
 case "$1" in
+  install-uv)
+    (
+      cd "$SCRIPT_DIR" || exit 1
+      version=$(sed -n 's/^required-version *= *"==\([0-9.]*\)".*/\1/p' pyproject.toml)
+      curl -LsSf "https://astral.sh/uv/${version:+$version/}install.sh" | sh
+    )
+    ;;
   sync)
     (
       cd "$SCRIPT_DIR" || exit 1

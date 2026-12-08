@@ -1,15 +1,76 @@
-```
-# Make sure you have a recent version of gcc in your environment
-# Make sure your python includes cpython (if you do not use uv's python)
+# Weather Generator Setup
 
-# install uv 
-# Suggested solution for HPC systems:
-%>curl -LsSf https://astral.sh/uv/install.sh | sh
- 
-# git clone / fork WeatherGenerator repo
-%>cd WeatherGenerator
-%>./scripts/actions.sh sync
- 
- 
-%>uv run train
+For consortium developers: the HPC configuration is in the internal WeatherGenerator-private
+repository, see its `doc/getting-started.md`.
+
+These steps set up WeatherGenerator on your own machine, for example a workstation or a cloud
+machine, and train and run inference on one month of public ERA5 data.
+
+## Requirements
+
+- Linux (x86_64 or aarch64) with an NVIDIA GPU and a driver for CUDA 12.6 or newer. macOS and
+  CPU-only machines are not supported yet, because training needs flash-attn.
+- About 1.1 GB of disk space for the dataset, plus space for models and results.
+
+## Install
+
+Clone the repository, install the uv version that WeatherGenerator requires, and install the
+dependencies:
+
 ```
+git clone https://github.com/ecmwf/WeatherGenerator.git
+cd WeatherGenerator
+./scripts/actions.sh install-uv
+./scripts/actions.sh sync
+```
+
+`install-uv` installs a uv version that matches `required-version` in `pyproject.toml`; uv
+refuses to run the project with a version that does not match. A uv from Homebrew or pip may
+shadow the installed one: make sure `~/.local/bin` comes first in your `PATH`.
+
+Run all following commands from the repository root.
+
+## Private config
+
+Paths that differ per machine are set in a private config. By default, WeatherGenerator uses
+`private_config.yaml` in the repository root:
+
+- `path_shared_working_dir`: models, results and logs are written here
+  (default `shared_working_dir/`).
+- `data_paths`: datasets are read from these directories (default `datasets/`).
+
+Relative paths are relative to the directory of the private config. To use other paths, copy
+the file, edit it, and set the environment variable `WEATHERGEN_PRIVATE_CONF=<file>`, or pass
+`--private-config <file>` to `train` and `inference`. If you change `data_paths`,
+replace `datasets/` in the download command below with one of those directories.
+
+## Download the data
+
+Build one month (January 2020) of the public
+[ERA5 O96 anemoi dataset](https://www.ecmwf.int/en/about/media-centre/aifs-blog/2025/introducing-anemoi-training-ready-version-era5)
+into `datasets/`. This downloads about 1.1 GB.
+
+```
+uvx --python 3.12 --from "anemoi-datasets[create]>=0.5.50,<0.6" --with aiohttp --with requests anemoi-datasets create datasets/download_configs/era5-o96-2020-01-6h-v8.yaml datasets/era5-o96-2020-01-6h-v8.zarr
+```
+
+## Train
+
+`config/config_era5_test.yml` points the default configuration at this dataset:
+
+```
+uv run train --config config/config_era5_test.yml
+```
+
+The run id is printed at the start of training. Checkpoints are written to
+`shared_working_dir/models/<run-id>/`, logs and validation output to
+`shared_working_dir/results/<run-id>/`.
+
+## Inference
+
+```
+uv run inference --from-run-id <run-id>
+```
+
+This uses the latest checkpoint and the validation period of the training run. The output is
+written to `shared_working_dir/results/<new-run-id>/`.

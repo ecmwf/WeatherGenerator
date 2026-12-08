@@ -1,0 +1,11 @@
+# Private config of the public setup: the paths that differ per machine, see INSTALL.md.
+#
+# Keys:
+#   path_shared_working_dir: directory that models, results and logs are written to.
+#   data_paths: directories that datasets (zarr) are read from.
+#
+# Relative paths are relative to the directory of this file. To use another file, pass
+# --private-config <file> or set WEATHERGEN_PRIVATE_CONF=<file>.
+
+path_shared_working_dir: "shared_working_dir"
+data_paths: ["datasets"]

@@ -1,0 +1,13 @@
+# Train on one month of public ERA5, see INSTALL.md:
+#   uv run train --config config/config_era5_test.yml
+# Only the data-dependent settings differ from config/default_config.yml.
+
+streams_directory: "./config/streams/era5_test/"
+
+training_config:
+  start_date: 2020-01-01T00:00
+  end_date: 2020-01-24T00:00
+
+validation_config:
+  start_date: 2020-01-25T00:00
+  end_date: 2020-01-31T00:00

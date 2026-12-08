@@ -15,15 +15,21 @@ _REPO_ROOT = Path(
 ).parent.parent.parent.parent.parent.parent  # TODO use importlib for resources
 
 
-def get_wg_private_path() -> Path:
-    """Returns the root path of the WeatherGenerator private repository."""
-    if "WEATHERGEN_PRIVATE_REPO_PATH" in os.environ:
-        path = Path(os.environ["WEATHERGEN_PRIVATE_REPO_PATH"])
-    else:
-        path = _REPO_ROOT.parent / "WeatherGenerator-private"
+def get_platform_env_script() -> Path | None:
+    """
+    Returns the path of hpc/platform-env.py in the WeatherGenerator private repository.
 
-    path = path.resolve()
-    assert path.is_dir(), (
-        f"WeatherGenerator private repo path does not exist or is not a directory: {path}"
-    )
-    return path
+    The repository is taken from WEATHERGEN_PRIVATE_REPO_PATH if set, and is otherwise expected
+    next to this repository. Without the environment variable, a missing repository is not an
+    error: None is returned, as in the public setup.
+    """
+    if "WEATHERGEN_PRIVATE_REPO_PATH" in os.environ:
+        path = Path(os.environ["WEATHERGEN_PRIVATE_REPO_PATH"]).resolve()
+        if not path.is_dir():
+            msg = f"WEATHERGEN_PRIVATE_REPO_PATH is not a directory: {path}"
+            raise FileNotFoundError(msg)
+    else:
+        path = (_REPO_ROOT.parent / "WeatherGenerator-private").resolve()
+        if not path.is_dir():
+            return None
+    return path / "hpc" / "platform-env.py"
