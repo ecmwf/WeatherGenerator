@@ -408,14 +408,9 @@ class Trainer(TrainerBase):
         device_type = torch.accelerator.current_accelerator()
         self.device = torch.device(f"{device_type}:{cf.local_rank}")
         self.ema_model = None
-        [stream.update({"max_num_targets": -1}) for _, stream in cf.streams.items()]
 
         # create data loader
         # only one needed since we only run the validation code path
-        # Force full maps during inference by disabling target subsampling
-        for stream_info in cf.streams.values():
-            stream_info["max_num_targets"] = -1
-
         self.dataset = MultiStreamDataSampler(
             cf,
             self.test_cfg,
