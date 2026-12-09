@@ -137,7 +137,11 @@ class EncoderModule(torch.nn.Module):
             use_reentrant=False,
         )
 
-        return tokens_global, posteriors
+        # recover batch and input step dimensions
+        num_steps_input = batch.get_num_source_steps()
+        tokens = tokens_global.reshape(len(batch), num_steps_input, *tokens_global.shape[1:])
+
+        return tokens, posteriors
 
     def interpolate_latents(self, tokens: torch.Tensor) -> (torch.Tensor, torch.Tensor):
         """ "
