@@ -37,3 +37,5 @@ Manual cache invalidation is still required for other changes, e.g.:
 
 - Climatology files
 - Underlying Zarr data changes without forecast-step changes
+- Score files written before the sub-step labels of `forecast_step` were fixed (they are
+  recomputed only when the requested labels are missing from the file)
