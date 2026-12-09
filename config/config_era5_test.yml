@@ -1,8 +1,19 @@
-# Train on one month of public ERA5, see INSTALL.md:
+# Train on one month of public ERA5, see INSTALL.md.
+#
 #   uv run train --config config/config_era5_test.yml
-# Only the data-dependent settings differ from config/default_config.yml.
+#
+# Only the data-dependent settings differ from config/default_config.yml, plus:
+#   embed_orientation: not set in default_config.yml, needed by the stream embedding.
+#   train_logging.checkpoint: a mini-epoch has 84 batches here, so the default of 250 would never
+#     write the <run-id>_latest checkpoint that inference --from-run-id loads.
+#   test_config.output.num_samples: forecasts that inference writes to disk.
+
+embed_orientation: "channels"
 
 streams_directory: "./config/streams/era5_test/"
+
+train_logging:
+  checkpoint: 40
 
 training_config:
   start_date: 2020-01-01T00:00
@@ -11,3 +22,7 @@ training_config:
 validation_config:
   start_date: 2020-01-25T00:00
   end_date: 2020-01-31T00:00
+
+test_config:
+  output:
+    num_samples: 4
