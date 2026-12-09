@@ -146,8 +146,8 @@ sub-steps.
 | `maps` | map kind -> formats (`predictions`, `target`, `bias`) | 2D scatter maps. |
 | `histograms` | formats (default `[image]`) | Target vs prediction histograms. |
 | `histograms_per_sample` | formats (default `[image]`) | One histogram per sample. |
-| `histograms_across_samples` | formats (default `[image]`) | One histogram across samples. |
-| `timeseries` | - | Prediction and target timeseries plots. |
+| `histograms_across_samples` | formats (default `[image]`) | One histogram across the `sample` subset of the plotting block (not the scoring samples), per forecast step; its statistics panel is read off the binned counts. Drawn by a chunked run too, from per-sample counts summed over the chunks. |
+| `timeseries` | - | Timeseries of the prediction and the target averaged over each region, one figure per initialisation time of the `sample` subset with every run of the config on it, written under `summary_dir/<run_ids>/timeseries/`. Drawn by a chunked run too. |
 
 ### Regridding
 
