@@ -8,13 +8,23 @@
 # nor does it submit to any jurisdiction.
 
 # Read the datasets over HTTPS from the JSC data catalog,
-# https://esm-data.fz-juelich.de/catalog/gui/v1/stac-browser/, see the README.
+# https://esm-data.fz-juelich.de/catalog/gui/v1/stac-browser/, see INSTALL.md.
+#
+# Keys:
+#   data_paths: the catalog's dataset URL, in which the streams' filenames are looked up.
+#   general.multiprocessing_method: "spawn", because the HTTP sessions of datasets opened in
+#     the main process cannot be used in forked data loader workers. Spawned workers open
+#     their own.
+#   streams.METOP_ABC_IASI.filenames: the Metop-A and Metop-C IASI datasets; Metop-B is not
+#     in the catalog.
 
 data_paths: ["https://esm-data.fz-juelich.de/datasets/v1"]
 
+general:
+  multiprocessing_method: "spawn"
+
 streams:
   METOP_ABC_IASI:
-    # the Metop-B IASI dataset is not available from the catalog
     filenames:
       - observations-ea-ofb-0001-2007-2021-metop-a-iasi-radiances-v1.zarr
       - observations-ea-ofb-0001-2019-2023-metop-c-iasi-radiances-v1.zarr
