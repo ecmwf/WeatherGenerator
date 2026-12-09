@@ -24,7 +24,7 @@ The model is currently being developed by the WeatherGenerator Consortium. If yo
 engage, you are encouraged to contact us first by opening an issue on Github.
 
 To install WeatherGenerator and train it on public ERA5 data on your own machine, see
-[INSTALL.md](INSTALL.md#public-weathergenerator-setup).
+[INSTALL.md](INSTALL.md).
 
 # Development guidelines
 

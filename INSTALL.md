@@ -30,6 +30,14 @@ shadow the installed one: make sure `~/.local/bin` comes first in your `PATH`.
 
 Run all following commands from the repository root.
 
+On macOS, `anemoi-datasets create` may fail with `CERTIFICATE_VERIFY_FAILED` for
+`data.ecmwf.int`, because the system certificate store lacks the HARICA root certificate. Use
+the certifi bundle for the download command below:
+
+```
+export SSL_CERT_FILE=$(uvx --from certifi python -c "import certifi; print(certifi.where())")
+```
+
 ## Private config
 
 Paths that differ per machine are set in a private config. By default, WeatherGenerator uses
@@ -63,8 +71,8 @@ uv run train --config config/config_era5_test.yml
 ```
 
 The run id is printed at the start of training. Checkpoints are written to
-`shared_working_dir/models/<run-id>/`, logs and validation output to
-`shared_working_dir/results/<run-id>/`.
+`shared_working_dir/models/<run-id>/`, logs to `shared_working_dir/logs/<run-id>/` and
+validation output to `shared_working_dir/results/<run-id>/`.
 
 ## Inference
 
@@ -72,5 +80,13 @@ The run id is printed at the start of training. Checkpoints are written to
 uv run inference --from-run-id <run-id>
 ```
 
-This uses the latest checkpoint and the validation period of the training run. The output is
-written to `shared_working_dir/results/<new-run-id>/`.
+This uses the latest checkpoint and the validation period of the training run, and writes
+four forecast samples (`test_config.output.num_samples` in `config/config_era5_test.yml`).
+The output is written to `shared_working_dir/results/<new-run-id>/`.
+
+`config/config_era5_test.yml` saves a `<run-id>_latest` checkpoint every 40 batches. If a run
+has no `_latest` checkpoint, choose one of the per-epoch checkpoints:
+
+```
+uv run inference --from-run-id <run-id> --mini-epoch <n>
+```
