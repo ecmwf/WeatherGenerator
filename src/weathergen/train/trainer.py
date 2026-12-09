@@ -1202,7 +1202,7 @@ class Trainer(TrainerBase):
         if not all_teachers:
             return
 
-        path_run = config.get_path_model(run_id=run_id)
+        path_run = config.get_path_model(self.cf, run_id=run_id)
         mini_epoch_id = f"chkpt{mini_epoch:05d}" if mini_epoch not in (-1, None) else "latest"
         ema_file = path_run / f"{run_id}_{mini_epoch_id}.ema_teacher"
 
@@ -1241,7 +1241,7 @@ class Trainer(TrainerBase):
         Restores AdamW momentum buffers (exp_avg, exp_avg_sq) so that training
         resumes smoothly when chaining jobs via train_continue.
         """
-        path_run = config.get_path_model(run_id=run_id)
+        path_run = config.get_path_model(self.cf, run_id=run_id)
         mini_epoch_id = f"chkpt{mini_epoch:05d}" if mini_epoch not in (-1, None) else "latest"
         optim_file = path_run / f"{run_id}_{mini_epoch_id}.optim"
 
@@ -1352,7 +1352,7 @@ class Trainer(TrainerBase):
         if not self.loss_spike_cfg.enabled:
             return
 
-        self.loss_spike_file = config.get_path_run(self.cf) / self.loss_spike_cfg.file_name
+        self.loss_spike_file = config.get_path_results(self.cf) / self.loss_spike_cfg.file_name
 
     def _serialize_datetimes(self, datetimes) -> list[str]:
         if datetimes is None:

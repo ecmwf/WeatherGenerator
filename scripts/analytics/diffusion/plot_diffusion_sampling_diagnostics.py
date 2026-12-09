@@ -43,7 +43,7 @@ def _resolve_store_path(run_id: str | None, path: str | None, mini_epoch: int | 
         if run_id is None:
             raise ValueError("Either --run-id or --path must be provided.")
         cf = config.load_run_config(run_id=run_id, mini_epoch=mini_epoch, model_path=None)
-        base = config.get_path_run(cf)
+        base = config.get_path_results(cf)
     store_path = base / "analytics" / STORE_NAME / f"{STORE_NAME}.jsonl"
     if not store_path.exists():
         raise FileNotFoundError(

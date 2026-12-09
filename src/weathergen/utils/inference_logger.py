@@ -33,7 +33,7 @@ import torch
 import zarr
 from zarr.storage import ZipStore
 
-from weathergen.common.config import Config, get_path_run
+from weathergen.common.config import Config, get_path_results
 from weathergen.utils.distributed import is_root
 from weathergen.utils.utils import is_stream_reconstructed
 
@@ -67,7 +67,7 @@ class AnalyticsOutputWriter(abc.ABC):
         self.cf = cf
         self.name = name
         self.enabled = enabled
-        self.root: pathlib.Path = get_path_run(cf) / "analytics" / name
+        self.root: pathlib.Path = get_path_results(cf) / "analytics" / name
 
     def write(self, payload: typing.Any) -> None:
         """Persist ``payload`` to disk. No-op when disabled or not on rank 0."""
@@ -244,7 +244,7 @@ def write_diffusion_steps_output(
 
 def get_diffusion_steps_dir(cf) -> pathlib.Path:
     """Directory holding the diffusion-steps analytics output (mirrors get_path_results)."""
-    return get_path_run(cf) / "analytics" / "diffusion_steps"
+    return get_path_results(cf) / "analytics" / "diffusion_steps"
 
 
 # Dedicated inference writers invoked alongside write_output, each gated by its own dotted

@@ -154,11 +154,7 @@ class TrainLogger:
             )
         run_id = cf.general.run_id
 
-<<<<<<< HEAD
-        result_dir_base = config.get_path_run(cf)
-=======
         result_dir_base = config.get_path_results(cf)
->>>>>>> origin/develop
 
         # define cols for training
         cols1 = [_weathergen_timestamp, "num_samples", "loss_avg_mean", "learning_rate"]
@@ -173,7 +169,6 @@ class TrainLogger:
         metrics_val = read_metrics(cf, run_id, "val", cols2, cols2_patterns, result_dir_base)
 
         return Metrics(run_id, "train", metrics_train, metrics_val, None)
-<<<<<<< HEAD
 
 
 class ScalarMetricsJSONLWriter(AnalyticsOutputWriter):
@@ -206,8 +201,6 @@ class ScalarMetricsJSONLWriter(AnalyticsOutputWriter):
     def _write(self, payload: tuple[str, Mapping[str, float]]) -> None:
         stage, metrics = payload
         self._log_fn(stage, metrics)
-=======
->>>>>>> origin/develop
 
 
 def read_metrics(
