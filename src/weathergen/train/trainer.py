@@ -34,6 +34,7 @@ from weathergen.model.model_interface import (
 )
 from weathergen.model.utils import apply_fct_to_blocks, set_to_eval
 from weathergen.train.collapse_monitor import CollapseMonitor
+from weathergen.train.grad_noise import LocalGradNormProbe, global_sq_2d
 from weathergen.train.loss_calculator import LossCalculator
 from weathergen.train.lr_scheduler import LearningRateScheduler
 from weathergen.train.optimizer import build_optimizer
@@ -122,6 +123,7 @@ class Trainer(TrainerBase):
         self.ema_model = None
         self.grad_scaler: torch.amp.GradScaler | None = None
         self.last_grad_norm = None
+        self.grad_noise_probe: LocalGradNormProbe | None = None
         self.loss_calculator: LossCalculator | None = None
         self.loss_calculator_val: LossCalculator | None = None
         self.lr_schedulers: list[LearningRateScheduler] | None = None
@@ -224,6 +226,7 @@ class Trainer(TrainerBase):
         cf.world_size_original = self.world_size_original
 
         self.log_grad_norms = cf.train_logging.get("log_grad_norms", False)
+        self.log_grad_noise = cf.train_logging.get("log_grad_noise", False)
 
         # create output directory
         if is_root():
@@ -532,6 +535,10 @@ class Trainer(TrainerBase):
             if not cf.with_ddp:
                 self.model.print_num_parameters()
 
+        if self.log_grad_noise:
+            # DDP comm hooks must be registered before the first forward
+            self.grad_noise_probe = LocalGradNormProbe(self.model, self.device)
+
         kappa = self.get_batch_size_total(self.batch_size_per_gpu)
         shared_lr_cfg = self.training_cfg.learning_rate_scheduling
 
@@ -726,11 +733,27 @@ class Trainer(TrainerBase):
             for optimizer in self.optimizers:
                 optimizer.zero_grad()
 
+            log_grad_noise_step = (
+                self.grad_noise_probe is not None and bidx % self.train_logging.metrics == 0
+            )
+            if log_grad_noise_step:
+                self.grad_noise_probe.arm()
+                grad_scale = self.grad_scaler.get_scale() if self.grad_scaler else 1.0
+
             self.grad_scaler.scale(loss).backward()
 
             # gradient clipping
             for optimizer in self.optimizers:
                 self.grad_scaler.unscale_(optimizer)
+
+            if log_grad_noise_step:
+                # before clipping: clip_grad_norm_ rescales the grads in place
+                grad_noise = self.grad_noise_probe.collect(grad_scale)
+                sq_2d = global_sq_2d(self.model)
+                if grad_noise is not None:
+                    grad_noise["global_sq.2d"] = (
+                        self._get_tensor_item(sq_2d) if sq_2d is not None else float("nan")
+                    )
 
             total_norm = torch.nn.utils.clip_grad_norm_(
                 self.model.parameters(), max_norm=self.training_cfg.optimizer.grad_clip
@@ -742,6 +765,9 @@ class Trainer(TrainerBase):
                     self.last_grad_norm = self._get_tensor_item(total_norm)
                 if bidx % self.train_logging.metrics == 0:
                     self._log_instant_grad_norms(TRAIN)
+
+            if log_grad_noise_step and grad_noise is not None:
+                self._log_grad_noise(grad_noise, self._get_tensor_item(total_norm))
 
             # optimizer step
             for optimizer in self.optimizers:
@@ -1422,6 +1448,24 @@ class Trainer(TrainerBase):
 
         if is_root():
             self.train_logger.log_metrics(stage, grad_norms)
+
+    def _log_grad_noise(self, grad_noise: dict[str, float], total_norm: float):
+        """
+        Log local (per-rank, rank-averaged) and global squared grad norms plus the two batch
+        sizes, from which the gradient noise scale B_noise ~ critical batch size is computed
+        offline (see train/grad_noise.py). Norms are pre-clipping and unscaled.
+        """
+        grad_noise["global_sq.all"] = total_norm**2
+        grad_noise["b_small"] = self.batch_size_per_gpu
+        # current world size (world_size_original only defines the sample count of resumed runs)
+        grad_noise["b_big"] = self.batch_size_per_gpu * self.cf.world_size
+        grad_noise = {"grad_noise." + k: v for k, v in grad_noise.items()}
+        # same x axis as the train/val loss rows
+        grad_noise["num_samples"] = self.cf.general.istep * self.get_batch_size_total(
+            self.batch_size_per_gpu
+        )
+        if is_root():
+            self.train_logger.log_metrics(TRAIN, grad_noise)
 
     def _log_terminal(self, bidx: int, mini_epoch: int, stage: Stage, stage_suffix: str = ""):
         print_freq = self.train_logging.terminal

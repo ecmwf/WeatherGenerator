@@ -130,6 +130,9 @@ train_logging:
   metrics: 20
   checkpoint: 250
   log_grad_norms: False
+  # per-rank vs global grad norms for the gradient noise scale (critical batch size),
+  # logged every `metrics` steps; see weathergen/train/grad_noise.py
+  log_grad_noise: False
 
   # Detect anomalous training losses and optionally skip those batches.
   loss_spike_detection:
