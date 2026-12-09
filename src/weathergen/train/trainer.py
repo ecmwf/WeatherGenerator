@@ -31,7 +31,6 @@ from weathergen.model.ema import EMAModel
 from weathergen.model.model_interface import (
     init_model_and_shard,
 )
-from weathergen.model.model_output import ModelOutput
 from weathergen.model.utils import apply_fct_to_blocks, set_to_eval
 from weathergen.train.collapse_monitor import CollapseMonitor
 from weathergen.train.loss_calculator import LossCalculator
@@ -293,55 +292,6 @@ class Trainer(TrainerBase):
         mini_epoch,
         bidx,
         targets_and_auxs,
-<<<<<<< HEAD
-        is_diffusion: bool = False,
-    ) -> ModelOutput:
-        """Run the rollout in chunks and assemble the predictions for the whole batch."""
-        forecast_cfg = mode_cfg.get("forecast", {})
-
-        output_idxs = batch.get_output_idxs()
-        # Diffusion consumes the output's fstep dimension for the ODE denoising trajectory,
-        # which neither the reassembly below nor a per-chunk write can handle. Roll out in a
-        # single chunk and let validate() write the output as it did before chunking.
-        chunk_size = (
-            len(output_idxs) if is_diffusion else forecast_cfg.get("chunk_size", len(output_idxs))
-        )
-        chunks = self._get_forecast_step_chunks(output_idxs, chunk_size)
-
-        num_samples_write = mode_cfg.get("output", {}).get("num_samples", 0) * batch_size
-        # This assumes that you only have a physical loss, else this breaks
-        compute_full_loss = mode_cfg.get("compute_full_validation_loss", True)
-        should_write_output = not is_diffusion and bidx < num_samples_write
-        if should_write_output:
-            denormalize_data_fct = (
-                (lambda x0, x1: x1)
-                if mode_cfg.get("output", {}).get("normalized_samples", False)
-                else self.dataset_val.denormalize_target_channels
-            )
-            if not targets_and_auxs:
-                raise ValueError(
-                    "Writing validation output requires targets. "
-                    "Configure validation losses or set output.num_samples=0."
-                )
-
-        physical_loss_names = [
-            name for name, loss_cfg in mode_cfg.losses.items() if loss_cfg.type == "LossPhysical"
-        ]
-        assert len(physical_loss_names) == 1 or chunk_size == len(output_idxs), (
-            "Chunked non-full validation requires one LossPhysical term."
-        )
-
-        physical, latent = [], []
-        forecast_chunk = batch.get_source_samples()
-
-        if not compute_full_loss:
-            target_aux_chunk = copy.deepcopy(targets_and_auxs[physical_loss_names[0]])
-
-        for chunk_idx, chunk in enumerate(chunks):
-            if not compute_full_loss:
-                batch.to_device_for_output_chunk(self.device, chunk)
-
-=======
         denormalize_data_fct,
     ):
         """
@@ -368,7 +318,6 @@ class Trainer(TrainerBase):
             batch.to_device_output_chunk(chunk)
 
             # model forward
->>>>>>> origin/develop
             if self.ema_model is None:
                 forecast_chunk = self.model(
                     self.model_params,
@@ -381,24 +330,10 @@ class Trainer(TrainerBase):
                     forecast_chunk,
                     chunk,
                 )
-<<<<<<< HEAD
-
-            if should_write_output:
-                if not compute_full_loss:
-                    target_aux = targets_and_auxs[physical_loss_names[0]]
-                    target_aux_chunk.physical = [None for _ in range(chunk[0])] + [
-                        target_aux.physical[step] for step in chunk
-                    ]
-                    target_aux_chunk.output_idxs = chunk
-                    target_output = {physical_loss_names[0]: target_aux_chunk}
-                else:
-                    target_output = targets_and_auxs
-=======
             logger.info(f"Chunked inference: processed chunk: {chunk}")
 
             if bidx < num_samples_write:
                 # write output incrementally
->>>>>>> origin/develop
                 write_output(
                     self.cf,
                     mode_cfg,
@@ -408,42 +343,6 @@ class Trainer(TrainerBase):
                     denormalize_data_fct,
                     batch,
                     forecast_chunk,
-<<<<<<< HEAD
-                    target_output,
-                )
-
-            if compute_full_loss:
-                physical += forecast_chunk.physical
-                latent += forecast_chunk.latent
-            elif chunk_idx == len(chunks) - 1:
-                physical = forecast_chunk.physical
-                latent = forecast_chunk.latent
-            else:
-                forecast_chunk.physical.clear()
-                forecast_chunk.latent = [forecast_chunk.latent[-1]]
-
-            if not compute_full_loss:
-                batch.clear_output_chunk_coordinates(chunk)
-
-        if is_diffusion:
-            # single chunk; its fstep dimension is the trajectory, not forecast steps
-            return forecast_chunk, targets_and_auxs
-
-        # Data for validation purposes => accumulates in memory!?
-        preds = ModelOutput(chunk, output_idxs[0], batch.get_source_samples())
-        assert len(physical) == len(preds.physical), (
-            f"Chunks cover {len(physical)} forecast steps, expected {len(preds.physical)}."
-        )
-        preds.physical = physical
-        preds.latent = latent
-
-        if not compute_full_loss:
-            # this modifies targets_and_auxs in place
-            target_aux_chunk.physical = [target_aux.physical[step] for step in chunk]
-            targets_and_auxs[physical_loss_names[0]] = target_aux_chunk
-
-        return preds, targets_and_auxs
-=======
                     targets_and_auxs,
                     True,
                 )
@@ -452,7 +351,6 @@ class Trainer(TrainerBase):
             forecast_chunk.latent = [forecast_chunk.latent[-1]]
             # clear chunk from device
             batch.del_output_chunk_coordinates(chunk)
->>>>>>> origin/develop
 
     def inference(self, cf, devices, run_id_contd, mini_epoch_contd):
         # general initalization
@@ -881,11 +779,10 @@ class Trainer(TrainerBase):
         cf = self.cf
         self.model.eval()
 
-<<<<<<< HEAD
         is_diffusion = cf.get("diffusion", {}).get("enabled", False)
+        # chunked inference (develop #3093); diffusion always runs as a single full rollout
+        chunked = mode_cfg.forecast.get("chunk_size") is not None and not is_diffusion
 
-        dataset_val_iter = iter(self.data_loader_validation)
-=======
         dataset_val_iter = iter(self.data_loader_validation)
         # denormalization function for data
         denormalize_data_fct = (
@@ -893,7 +790,6 @@ class Trainer(TrainerBase):
             if mode_cfg.get("output", {}).get("normalized_samples", False)
             else self.dataset_val.denormalize_target_channels
         )
->>>>>>> origin/develop
 
         with torch.no_grad():
             # print progress bar but only in interactive mode, i.e. when without ddp
@@ -904,20 +800,9 @@ class Trainer(TrainerBase):
                 position=0,
             ) as pbar:
                 for bidx, batch in enumerate(dataset_val_iter):
-<<<<<<< HEAD
-                    compute_full_loss = mode_cfg.get("compute_full_validation_loss", True)
-                    if compute_full_loss or is_diffusion:
-                        batch.to_device(self.device)
-                    else:
-                        output_idxs = batch.get_output_idxs()
-                        chunk_size = mode_cfg.forecast.get("chunk_size", len(output_idxs))
-                        chunks = self._get_forecast_step_chunks(output_idxs, chunk_size)
-                        batch.to_device_for_chunked_inference(self.device, chunks[-1])
-=======
                     # in chunked inference the data is pushed to the device also in chunks
-                    if mode_cfg.forecast.get("chunk_size") is None:
+                    if not chunked:
                         batch.to_device(self.device)
->>>>>>> origin/develop
 
                     # evaluate model
                     with torch.autocast(
@@ -938,38 +823,8 @@ class Trainer(TrainerBase):
                                 self.model,
                             )
 
-<<<<<<< HEAD
-                        preds, targets_and_auxs = self._process_validation_chunks(
-                            batch,
-                            mode_cfg,
-                            batch_size,
-                            mini_epoch,
-                            bidx,
-                            targets_and_auxs,
-                            is_diffusion,
-                        )
-                        # The diffusion target_aux calculator needs a single latent target
-                        # slot regardless of the number of real forecast steps; replicate it
-                        # to keep the downstream loss calculator and validation IO aligned.
-                        if is_diffusion:
-                            _expand_targets_to_match_preds(preds, targets_and_auxs)
-
-                        # Write output for diffusion — _process_validation_chunks
-                        # skips writing when is_diffusion=True because chunked IO
-                        # is incompatible with the ODE trajectory fstep layout.
-                        # Do it here instead, mirroring the non-diffusion path.
-                        num_samples_write = (
-                            mode_cfg.get("output", {}).get("num_samples", 0) * batch_size
-                        )
-                        if is_diffusion and bidx < num_samples_write:
-                            denormalize_data_fct = (
-                                (lambda x0, x1: x1)
-                                if mode_cfg.get("output", {}).get("normalized_samples", False)
-                                else self.dataset_val.denormalize_target_channels
-                            )
-=======
                         # standard validation/inference
-                        if mode_cfg.forecast.get("chunk_size") is None:
+                        if not chunked:
                             if self.ema_model is None:
                                 preds = self.model(
                                     self.model_params,
@@ -982,6 +837,8 @@ class Trainer(TrainerBase):
                                     batch.get_source_samples(),
                                     batch.get_output_idxs(),
                                 )
+                            if is_diffusion:
+                                _expand_targets_to_match_preds(preds, targets_and_auxs)
 
                         # chunked model evaluation across forceast steps (for inference)
                         else:
@@ -997,7 +854,7 @@ class Trainer(TrainerBase):
 
                     # compute validation loss and write output if not in chunked inference mode
                     # where no loss is computed and writing is done per chunk
-                    if mode_cfg.forecast.get("chunk_size") is None:
+                    if not chunked:
                         # compute validation loss
                         _ = self.loss_calculator_val.compute_loss(
                             preds=preds,
@@ -1010,7 +867,6 @@ class Trainer(TrainerBase):
                             mode_cfg.get("output", {}).get("num_samples", 0) * batch_size
                         )
                         if bidx < num_samples_write:
->>>>>>> origin/develop
                             write_output(
                                 self.cf,
                                 mode_cfg,
@@ -1021,7 +877,7 @@ class Trainer(TrainerBase):
                                 batch,
                                 preds,
                                 targets_and_auxs,
-<<<<<<< HEAD
+                                chunked
                             )
                             # Dedicated inference writers (see EXTRA_INFERENCE_WRITERS)
                             if self.cf.stage == "inference":
@@ -1039,23 +895,12 @@ class Trainer(TrainerBase):
                                             targets_and_auxs,
                                         )
 
-                    _ = self.loss_calculator_val.compute_loss(
-                        preds=preds,
-                        targets_and_aux=targets_and_auxs,
-                        metadata=extract_batch_metadata(batch),
-                    )
                     pbar.update(batch_size * self.cf.world_size)
-=======
-                                mode_cfg.forecast.get("chunk_size") is not None,
-                            )
-
-                    pbar.update(batch_size)
->>>>>>> origin/develop
 
                     if (bidx * batch_size) > mode_cfg.samples_per_mini_epoch:
                         break
 
-                if mode_cfg.forecast.get("chunk_size") is None:
+                if not chunked:
                     self._log_terminal(0, mini_epoch, VAL)
                     self._log(VAL)
 

@@ -178,15 +178,10 @@ class StreamData:
 
         return self
 
-<<<<<<< HEAD
-    def clear_target_coordinates(self, target_steps: list[int]) -> None:
-        """Release decoder coordinates for forecast steps that have been processed."""
-=======
     def del_target_coordinates(self, target_steps: list[int]) -> None:
         """
         Delete decoder coordinates for the specified target steps
         """
->>>>>>> origin/develop
         for step in target_steps:
             self.target_coords[step] = torch.empty(0)
             self.target_coords_lens[step] = torch.empty(0, dtype=torch.int32)
@@ -358,55 +353,8 @@ class StreamData:
         None
         """
 
-<<<<<<< HEAD
-        if stage == TRAIN:
-            del idxs_inv
-            idxs_inv = None
-
-        self.target_tokens[fstep] = targets
         self.target_times_raw[fstep] = times_raw
         self.target_coords_raw[fstep] = target_coords_raw
-        self.idxs_inv[fstep] = idxs_inv
-
-        self.target_is_spoof[fstep] = is_spoof
-
-    def add_target_coords(
-        self,
-        stage: Stage,
-        fstep: int,
-        target_coords: torch.Tensor,
-        target_coords_per_cell: torch.Tensor,
-        is_spoof: bool,
-    ) -> None:
-        """
-        Add data for target for one input.
-
-        Parameters
-        ----------
-        fstep : int
-            forecast step
-        targets : torch.tensor( number of healpix cells )
-            [ torch.tensor( num tokens, channels) ]
-              Target data for loss computation
-        targets_lens : torch.tensor( number of healpix cells)
-            length of targets per cell
-        target_coords : list( number of healpix cells)
-            [ torch.tensor( points per cell, 105) ]
-              target coordinates
-        target_times : list( number of healpix cells)
-            [ torch.tensor( points per cell) ]
-              absolute target times
-        idxs_inv:
-            Indices to reorder targets back to order in input
-
-        Returns
-        -------
-        None
-        """
-=======
-        self.target_times_raw[fstep] = times_raw
-        self.target_coords_raw[fstep] = target_coords_raw
->>>>>>> origin/develop
 
         self.target_coords[fstep] = target_coords
         self.target_coords_lens[fstep] = target_coords_per_cell

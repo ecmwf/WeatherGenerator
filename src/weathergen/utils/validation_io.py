@@ -17,23 +17,16 @@ import weathergen.common.config as config
 import weathergen.common.io as io
 from weathergen.common.io import TimeRange, zarrio_writer
 from weathergen.datasets.data_reader_base import TimeWindowHandler
-<<<<<<< HEAD
 from weathergen.model.engines import LatentState
-=======
->>>>>>> origin/develop
 from weathergen.utils.utils import is_stream_reconstructed
 
 _logger = logging.getLogger(__name__)
 
 
 def _empty_step(n_samples: int, n_ens: int, n_channels: int):
-<<<<<<< HEAD
-    """Zero-sized target/prediction entries for a step that carries no data."""
-=======
     """
     Zero-sized target/prediction entries for a step that carries no data.
     """
->>>>>>> origin/develop
     return (
         [np.zeros((n_ens, 0, n_channels), dtype=np.float32) for _ in range(n_samples)],
         [np.zeros((0, n_channels), dtype=np.float32) for _ in range(n_samples)],
@@ -42,8 +35,6 @@ def _empty_step(n_samples: int, n_ens: int, n_channels: int):
     )
 
 
-<<<<<<< HEAD
-=======
 def _extract_one_tstep(
     forecast_offset: int,
     t_idx: int,
@@ -120,7 +111,6 @@ def _extract_one_tstep(
     return preds_s, targets_s, t_coords_s, t_times_s
 
 
->>>>>>> origin/develop
 def write_output(
     cf,
     val_cfg,
@@ -131,11 +121,8 @@ def write_output(
     batch,
     model_output,
     target_aux_out,
-<<<<<<< HEAD
-    store_path: "pathlib.Path | None" = None,
-=======
     chunked_inference,
->>>>>>> origin/develop
+    store_path: "pathlib.Path | None" = None,
 ):
     """
     Interface for writing model output
@@ -152,25 +139,6 @@ def write_output(
 
     # collect all target / prediction-related information
     preds_all, targets_all, targets_coords_all, targets_times_all = [], [], [], []
-<<<<<<< HEAD
-
-    # _get_output_length clamps to at least one output step, so this always holds
-    assert len(batch.get_output_idxs()) > 0, "Batch carries no output steps."
-    forecast_offset = batch.get_output_idxs()[0]
-
-    # The chunk's ModelOutput includes a leading padding range [0..forecast_offset) so
-    # that slot indices equal global forecast step numbers.  When writing to zarr we must
-    # only emit the steps that this chunk actually computed, i.e. steps >= the chunk's own
-    # forecast_offset (stored on the ModelOutput), not the batch's global offset.
-    chunk_forecast_offset = model_output.forecast_offset
-    timestep_idxs = [s for s in model_output.forecast_steps if s >= chunk_forecast_offset]
-
-    n_samples = len(batch.get_source_samples().get_samples())
-
-    targets_lens = []
-
-    for t_idx in timestep_idxs:
-=======
     targets_lens = []
 
     # _get_output_length clamps to at least one output step, so this always holds
@@ -187,74 +155,11 @@ def write_output(
 
     # process all time steps in current chunk
     for t_idx in timestep_idxs_chunk:
->>>>>>> origin/develop
         preds_all += [[]]
         targets_all += [[]]
         targets_coords_all += [[]]
         targets_times_all += [[]]
         targets_lens += [[]]
-<<<<<<< HEAD
-        for sname in cf.streams.keys():
-            chunk_idx = model_output.chunk_idx(t_idx)
-            assert model_output.forecast_steps[chunk_idx] == t_idx, (
-                f"Prediction at index {chunk_idx} is valid for forecast step "
-                f"{model_output.forecast_steps[chunk_idx]}, but the target is valid for {t_idx}."
-            )
-
-            n_channels = len(cf.streams[sname].val_target_channels)
-
-            # handle spoof data: do not write since it might corrupt validation (spoofing invisible
-            # there)
-
-            # Streams that are not physically reconstructed (forcing, or reconstruct: false
-            # JEPA-only targets) have no physical decoder, so there are no predictions to
-            # write. They may still carry non-empty targets (used by the teacher), so emit
-            # empty per-stream slots to keep the per-stream array alignment used downstream.
-            not_reconstructed = not is_stream_reconstructed(cf.streams[sname])
-
-            # leading empty steps of the first chunk carry a source but no target/prediction
-            if t_idx < forecast_offset:
-                preds_s, targets_s, t_coords_s, t_times_s = _empty_step(n_samples, 1, n_channels)
-
-            elif not_reconstructed or target_aux_out.physical[t_idx][sname]["is_spoof"][0]:
-                preds = model_output.get_physical_prediction(chunk_idx, sname)
-                n_ens = preds[0].shape[0] if preds is not None and len(preds) > 0 else 1
-                preds_s, targets_s, t_coords_s, t_times_s = _empty_step(
-                    n_samples, n_ens, n_channels
-                )
-
-            else:
-                preds = model_output.get_physical_prediction(chunk_idx, sname)
-                targets = target_aux_out.physical[t_idx][sname]["target"]
-
-                preds_s, targets_s, t_coords_s, t_times_s = [], [], [], []
-
-                # handle forcing streams or if sample is empty
-                if preds is None:
-                    # preds are empty so create copy of target and add ensemble dimension
-                    assert targets[0].shape[0] == 0, "Empty preds but non-empty targets."
-                    preds = [target.clone().unsqueeze(0) for target in targets]
-
-                for i_batch, (pred, target) in enumerate(zip(preds, targets, strict=True)):
-                    target_data = target_aux_out.physical[t_idx][sname]
-                    t_coords = target_data["target_coords"][i_batch]
-                    t_times = target_data["target_times"][i_batch]
-
-                    idxs_inv = target_aux_out.physical[t_idx][sname]["idxs_inv"][i_batch]
-                    if idxs_inv is not None:
-                        pred = pred[:, idxs_inv]
-                        target = target[idxs_inv]
-                        t_coords = t_coords[idxs_inv]
-                        t_times = t_times[idxs_inv]
-
-                    # denormalize data if requested and map to storage format
-                    preds_s += [dn_data(sname, pred.to(fp32)).detach().cpu().numpy()]
-                    targets_s += [dn_data(sname, target.to(fp32)).detach().cpu().numpy()]
-
-                    # extract original target coords and times from target data
-                    t_coords_s += [t_coords.cpu().numpy()]
-                    t_times_s += [t_times.astype("datetime64[ns]")]
-=======
 
         for sname in cf.streams.keys():
             chunk_idx = model_output.chunk_idx(t_idx)
@@ -276,7 +181,6 @@ def write_output(
                 dn_data,
                 chunked_inference,
             )
->>>>>>> origin/develop
 
             targets_lens[-1] += [[]]
             targets_lens[-1][-1] += [t.shape[1] for t in preds_s]
@@ -344,7 +248,9 @@ def write_output(
     source_windows = (twh.window(idx) for idx in sample_idxs)
     source_intervals = [TimeRange(window.start, window.end) for window in source_windows]
 
-    latents_all = get_latent_output(batch, model_output) if write_latents else None
+    latents_all = (
+        get_latent_output(batch, model_output, timestep_idxs_chunk) if write_latents else None
+    )
 
     data = io.OutputBatchData(
         sources,
@@ -358,36 +264,29 @@ def write_output(
         target_channels,
         source_channels,
         geoinfo_channels,
-<<<<<<< HEAD
-        latents=latents_all,
         sample_start=sample_start,
         forecast_offset=forecast_offset,
-        forecast_steps=timestep_idxs,
+        forecast_steps_override=timestep_idxs_chunk,
+        latents=latents_all,
     )
 
     store_path = store_path if store_path is not None else config.get_path_results(cf, mini_epoch)
 
-    with zarrio_writer(store_path) as zio:
-=======
-        sample_start,
-        forecast_offset,
-        forecast_steps_override=timestep_idxs_chunk,
-    )
-    with zarrio_writer(config.get_path_results(cf, mini_epoch), val_cfg.get("output", {})) as zio:
->>>>>>> origin/develop
+    with zarrio_writer(store_path, val_cfg.get("output", {})) as zio:
         for subset in data.items():
             zio.write_zarr(subset)
 
 
-def get_latent_output(batch, model_output):
+def get_latent_output(batch, model_output, timestep_idxs):
     """
     Interface for getting latent states
+
+    timestep_idxs are the global forecast steps computed by this chunk (the same list passed as
+    forecast_steps_override to OutputBatchData); latents are read via model_output.chunk_idx().
     """
 
     # collect latent outputs per forecast step and per sample
     fp32 = torch.float32
-
-    timestep_idxs = [0] if len(batch.get_output_idxs()) == 0 else batch.get_output_idxs()
 
     sample_idxs = [
         list(sample.streams_data.values())[0].sample_idx
@@ -397,7 +296,7 @@ def get_latent_output(batch, model_output):
     latents_all: list[list[dict]] = []
     for t_idx in timestep_idxs:
         latents_all.append([])
-        latent_pred = model_output.get_latent_prediction(t_idx)
+        latent_pred = model_output.get_latent_prediction(model_output.chunk_idx(t_idx))
         n_samples = len(sample_idxs)
         for i_sample in range(n_samples):
             per_sample: dict = {}

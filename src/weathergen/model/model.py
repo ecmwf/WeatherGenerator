@@ -22,11 +22,7 @@ import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
 
 from weathergen.common.config import Config
-<<<<<<< HEAD
-from weathergen.datasets.batch import BatchSamples
-=======
 from weathergen.datasets.batch import BatchSamples, ModelBatch
->>>>>>> origin/develop
 from weathergen.datasets.utils import healpix_verts_rots, r3tos2
 from weathergen.model.diffusion import (
     DiffusionForecastEngine,
@@ -47,86 +43,14 @@ from weathergen.model.engines import (
     TargetPredictionEngineClassic,
 )
 from weathergen.model.layers import MLP, NamedLinear
-<<<<<<< HEAD
 from weathergen.model.model_output import ModelOutput
-=======
 from weathergen.model.norms import AdaLayerNorm
->>>>>>> origin/develop
 from weathergen.model.utils import get_num_parameters
 from weathergen.utils.distributed import is_root
 from weathergen.utils.utils import get_dtype, is_stream_reconstructed
 
 logger = logging.getLogger(__name__)
 
-<<<<<<< HEAD
-=======
-type StreamName = str
-
-
-class ModelOutput:
-    """
-    Representation of model output
-    """
-
-    physical: list[dict[StreamName, torch.Tensor]]
-    latent: list[dict[str, torch.Tensor | LatentState]]
-    latent_deep: list[dict[str, list[torch.Tensor]]] | None
-
-    def __init__(
-        self,
-        forecast_steps: list[int],
-        forecast_offset: int,
-        source_samples: BatchSamples,
-    ) -> None:
-        self.forecast_offset = forecast_offset
-        # the first chunk keeps its leading forecast_offset steps as empty slots, so that
-        # concatenating the chunks of a rollout stays indexed by global forecast step
-        base = 0 if forecast_steps[0] == forecast_offset else forecast_steps[0]
-        self.forecast_steps = list(range(base, forecast_steps[-1] + 1))
-
-        self.physical: list[dict[StreamName, torch.Tensor]] = [{} for _ in self.forecast_steps]
-        self.latent: list[dict[str, torch.Tensor | LatentState]] = [{} for _ in self.forecast_steps]
-        self.batch_samples = source_samples
-        self.latent_deep = None
-
-    def chunk_idx(self, fstep: int) -> int:
-        """Index of forecast step fstep into chunk-local data, e.g. predictions."""
-        return fstep - self.forecast_steps[0]
-
-    def fstep_idx(self, fstep: int) -> int:
-        """Index of forecast step fstep into batch-global data, e.g. target coordinates."""
-        return fstep
-
-    def add_physical_prediction(
-        self, fstep: int, stream_name: StreamName, pred: torch.Tensor
-    ) -> None:
-        self.physical[fstep][stream_name] = pred
-
-    def add_latent(self, fstep: int, latent_name: str, pred: torch.Tensor) -> None:
-        self.latent[fstep][latent_name] = pred
-
-    def add_deep_latent_prediction(
-        self, fstep: int, name: str, level_preds: list[torch.Tensor]
-    ) -> None:
-        if self.latent_deep is None:
-            self.latent_deep = [{} for _ in range(len(self.physical))]
-        self.latent_deep[fstep][name] = level_preds
-
-    def get_physical_prediction(
-        self, fstep: int, stream_name: StreamName | None = None, sample_idx: int | None = None
-    ):
-        pred = self.physical[fstep]
-        if stream_name is not None:
-            pred = pred.get(stream_name, None)
-            if sample_idx is not None:
-                assert sample_idx < len(pred), "Invalid sample index."
-                pred = pred[sample_idx]
-        return pred
-
-    def get_latent_prediction(self, fstep: int):
-        return self.latent[fstep]
-
->>>>>>> origin/develop
 
 class ModelParams(torch.nn.Module):
     """Creation of query and embedding parameters of the model."""
@@ -256,7 +180,6 @@ class ModelParams(torch.nn.Module):
             # Shape: (num_healpix_cells, ae_local_num_queries, 2)
             verts, _ = healpix_verts_rots(self.healpix_level, 0.5, 0.5)
             coords = r3tos2(verts.to(self.rope_coords.device)).to(self.rope_coords.dtype)
-<<<<<<< HEAD
             # scale lat/lon for rope, cells are 0.03 rad apart thus x30 gives steps of about 1
             scale = cf.get("rope_2D_coord_scale", 1.0)
             coords = coords * scale
@@ -271,8 +194,6 @@ class ModelParams(torch.nn.Module):
                 scale,
                 cf.get("rope_2D_base", 10000.0),
             )
-=======
->>>>>>> origin/develop
             # Per-cell coords for QueryAggregationEngine (no query expansion)
             self.rope_cell_coords.data.copy_(coords)
             coords = coords.unsqueeze(1).repeat(1, cf.ae_local_num_queries, 1)
@@ -749,11 +670,7 @@ class Model(torch.nn.Module):
 
     def reset_parameters(self):
         def _reset_params(module):
-<<<<<<< HEAD
-            if isinstance(module, nn.Linear | nn.LayerNorm | DiffusionRegisters):
-=======
-            if isinstance(module, AdaLayerNorm | nn.Linear | nn.LayerNorm):
->>>>>>> origin/develop
+            if isinstance(module, AdaLayerNorm | nn.Linear | nn.LayerNorm | DiffusionRegisters):
                 module.reset_parameters()
             else:
                 pass

@@ -70,12 +70,9 @@ class Sample:
         return self
 
     def __init__(self, stream_names: list[str]) -> None:
-<<<<<<< HEAD
-=======
         """
         Initialize a sample with the given stream names.
         """
->>>>>>> origin/develop
         self.meta_info = {}
         self.sample_meta_info = {}
 
@@ -91,12 +88,9 @@ class Sample:
         include_target_coords: bool = True,
         include_target_tokens: bool = True,
     ) -> None:
-<<<<<<< HEAD
-=======
         """
         Move all tensors of the sample to the specified device.
         """
->>>>>>> origin/develop
         for key in self.meta_info.keys():
             self.meta_info[key].mask = (
                 self.meta_info[key].mask.to(device, non_blocking=True)
@@ -114,12 +108,6 @@ class Sample:
                     include_target_tokens,
                 )
 
-<<<<<<< HEAD
-    def clear_target_coordinates(self, target_steps: list[int]) -> None:
-        for stream_data in self.streams_data.values():
-            if stream_data is not None:
-                stream_data.clear_target_coordinates(target_steps)
-=======
     def del_target_coordinates(self, target_steps: list[int]) -> None:
         """
         Delete target coordinates for steps
@@ -127,7 +115,6 @@ class Sample:
         for stream_data in self.streams_data.values():
             if stream_data is not None:
                 stream_data.del_target_coordinates(target_steps)
->>>>>>> origin/develop
 
     def is_empty(self) -> bool:
         """
@@ -242,16 +229,12 @@ class BatchSamples:
         self.output_steps = output_steps
         self.output_idxs = output_idxs
         self.device = None
-<<<<<<< HEAD
+        self.step_offset = 0
         self.latent = []
 
     @property
     def batch_samples(self) -> typing.Self:
         return self
-=======
-        self.step_offset = 0
-        self.latent = []
->>>>>>> origin/develop
 
     def __len__(self) -> int:
         return len(self.samples)
@@ -284,15 +267,9 @@ class BatchSamples:
 
         return self
 
-<<<<<<< HEAD
-    def clear_target_coordinates(self, target_steps: list[int]) -> None:
-        for sample in self.samples:
-            sample.clear_target_coordinates(target_steps)
-=======
     def del_target_coordinates(self, target_steps: list[int]) -> None:
         for sample in self.samples:
             sample.del_target_coordinates(target_steps)
->>>>>>> origin/develop
 
     def get_samples(self) -> list[Sample]:
         return self.samples
@@ -507,42 +484,22 @@ class ModelBatch:
 
         return self
 
-<<<<<<< HEAD
-    def to_device_for_chunked_inference(self, device, loss_steps: list[int]):
-        """Move source inputs and the targets required for the final chunk loss."""
-=======
     def to_device_input_chunk(self, device=None):
         """Move source inputs and the targets for one chunk."""
 
         device = device if device is not None else self.device
->>>>>>> origin/develop
         self.source_samples.to_device(
             device,
             target_steps=[],
             include_target_coords=False,
             include_target_tokens=False,
         )
-<<<<<<< HEAD
-        self.target_samples.to_device(
-            device,
-            target_steps=loss_steps,
-            include_source=False,
-            include_target_coords=False,
-        )
-        self.device = device
-
-        return self
-
-    def to_device_for_output_chunk(self, device, target_steps: list[int]):
-        """Move decoder coordinates for the active forecast chunk."""
-=======
 
         return self
 
     def to_device_output_chunk(self, target_steps: list[int], device=None):
         """Move decoder coordinates for the active forecast chunk."""
         device = device if device is not None else self.device
->>>>>>> origin/develop
         self.source_samples.to_device(
             device,
             target_steps=target_steps,
@@ -552,15 +509,9 @@ class ModelBatch:
 
         return self
 
-<<<<<<< HEAD
-    def clear_output_chunk_coordinates(self, target_steps: list[int]) -> None:
-        """Release decoder coordinates after output for a forecast chunk was written."""
-        self.source_samples.clear_target_coordinates(target_steps)
-=======
     def del_output_chunk_coordinates(self, target_steps: list[int]) -> None:
         """Release decoder coordinates after output for a forecast chunk was written."""
         self.source_samples.del_target_coordinates(target_steps)
->>>>>>> origin/develop
 
     def add_source_stream(
         self,

@@ -596,9 +596,6 @@ class OutputBatchData:
 
     sample_start: int
     forecast_offset: int
-<<<<<<< HEAD
-    forecast_steps: list[int]
-=======
     forecast_steps_override: list[int] | None = None
 
     @functools.cached_property
@@ -606,7 +603,6 @@ class OutputBatchData:
         if self.forecast_steps_override is None:
             return None
         return {step: idx for idx, step in enumerate(self.forecast_steps_override)}
->>>>>>> origin/develop
 
     @functools.cached_property
     def samples(self):
@@ -615,8 +611,6 @@ class OutputBatchData:
         # TODO associate samples with the sample idx used for the time window
         return np.arange(len(self.sources)) + self.sample_start
 
-<<<<<<< HEAD
-=======
     @functools.cached_property
     def forecast_steps(self):
         """Indices of all forecast steps adjusted by the forecast offset"""
@@ -635,7 +629,6 @@ class OutputBatchData:
             return forecast_steps
         return np.arange(len(self.targets) + self.forecast_offset)
 
->>>>>>> origin/develop
     def items(self) -> typing.Generator[OutputItem, None, None]:
         """Iterate over possible output items"""
         # TODO: filter for empty items?
@@ -699,13 +692,6 @@ class OutputBatchData:
             - `sample` is adjusted from a global continous index to a per batch index
             - `forecast_step` is adjusted from a global step to an index into this chunk's data
         """
-<<<<<<< HEAD
-        return ItemKey(
-            key.sample - self.sample_start,
-            key.forecast_step - self.forecast_steps[0],  # as in ModelOutput.chunk_idx()
-            key.stream,
-        )
-=======
         if self._forecast_step_to_index is None:
             forecast_step = key.forecast_step - self.forecast_offset
         elif key.with_source and self.forecast_offset == 1:
@@ -716,7 +702,6 @@ class OutputBatchData:
             forecast_step = self._forecast_step_to_index[key.forecast_step]
 
         return ItemKey(key.sample - self.sample_start, forecast_step, key.stream)
->>>>>>> origin/develop
 
     def _extract_targets_predictions(self, stream_idx, offset_key, key, source_interval):
         datapoints = self._get_datapoints_per_sample(offset_key, stream_idx)
@@ -832,6 +817,11 @@ class OutputBatchData:
         Returns an object with attributes `key` and `datasets` suitable for
         `ZarrIO.write_zarr`.
         """
+        # with forecast_offset == 1, step 0 is the synthetic source step: it has no latent of its
+        # own and _offset_key maps it onto the first computed step, which would duplicate it
+        if key.with_source and self.forecast_offset == 1:
+            return None
+
         offset_key = self._offset_key(key)
 
         # ensure latents were provided
