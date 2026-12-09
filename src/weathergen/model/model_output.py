@@ -7,7 +7,11 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
+import dataclasses
+from typing import Any
+
 import torch
+import torch.utils._pytree as pytree
 
 from weathergen.datasets.batch import BatchSamples
 from weathergen.model.engines import LatentState
@@ -15,9 +19,16 @@ from weathergen.model.engines import LatentState
 type StreamName = str
 
 
+@dataclasses.dataclass(init=False, eq=False)
 class ModelOutput:
     """
     Representation of model output
+
+    ModelOutput is a dataclass, with physical, latent and latent_deep as its fields, and a pytree
+    node, so that torch can find the tensors it holds. DDP with find_unused_parameters=True needs
+    both: it searches the forward output for tensors (lists, tuples, dicts and dataclasses) to
+    find the unused parameters, and it routes the output tensors through its backward sink with
+    pytree. The other attributes (forecast_steps, forecast_offset, batch_samples) are not fields.
     """
 
     physical: list[dict[StreamName, torch.Tensor]]
@@ -77,3 +88,23 @@ class ModelOutput:
 
     def get_latent_prediction(self, fstep: int):
         return self.latent[fstep]
+
+
+_MODEL_OUTPUT_FIELDS = tuple(f.name for f in dataclasses.fields(ModelOutput))
+
+
+def _model_output_flatten(output: ModelOutput) -> tuple[list[Any], dict[str, Any]]:
+    children = [getattr(output, name) for name in _MODEL_OUTPUT_FIELDS]
+    context = {k: v for k, v in vars(output).items() if k not in _MODEL_OUTPUT_FIELDS}
+    return children, context
+
+
+def _model_output_unflatten(children: list[Any], context: dict[str, Any]) -> ModelOutput:
+    output = ModelOutput.__new__(ModelOutput)
+    vars(output).update(context)
+    for name, child in zip(_MODEL_OUTPUT_FIELDS, children, strict=True):
+        setattr(output, name, child)
+    return output
+
+
+pytree.register_pytree_node(ModelOutput, _model_output_flatten, _model_output_unflatten)

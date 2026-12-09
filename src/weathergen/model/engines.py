@@ -11,6 +11,7 @@ import math
 
 import torch
 import torch.nn as nn
+import torch.utils._pytree as pytree
 from omegaconf import OmegaConf
 from torch.utils.checkpoint import checkpoint
 
@@ -1288,6 +1289,10 @@ class LatentState:
     register_tokens: torch.Tensor
     patch_tokens: torch.Tensor
     z_pre_norm: torch.Tensor
+
+
+# pytree node, so that DDP's backward sink sees the tensors of a LatentState in a ModelOutput
+pytree.register_dataclass(LatentState)
 
 
 class LatentPredictionHeadTransformer(nn.Module):
