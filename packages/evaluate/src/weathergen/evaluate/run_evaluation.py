@@ -84,6 +84,13 @@ def evaluate_from_args(argl: list[str]) -> None:
     """
     # configure logging
     init_loggers()
+    cf, push_metrics = config_from_args(argl)
+    evaluate_from_config(cf, setup_mlflow_client() if push_metrics else None)
+
+
+def config_from_args(argl: list[str]) -> tuple[DictConfig, bool]:
+    """The evaluation config of the command line (``evaluate --help``), and whether to push
+    the scores to MLflow (``--push-metrics``): the caller sets the client up, once."""
     parser = argparse.ArgumentParser(description="Fast evaluation of WeatherGenerator runs.")
     parser.add_argument(
         "--config",
@@ -149,12 +156,7 @@ def evaluate_from_args(argl: list[str]) -> None:
         existing = cf.get("run_ids", {})
         cf.run_ids = {k: existing.get(k, {}) for k in args.run_ids}
         _logger.info(f"Overwritten run_ids to: {args.run_ids}")
-
-    mlflow_client: MlflowClient | None = None
-    if args.push_metrics:
-        mlflow_client = setup_mlflow_client()
-
-    evaluate_from_config(cf, mlflow_client)
+    return cf, bool(args.push_metrics)
 
 
 def get_reader(
@@ -442,8 +444,8 @@ def run_chunked(
     """``evaluate_from_config`` with every (run, stream) cut into chunks (``distributed``).
 
     *sample_size* and *fstep_size* are the chunk windows (``parse_distributed_config``).
-    The chunk tasks run one after the other in this process; an MPI run drives the same
-    tasks from ``distributed.runner``.
+    The chunk tasks run one after the other in this process; an MPI run (``distributed.runner``)
+    hands the same tasks to its workers.
     """
     stream_results = [
         _run_stream_in_chunks(task, sample_size, fstep_size) for task in build_stream_tasks(cfg)
@@ -451,30 +453,44 @@ def run_chunked(
     finalise(cfg, *accumulate_stream_results(stream_results), mlflow_client)
 
 
+def run_tasks(tasks: list[tuple]) -> list:
+    """Call the *tasks* in this process, one after the other; their return values."""
+    outputs = []
+    for fn, kwargs, description in tasks:
+        _logger.info(description)
+        outputs.append(fn(**kwargs))
+    return outputs
+
+
 def _run_stream_in_chunks(
-    task: dict, sample_size: int | None, fstep_size: int | None
+    task: dict, sample_size: int | None, fstep_size: int | None, run_tasks=run_tasks
 ) -> tuple[str, str, dict[str, dict[str, MetricResult]], dict]:
-    """``_process_stream`` of one (run, stream), as chunk tasks.
+    """``_process_stream`` of one (run, stream), as batches of chunk tasks.
+
+    A task is ``(function, kwargs, description)``, the description being its log line for
+    whoever runs it.  The tasks of a batch are independent of each other and *run_tasks*
+    runs them and returns their return values in order: in this process by default, on the
+    workers of an MPI run (``distributed.runner``).
 
     Scoring chunk tasks first (their results merged, the missing scores written), then the
     plotting chunk tasks with the colour ranges of the whole (run, stream), then the score
-    maps and videos.  A run whose reader does not load data has nothing to chunk and goes
-    through ``_process_stream`` as it is.
+    maps and videos (``finish_stream``).  A run whose reader does not load data has nothing
+    to chunk and goes through ``_process_stream`` as it is.
 
     The colour ranges are those a serial run uses: the ranges of the evaluation samples
     over the plotting forecast steps when the stream was scored here (returned by the
-    scoring chunk tasks), else the ranges of the plotting subset, loaded chunk by chunk; a
-    range the config fixes is never computed.
+    scoring chunk tasks), else the ranges of the plotting subset, loaded chunk by chunk
+    (``chunk_colour_ranges``); a range the config fixes is never computed.
     """
     run_id, run, stream = task["run_id"], task["run"], task["stream"]
     type_ = run.get("type", "zarr")
+    whole = f"RUN {run_id} - {stream}: the whole stream in one task (nothing to chunk)"
     if type_ not in ("zarr", "anemoi-target"):
-        return _process_stream(**task)
+        return run_tasks([(_process_stream, task, whole)])[0]
     reader = get_reader(type_, run, run_id, task["private_paths"], task["regions"], task["metrics"])
     stream_cfg = reader.get_stream(stream)
     if not stream_cfg:
-        return _process_stream(**task)
-    global_plotting_opts = task["global_plotting_opts"]
+        return run_tasks([(_process_stream, task, whole)])[0]
     plot_score_options = dict(task["plot_score_options"])
 
     results: dict[str, dict[str, MetricResult]] = {}
@@ -506,12 +522,17 @@ def _run_stream_in_chunks(
                 sample_size,
                 fstep_size,
             )
-            outputs = []
-            for i, t in enumerate(tasks):
-                _log_chunk(t, i, len(tasks), responsible[i])
-                outputs.append(
-                    _process_stream(**t, collect_colour_ranges=bool(stream_cfg.get("plotting")))
-                )
+            collect = bool(stream_cfg.get("plotting"))
+            outputs = run_tasks(
+                [
+                    (
+                        _process_stream,
+                        t | {"collect_colour_ranges": collect},
+                        _chunk_description(t, i, len(tasks), responsible[i]),
+                    )
+                    for i, t in enumerate(tasks)
+                ]
+            )
             computed = merge_results([o[2] for o in outputs], fsteps=responsible)
             chunk_ranges = [o[3] for o in outputs]
             write_missing_scores(reader, stream, computed, recomputable_metrics)
@@ -530,19 +551,18 @@ def _run_stream_in_chunks(
             # ranges neither configured nor from the scoring chunks (stream not scored here,
             # or e.g. plotted channels / ensemble members the scoring did not load): those of
             # the plotting subset, one chunk at a time, filling only the missing ones
-            plot_ranges = []
-            for fsteps in windows(available.fsteps, fstep_size):
-                for samples in windows(available.samples, sample_size):
-                    data = reader.get_data(
-                        stream,
-                        fsteps=fsteps,
-                        samples=samples,
-                        channels=available.channels,
-                        ensemble=available.ensemble,
+            data = {"channels": available.channels, "ensemble": available.ensemble}
+            plot_ranges = run_tasks(
+                [
+                    (
+                        chunk_colour_ranges,
+                        {"task": task, "samples": s, "fsteps": f} | data,
+                        f"RUN {run_id} - {stream}: colour ranges of samples {s}, steps {f}",
                     )
-                    plot_ranges.append(
-                        data_colour_ranges(data.target, data.prediction, available.channels)
-                    )
+                    for f in windows(available.fsteps, fstep_size)
+                    for s in windows(available.samples, sample_size)
+                ]
+            )
             for channel, by_key in merge_colour_ranges(plot_ranges).items():
                 for key, value in by_key.items():
                     colour_ranges.setdefault(channel, {}).setdefault(key, value)
@@ -555,28 +575,84 @@ def _run_stream_in_chunks(
             fstep_size,
             colour_ranges,
         )
-        for i, t in enumerate(tasks):
-            _log_chunk(t, i, len(tasks))
-            _process_stream(**t)
+        run_tasks(
+            [
+                (_process_stream, t, _chunk_description(t, i, len(tasks)))
+                for i, t in enumerate(tasks)
+            ]
+        )
 
-    if plot_score_options.get("plot_score_maps", False) and computed:
-        plot_score_maps(reader, stream, computed, global_plotting_options=global_plotting_opts)
-    build_animations(reader, stream, global_plotting_opts, plot_score_options)
+    finish = f"RUN {run_id} - {stream}: score maps and videos of the whole stream"
+    # the scores go along only for the score maps: they are the whole stream's, per sample
+    score_maps = computed if plot_score_options.get("plot_score_maps", False) else {}
+    run_tasks([(finish_stream, task | {"computed": score_maps}, finish)])
     return run_id, stream, results, {}
 
 
-def _log_chunk(task: dict, index: int, count: int, responsible: list[int] | None = None) -> None:
-    """Log which chunk of the (run, stream) *task* is.
+def chunk_colour_ranges(
+    task: dict, samples: list[int], fsteps: list[int], channels: list[str], ensemble: list[str]
+) -> dict[str, dict]:
+    """``data_colour_ranges`` of one chunk of the *task*'s (run, stream), loaded here.
+
+    Belongs in ``plotting.colour_ranges`` with the rest of the family; it is here only for
+    ``get_reader``, which moves out of this module with the rank-sample map of the tasks
+    (plan §4.1, in the next PR), and this function with it.
+    """
+    run_id, run, stream = task["run_id"], task["run"], task["stream"]
+    reader = get_reader(
+        run.get("type", "zarr"),
+        run,
+        run_id,
+        task["private_paths"],
+        task["regions"],
+        task["metrics"],
+    )
+    data = reader.get_data(
+        stream, fsteps=fsteps, samples=samples, channels=channels, ensemble=ensemble
+    )
+    return data_colour_ranges(data.target, data.prediction, channels)
+
+
+def finish_stream(
+    run_id: str,
+    run: dict,
+    stream: str,
+    private_paths: dict[str, str],
+    regions: list[str],
+    metrics: dict[str, object],
+    computed: dict[str, dict[str, MetricResult]],
+    global_plotting_opts: dict[str, object],
+    plot_score_options: dict[str, object],
+) -> None:
+    """Score maps and videos of one (run, stream), once all its chunks are done.
+
+    What a serial ``_process_stream`` call does at its end; here with a reader of its own,
+    so that it can run wherever the chunk tasks ran.
+    """
+    reader = get_reader(run.get("type", "zarr"), run, run_id, private_paths, regions, metrics)
+    if plot_score_options.get("plot_score_maps", False) and computed:
+        plot_score_maps(reader, stream, computed, global_plotting_options=global_plotting_opts)
+    build_animations(reader, stream, global_plotting_opts, plot_score_options)
+
+
+def _chunk_description(
+    task: dict, index: int, count: int, responsible: list[int] | None = None
+) -> str:
+    """The log line of a chunk task: which chunk of the (run, stream) it is, and its window.
 
     *responsible* are the forecast steps a scoring chunk answers for; the steps it is scored
     on beyond them are the overlap that ``froct`` / ``troct`` need.
     """
-    mode = "evaluation" if "evaluation" in task["run"].streams[task["stream"]] else "plotting"
-    window = task["run"].streams[task["stream"]][mode]
+    stream_cfg = task["run"].streams[task["stream"]]
+    kind, window = (
+        ("scoring", stream_cfg.evaluation)
+        if "evaluation" in stream_cfg
+        else ("plotting", stream_cfg.plotting)
+    )
     fsteps = list(window.forecast_step)
     extra = [f for f in fsteps if responsible is not None and f not in responsible]
-    _logger.info(
-        f"RUN {task['run_id']} - {task['stream']}: {mode} chunk {index + 1}/{count}: "
+    return (
+        f"RUN {task['run_id']} - {task['stream']}: {kind} chunk {index + 1}/{count}: "
         f"samples {list(window.sample)}, forecast steps {[f for f in fsteps if f not in extra]}"
         + (f" (+ step {extra[0]} for froct/troct)" if extra else "")
     )
