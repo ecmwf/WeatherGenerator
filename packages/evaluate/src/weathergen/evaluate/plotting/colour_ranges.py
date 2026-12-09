@@ -58,7 +58,7 @@ def data_colour_ranges(data_tars: dict, data_preds: dict, plot_chs: list[str]) -
         ranges[var] = {
             "vmin": _extreme(data_tars, data_preds, var, "min"),
             "vmax": _extreme(data_tars, data_preds, var, "max"),
-            "bias_vmax": float(max(abs(bias_vals.max()), abs(bias_vals.min()))),
+            "bias_vmax": float(np.nanmax(np.abs(bias_vals))),
         }
         if has_ens:
             ranges[var]["std_vmin"] = _extreme(std_preds, std_preds, var, "min")
@@ -83,7 +83,7 @@ def merge_colour_ranges(chunks: list[dict[str, dict]]) -> dict[str, dict]:
         for channel, by_key in ranges.items():
             into = merged.setdefault(channel, {})
             for key, value in by_key.items():
-                reduce = min if key.endswith("vmin") else max
+                reduce = np.fmin if key.endswith("vmin") else np.fmax
                 into[key] = value if key not in into else reduce(into[key], value)
     return merged
 
