@@ -1,0 +1,39 @@
+# Same as config_moe_encoder.yml but with fjnwohq1's sign bias updates (DeepSeek-V3), for an EQB vs sign comparison.
+# Same expert recipe as config_moe_fe.yml (fjnwohq1): 8 experts of hidden size 1.0 x dim, top-2, so
+# per-token compute equals the dense MLP (hidden 2 x dim); the first block of each engine stays dense.
+# Balancing: Exact Quantile Balancing (moe_bias_update eqb, Kolibri) instead of fjnwohq1's sign steps.
+# Keys per engine prefix (embed, ae_local, ae_global, fe):
+#   <prefix>_mlp_type: "mlp" | "moe"
+#   <prefix>_moe_num_experts, <prefix>_moe_top_k, <prefix>_moe_hidden_factor (expert hidden / dim),
+#   <prefix>_moe_num_shared_experts (always-on experts of the same size), <prefix>_moe_num_dense_blocks
+# Active hidden per token = (top_k + num_shared_experts) * hidden_factor * dim. A fine-grained
+# variant with the same compute: num_experts 64, top_k 6, hidden_factor 0.25, num_shared_experts 2.
+
+# stream embedders (embed.net: transformer streams only, 2 blocks, dim 256)
+embed_mlp_type: "moe"
+embed_moe_num_experts: 8
+embed_moe_top_k: 2
+embed_moe_hidden_factor: 1.0
+embed_moe_num_shared_experts: 0
+embed_moe_num_dense_blocks: 1
+
+# local assimilation engine (2 blocks, dim 2048, all local tokens: the largest activations)
+ae_local_mlp_type: "moe"
+ae_local_moe_num_experts: 8
+ae_local_moe_top_k: 2
+ae_local_moe_hidden_factor: 1.0
+ae_local_moe_num_shared_experts: 0
+ae_local_moe_num_dense_blocks: 1
+
+# global assimilation engine (4 blocks, dim 2048, one token per healpix cell)
+ae_global_mlp_type: "moe"
+ae_global_moe_num_experts: 8
+ae_global_moe_top_k: 2
+ae_global_moe_hidden_factor: 1.0
+ae_global_moe_num_shared_experts: 0
+ae_global_moe_num_dense_blocks: 1
+
+# "sign": DeepSeek-V3 steps of moe_bias_update_rate on sigmoid scores (fjnwohq1);
+# "eqb": Exact Quantile Balancing on the logits, two-pass radix select, no step size
+moe_bias_update: "sign"
+moe_bias_update_rate: 1.0e-3  # fjnwohq1 rate
