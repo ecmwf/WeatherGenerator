@@ -33,7 +33,7 @@ from weathergen.datasets.utils import (
     get_tokens_lens,
 )
 from weathergen.readers_extra.registry import get_extra_reader
-from weathergen.train.utils import Stage, get_batch_size_from_config
+from weathergen.train.utils import TRAIN, VAL, Stage, get_batch_size_from_config
 from weathergen.utils.distributed import is_root
 from weathergen.utils.utils import is_stream_diagnostic, is_stream_forcing
 
@@ -194,13 +194,13 @@ accomodate any number of samples or forecast steps"
 
         # choose correct num samples
         if not self.repeat_data and self.samples_per_mini_epoch:
-            if self.samples_per_mini_epoch >= available_samples:
+            if self.samples_per_mini_epoch > available_samples:
                 logger.warning(
                     f"There are only {available_samples} available_samples, \
 samples_per_mini_epoch reduced to {available_samples} to avoid repeating data. \
 Set repeat_data_in_mini_epoch to True if this is undesired."
                 )
-                self.samples_per_mini_epoch = max(available_samples - 1, 1)
+                self.samples_per_mini_epoch = available_samples
             else:
                 logger.info("Sufficient available samples in the time range specified")
         else:
@@ -208,6 +208,7 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
 
         # streamlined calculation of length
         epoch_len = self.samples_per_mini_epoch
+<<<<<<< HEAD
         # adjust len to split loading across all workers and ensure it is multiple of batch_size;
         # also account for num_workers so per-worker slice is a multiple of batch_size,
         # preventing the range-loop in __iter__ from yielding extra batches via ceiling division
@@ -215,6 +216,24 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
         self.len = ((epoch_len // self.world_size) // (self.batch_size * effective_workers)) * (
             self.batch_size * effective_workers
         )
+=======
+
+        # ensure epoch_len is large enough to produce at least one batch per rank
+        min_samples = self.world_size * self.batch_size
+        if epoch_len < min_samples:
+            logger.warning(
+                f"samples_per_mini_epoch={epoch_len} is too small for "
+                f"world_size={self.world_size} and batch_size={self.batch_size}. "
+                f"samples_per_mini_epoch has to be equal to or larger than"
+                f"world_size*batch_size to ensure that each rank can produce at least one sample. "
+                f"Automatically increasing to {min_samples}."
+            )
+            epoch_len = min_samples
+            self.samples_per_mini_epoch = min_samples
+
+        # adjust len to split loading across all workers and ensure it is multiple of batch_size
+        self.len = ((epoch_len // self.world_size) // self.batch_size) * self.batch_size
+>>>>>>> origin/develop
 
         n_duplicates = self.len * self.world_size - available_samples
         if not self.repeat_data:
@@ -232,9 +251,15 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
         """Load dataset readers for all streams from config."""
         streams_datasets: dict[StreamName, _Stream] = {}
         for stream_name, stream_info in cf.streams.items():
+<<<<<<< HEAD
             # list of sources for current stream
             streams_datasets[stream_name] = _Stream(stream_info, [])
 
+=======
+            stream_info["data_paths"] = cf.get("data_paths", [])
+            # list of sources for current stream
+            streams_datasets[stream_name] = _Stream(stream_info, [])
+>>>>>>> origin/develop
             kwargs = {
                 "tw_handler": self.time_window_handler,
                 "stream_info": stream_info,
@@ -253,7 +278,7 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
                         f"for stream name '{stream_name}'."
                         raise ValueError(msg)
 
-            for fname in stream_info["filenames"]:
+            for fname in stream_info.get("filenames", [pathlib.Path()]):
                 fname = pathlib.Path(fname)
                 # dont check if file exists since zarr stores might be directories
                 if fname.exists():
@@ -262,16 +287,13 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
                 else:
                     filenames = [pathlib.Path(path) / fname for path in cf.data_paths]
 
-                    if not any(filename.exists() for filename in filenames):  # see above
+                    filename = next((f for f in filenames if f.exists()), None)
+                    if filename is None:
                         msg = (
                             f"Did not find input data for {stream_info['type']} "
                             f"stream '{stream_name}': {filenames}."
                         )
                         raise FileNotFoundError(msg)
-
-                    # The same dataset can exist on different locations in the filesystem,
-                    # so we need to choose here.
-                    filename = filenames[0]
 
                 ds_type = stream_info["type"]
                 if is_root():
@@ -281,7 +303,11 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
                     )
                 ds = dataset(filename=filename, **kwargs)
 
+<<<<<<< HEAD
                 streams_datasets[stream_info["name"]].readers += [ds]
+=======
+                streams_datasets[stream_name].readers += [ds]
+>>>>>>> origin/develop
 
             stream_info[str(self._stage) + "_source_channels"] = ds.source_channels
             stream_info[str(self._stage) + "_target_channels"] = ds.target_channels
@@ -445,6 +471,7 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
             StreamData with source and targets masked according to view_meta
         """
 
+<<<<<<< HEAD
         if "network_input" in mode:
             # Diagnostic streams (Identity embed, no source channels) can never be encoded as
             # network input. Tokenizing them anyway (e.g. for the teacher's target view, whose
@@ -454,6 +481,9 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
             if is_stream_diagnostic(stream_info, self._stage):
                 return stream_data
 
+=======
+        if "network_input" in mode and not is_stream_diagnostic(stream_info):
+>>>>>>> origin/develop
             # iterate overall input steps
             for step, idx in enumerate(range(base_idx, base_idx - num_steps_input, -1)):
                 # TODO: check that we are not out of bounds when we go back in time
@@ -477,10 +507,14 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
                     mask,
                 )
 
+<<<<<<< HEAD
                 # collect data for stream
                 stream_data.add_source(
                     self._stage, step, rdata, source_cells_lens, source_cells, rdata.is_spoof
                 )
+=======
+                stream_data.add_source(step, rdata, source_cells_lens, source_cells, rdata.is_spoof)
+>>>>>>> origin/develop
 
         return stream_data
 
@@ -500,8 +534,12 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
 
         """
 
+<<<<<<< HEAD
         # output_data is empty for forcing streams (_get_data_windows skips them);
         # nothing to add in that case.
+=======
+        # nothing to do for forcing streams
+>>>>>>> origin/develop
         if not output_data:
             return stream_data
 
@@ -519,27 +557,37 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
                 continue
 
             if "target_coords" in mode:
-                (tc, tc_l) = self.tokenizer.get_target_coords(
+                (dts, cc, tc, tc_l, idxs_inv) = self.tokenizer.get_target_coords(
                     stream_info,
                     rdata,
                     token_data,
                     (time_win_target.start, time_win_target.end),
                     target_mask,
                 )
+<<<<<<< HEAD
                 stream_data.add_target_coords(self._stage, timestep_idx, tc, tc_l, rdata.is_spoof)
+=======
+                stream_data.add_target_coords(
+                    timestep_idx, dts, cc, tc, tc_l, idxs_inv, rdata.is_spoof
+                )
+>>>>>>> origin/develop
 
             if "target_values" in mode:
-                (tt_cells, tt_t, tt_c, idxs_inv) = self.tokenizer.get_target_values(
+                (tt_cells, tt_t, tt_c) = self.tokenizer.get_target_values(
                     stream_info,
                     rdata,
                     token_data,
                     (time_win_target.start, time_win_target.end),
                     target_mask,
                 )
+<<<<<<< HEAD
 
                 stream_data.add_target_values(
                     self._stage, timestep_idx, tt_cells, tt_c, tt_t, idxs_inv, rdata.is_spoof
                 )
+=======
+                stream_data.add_target_values(timestep_idx, tt_cells, tt_c, tt_t, rdata.is_spoof)
+>>>>>>> origin/develop
 
         return stream_data
 
@@ -578,6 +626,7 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
 
         num_output_steps = self._get_output_length(num_forecast_steps)
         stream_data = StreamData(
+            self._stage,
             base_idx,
             num_steps_input,
             num_output_steps,
@@ -617,7 +666,11 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
 
         # source data: iterate overall input steps
         input_data = []
+<<<<<<< HEAD
         if not is_stream_diagnostic(stream_ds[0].stream_info, self._stage):
+=======
+        if not is_stream_diagnostic(stream_ds[0].stream_info):
+>>>>>>> origin/develop
             for idx in range(base_idx - num_steps_input_max + 1, base_idx + 1):
                 # TODO: check that we are not out of bounds when we go back in time
 
@@ -671,14 +724,25 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
         samples and source_to_target are identical for all streams.
         """
         masks = {}
+<<<<<<< HEAD
         source_to_target = None
         for stream_name, stream_info in self.streams.items():
+=======
+        for stream_name, stream_data in self.streams_datasets.items():
+            stream_info = stream_data.info
+>>>>>>> origin/develop
             # Build source and target sample masks
             masks[stream_name] = self.tokenizer.build_samples_for_stream(
                 training_mode,
                 self.num_healpix_cells,
                 stream_info,
             )
+<<<<<<< HEAD
+=======
+            # identical for all streams
+            num_target_samples = len(masks[stream_name][0])
+            num_source_samples = len(masks[stream_name][1])
+>>>>>>> origin/develop
 
             # identical for all streams
             num_target_samples = len(masks[stream_name][0])
@@ -730,12 +794,14 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
         if "masking" in mode:
             source_select += ["network_input", "target_coords"]
             target_select += ["target_values"]
+            if self.mode_cfg.get("forecast", {}).get("chunk_size") is not None:
+                target_select = []
         if "student_teacher" in mode or "latent_loss" in mode:
             source_select += ["network_input"]
             target_select += ["network_input"]
         # remove duplicates
         source_select, target_select = list(set(source_select)), list(set(target_select))
-        if len(source_select) == 0 or len(target_select) == 0:
+        if len(source_select) == 0:
             raise NotImplementedError(f"Unsupported training mode {mode}.")
 
         num_output_steps = self._get_output_length(num_forecast_steps)
@@ -760,10 +826,16 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
                 sample.update_sample_meta_info({"timestamp": timestamp})
 
         # for all streams
+<<<<<<< HEAD
         for stream_name, stream_ds in self.streams_datasets.items():
             stream_info = self.streams[stream_name]
             # source to target mapping is identical for all streams, see above
             (target_masks, source_masks, _) = masks_streams[stream_name]
+=======
+        for stream_name, stream_data in self.streams_datasets.items():
+            stream_info, stream_ds = stream_data.info, stream_data.readers
+            (target_masks, source_masks, source_to_target) = masks_streams[stream_name]
+>>>>>>> origin/develop
 
             # max number of input steps
             input_steps = np.array([sc.get("num_steps_input", 1) for _, sc in source_cfgs.items()])
@@ -829,11 +901,16 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
                     output_mask=target_masks.masks[tidx],
                     input_mask=source_mask,
                 )
+<<<<<<< HEAD
 
                 batch.add_source_stream(sidx, stream_name, sdata, source_masks.metadata[sidx])
 
             # for t_idx, mask in enumerate(source_masks):
             input_data_target_orig = input_data_target
+=======
+                batch.add_source_stream(sidx, tidx, stream_name, sdata, source_masks.metadata[sidx])
+
+>>>>>>> origin/develop
             for tidx, target_mask in enumerate(target_masks.masks):
                 # depending on the mode, the the streamdata obj to have the target mask applied to
                 # the inputs. Hence the target mask is also the source mask here.
@@ -909,7 +986,9 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
                 # student teacher has no classical targets
                 mode = self.mode_cfg.get("training_mode")
                 not_valid = batch.sources_empty() or batch.is_nan()
-                not_valid = not_valid or (batch.targets_empty() if "masking" in mode else False)
+                # allow empty targets for inference where they might not exist, e.g. in real-time
+                if self._stage == TRAIN or self._stage == VAL:
+                    not_valid = not_valid or (batch.targets_empty() if "masking" in mode else False)
 
                 # skip completely empty batch item or when all targets are empty -> no grad
                 if not_valid:

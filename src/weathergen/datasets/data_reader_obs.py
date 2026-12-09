@@ -72,7 +72,6 @@ class DataReaderObs(DataReaderBase):
         self.colnames = list(self.data.attrs["colnames"])
 
         data_colnames = [col for col in self.colnames if "obsvalue" in col]
-        data_idx = [i for i, col in enumerate(self.colnames) if "obsvalue" in col]
 
         # determine source / target channels and corresponding idx using include and exclude lists
 
@@ -112,6 +111,7 @@ class DataReaderObs(DataReaderBase):
 
         # geoinfo channels
         sname = stream_info["name"]
+<<<<<<< HEAD
         if stream_info.get("geoinfo_channels") is not None:
             self.geoinfo_idx, self.geoinfo_channels = [], []
             for c in stream_info.get("geoinfo_channels"):
@@ -124,13 +124,29 @@ class DataReaderObs(DataReaderBase):
             self.geoinfo_idx = list(range(self.coords_idx[-1] + 1, data_idx[0]))
             self.geoinfo_channels = [self.colnames[i] for i in self.geoinfo_idx]
         _logger.info(f"{stream_info['name']} geoinfos : {self.geoinfo_channels}")
+=======
+        geoinfo_channels = stream_info.get("geoinfo_channels")
+        assert geoinfo_channels is not None, (
+            f"{sname}: 'geoinfo_channels' must be specified in the stream config."
+        )
+        self.geoinfo_idx, self.geoinfo_channels = [], []
+        for c in geoinfo_channels:
+            if c not in self.colnames:
+                _logger.warning(f"{sname} : geoinfo {c} specified in config but not present.")
+            else:
+                self.geoinfo_idx.append(self.colnames.index(c))
+                self.geoinfo_channels.append(c)
+        _logger.info(f"{sname} geoinfos : {self.geoinfo_channels}")
+>>>>>>> origin/develop
 
         # load additional properties (mean, var)
         self._load_properties()
-        self.mean = np.array(self.properties["means"])  # [data_idx]
-        self.stdev = np.sqrt(np.array(self.properties["vars"]))  # [data_idx])
-        self.mean_geoinfo = np.array(self.properties["means"])[self.geoinfo_idx]
-        self.stdev_geoinfo = np.sqrt(np.array(self.properties["vars"])[self.geoinfo_idx])
+        self.mean = np.asarray(self.properties["means"], np.float64)
+        self.stdev = np.sqrt(np.asarray(self.properties["vars"], np.float64))
+        self.mean_geoinfo = np.asarray(self.properties["means"], np.float64)[self.geoinfo_idx]
+        self.stdev_geoinfo = np.sqrt(
+            np.asarray(self.properties["vars"], np.float64)[self.geoinfo_idx]
+        )
 
         # Create index for samples
         self._setup_sample_index()
@@ -159,29 +175,6 @@ class DataReaderObs(DataReaderBase):
         ]
 
         return selected_colnames
-
-    def first_sample_with_data(self) -> int:
-        """
-        Returns the position of the first sample which contains data.
-        """
-        return (
-            int(np.nonzero(self.indices_end)[0][0])
-            if self.indices_end[-1] != self.indices_end[0]
-            else None
-        )
-
-    def last_sample_with_data(self) -> int:
-        """
-        Returns the position of the last sample which contains data.
-        """
-        if self.indices_end[-1] == self.indices_end[0]:
-            last_sample = None
-        else:
-            last_sample = int(
-                np.where(np.diff(np.append(self.indices_end, self.indices_end[-1])) > 0)[0][-1] + 1
-            )
-
-        return last_sample
 
     def _setup_sample_index(self) -> None:
         """

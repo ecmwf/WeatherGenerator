@@ -26,11 +26,9 @@ from numpy.typing import NDArray
 from zarr.errors import ZarrUserWarning
 from zarr.storage import LocalStore, ZipStore
 
-# experimental value, should be inferred more intelligently
-SHARDING_ENABLED = True
-SHARD_N_SAMPLES = 40320
-CHUNK_N_SAMPLES = SHARD_N_SAMPLES // 60
-SCALE_FACTOR = 4  # scaling for the other dimensions
+CHUNK_N_SAMPLES = 542080
+SHARD_N_SAMPLES = 6 * 542080
+CHUNK_SCALE_FACTOR = 1  # scaling for the other dimensions
 type DType = np.float32
 type NPDT64 = datetime64
 type ArrayType = zarr.Array | np.NDArray[DType]
@@ -47,18 +45,22 @@ def is_ndarray(obj: typing.Any) -> bool:
 
 
 def _get_shards(
-    shard_nsamples: tuple[int], chunks: tuple[int]
+    output_options: dict, chunks: tuple[int]
 ) -> tuple[tuple[int, ...], *tuple[int, ...]]:
     """Helper function to find number of shards from chunks and predefined size of shards"""
-    shards = (shard_nsamples, *((SCALE_FACTOR + 1) * x for x in chunks[1:]))
+    shard_nsamples = output_options.get("shard_n_samples", SHARD_N_SAMPLES)
+    scale_factor = output_options.get("chunk_scale_factor", CHUNK_SCALE_FACTOR)
+    shards = (shard_nsamples, *((scale_factor + 1) * x for x in chunks[1:]))
     return shards
 
 
 def _get_chunks(
-    chunk_nsamples: tuple[int], data_shape: tuple[int]
+    output_options: dict, data_shape: tuple[int]
 ) -> tuple[tuple[int, ...], *tuple[int, ...]]:
     """Helper function to find chunks from shape of data and predefined size of chunks"""
-    chunks = (chunk_nsamples, *(max(x // SCALE_FACTOR, 1) for x in data_shape[1:]))
+    chunk_nsamples = output_options.get("chunk_n_samples", CHUNK_N_SAMPLES)
+    scale_factor = output_options.get("chunk_scale_factor", CHUNK_SCALE_FACTOR)
+    chunks = (chunk_nsamples, *(max(x // scale_factor, 1) for x in data_shape[1:]))
     return chunks
 
 
@@ -105,21 +107,6 @@ class TimeRange:
             "end": str(self.end),
         }
 
-    def forecast_interval(self, forecast_dt_hours: int, fstep: int) -> "TimeRange":
-        """
-        Infer the interval cosidered at forecast step `fstep`.
-
-        Args:
-            forecast_dt_hours: number of hours the source TimeRange is shifted per forecast step.
-            fstep: current forecast step.
-
-        Returns:
-            New TimeRange shifted TimeRange.
-        """
-        assert forecast_dt_hours > 0 and fstep >= 0
-        offset = np.timedelta64(forecast_dt_hours * fstep, "h")
-        return TimeRange(self.start + offset, self.end + offset)
-
 
 @dataclasses.dataclass
 class IOReaderData:
@@ -137,11 +124,22 @@ class IOReaderData:
     datetimes: NDArray[NPDT64]
     is_spoof: bool = False
 
-    def is_empty(self):
+    def is_empty(self) -> bool:
         """
         Test if data object is empty
         """
-        return len(self.data) == 0
+        return len(self.datetimes) == 0
+
+    def clear(self) -> "IOReaderData":
+        """
+        Clear data but retain correct shapes
+        """
+        self.coords = np.zeros((0, 2))
+        self.geoinfos = np.zeros((0, self.geoinfos.shape[-1]), dtype=np.float32)
+        self.data = np.zeros((0, self.data.shape[-1]), dtype=np.float32)
+        self.datetimes = np.array([], dtype="datetime64[ns]")
+
+        return self
 
     @classmethod
     def create(cls, other: typing.Any) -> "IOReaderData":
@@ -150,16 +148,13 @@ class IOReaderData:
 
         other should be such an instance.
         """
-        coords = np.asarray(other.coords)
-        geoinfos = np.asarray(other.geoinfos)
-        data = np.asarray(other.data)
-        datetimes = np.asarray(other.datetimes)
 
-        n_datapoints = len(data)
-
-        assert coords.shape == (n_datapoints, 2), "number of datapoints do not match data"
-        assert geoinfos.shape[0] == n_datapoints, "number of datapoints do not match data"
-        assert datetimes.shape[0] == n_datapoints, "number of datapoints do not match data"
+        assert other.coords.shape[0] == other.datetimes.shape[0], (
+            "number of datapoints do not match data"
+        )
+        assert other.geoinfos.shape[0] == other.datetimes.shape[0], (
+            "number of datapoints do not match data"
+        )
 
         return cls(**dataclasses.asdict(other))
 
@@ -180,10 +175,9 @@ class IOReaderData:
         is_spoof = True
 
         for other in others:
-            n_datapoints = len(other.data)
+            n_datapoints = len(other.datetimes)
             assert other.coords.shape == (n_datapoints, 2), "number of datapoints do not match"
             assert other.geoinfos.shape[0] == n_datapoints, "number of datapoints do not match"
-            assert other.datetimes.shape[0] == n_datapoints, "number of datapoints do not match"
 
             if n_datapoints == 0:
                 continue
@@ -295,21 +289,10 @@ class OutputDataset:
     def datapoints(self) -> NDArray[np.int_]:
         return np.arange(self.data.shape[0])
 
-    def as_xarray(
-        self, chunk_nsamples=CHUNK_N_SAMPLES, shard_nsamples=SHARD_N_SAMPLES
-    ) -> xr.DataArray:
+    def as_xarray(self) -> xr.DataArray:
         """Convert raw dask arrays into chunked dask-aware xarray dataset."""
-        chunks = _get_chunks(chunk_nsamples, self.data.shape)
-        if SHARDING_ENABLED:
-            shards = _get_shards(shard_nsamples, chunks)
-            _logger.debug(f"sharding enabled with shards: {shards} and chunks: {chunks}")
-        else:
-            shards = None
-            _logger.debug(f"sharding disabled, using chunks: {chunks}")
         # maybe do dask conversion earlier? => usefull for parallel writing?
-        data = da.from_zarr(
-            self.data, chunks=chunks, shards=shards
-        )  # dont call compute to lazy load
+        data = da.from_zarr(self.data)  # dont call compute to lazy load
         # include pseudo ens dim so all data arrays have same dimensionality
         # TODO: does it make sense for target and source to have ens dim?
         additional_dims = (0, 1, 2) if len(data.shape) == 3 else (0, 1, 2, 5)
@@ -375,10 +358,11 @@ class OutputItem:
 class ZarrIO:
     """Manage zarr storage hierarchy."""
 
-    def __init__(self, store_path: pathlib.Path, read_only: bool):
+    def __init__(self, store_path: pathlib.Path, output_options: dict, read_only: bool):
         self._store: LocalStore | ZipStore | None = None
         self._store_path = store_path
         self.data_root: zarr.Group | None = None
+        self.output_options = output_options
         self.read_only = read_only
 
     @property
@@ -474,14 +458,14 @@ class ZarrIO:
         if array.size == 0:  # sometimes for geoinfo
             chunks = "auto"
         else:
-            chunks = _get_chunks(CHUNK_N_SAMPLES, array.shape)
+            chunks = _get_chunks(self.output_options, array.shape)
         _logger.debug(
             f"writing array: {name} with shape: {array.shape},chunks: {chunks}"
             + f"into group: {group}."
         )
         start_time = timeit.default_timer()
-        if SHARDING_ENABLED and chunks != "auto":
-            shards = _get_shards(SHARD_N_SAMPLES, chunks)
+        if self.output_options.get("sharding", True) and chunks != "auto":
+            shards = _get_shards(self.output_options, chunks)
             group.create_array(name, data=array, chunks=chunks, shards=shards)
             _logger.debug(f"sharding enabled with shards: {shards} and chunks: {chunks}")
         else:
@@ -492,19 +476,39 @@ class ZarrIO:
 
     @functools.cached_property
     def forecast_offset(self) -> int:
+        if self.example_key.forecast_step != 0:
+            # Fstep 0 always holds source and targets when forecast_offset=0, so
+            # a store without it was written with forecast_offset=1.
+            return 1
         fstep0_datasets = self._get_datasets(self.example_key)
         return ItemKey._infer_forecast_offset(fstep0_datasets)
 
-    @functools.cached_property
-    def example_key(self) -> ItemKey:
+    def _example_sample_and_stream(self) -> tuple[str, zarr.Group, str, zarr.Group]:
+        """Return the first sample and its first stream that has forecast step groups.
+
+        Streams are not guaranteed to contain forecast steps (e.g. "latent", or
+        input-only streams), so skip the ones without any.
+        """
         try:
             sample, example_sample = next(self.data_root.groups())
-            stream, example_stream = next(example_sample.groups())
-            fstep = 0
         except StopIteration as e:
             msg = f"Data store at: {self._store_path} is empty."
             raise FileNotFoundError(msg) from e
 
+        for stream, candidate in example_sample.groups():
+            if any(True for _ in candidate.group_keys()):
+                return sample, example_sample, stream, candidate
+
+        msg = f"No stream with forecast steps found in {self._store_path}"
+        raise FileNotFoundError(msg)
+
+    @functools.cached_property
+    def example_key(self) -> ItemKey:
+        """Key of fstep 0 (or the first stored fstep if fstep 0 was not written)."""
+        sample, _, stream, example_stream = self._example_sample_and_stream()
+        fstep = min(int(step) for step in example_stream.group_keys())
+        if fstep > 1:
+            _logger.warning(f"First stored fstep is {fstep} (> 1). This is unexpected.")
         return ItemKey(sample, fstep, stream)
 
     @functools.cached_property
@@ -520,18 +524,15 @@ class ZarrIO:
         return list(example_sample.group_keys())
 
     @functools.cached_property
-    def forecast_steps(self) -> list[int]:
-        """Query available forecast steps in this zarr store."""
+    def forecast_steps(self) -> list[str]:
+        """Query available forecast steps (zarr group names, sorted numerically) in this store."""
         # assume stream/samples/forecast_steps are orthogonal
-        _, example_sample = next(self.data_root.groups())
-        _, example_stream = next(example_sample.groups())
+        _, _, _, example_stream = self._example_sample_and_stream()
+        all_steps = sorted(example_stream.group_keys(), key=int)
 
-        all_steps = sorted(list(example_stream.group_keys()))
-
-        if self.forecast_offset == 1:
-            return all_steps[1:]  # exclude fstep with no targets/preds
-        else:
-            return all_steps
+        if self.forecast_offset == 1 and all_steps and int(all_steps[0]) == 0:
+            return all_steps[1:]  # exclude fstep 0, which has no targets/preds
+        return all_steps
 
 
 class ZipZarrIO(ZarrIO):
@@ -595,15 +596,46 @@ class OutputBatchData:
 
     sample_start: int
     forecast_offset: int
+<<<<<<< HEAD
     forecast_steps: list[int]
+=======
+    forecast_steps_override: list[int] | None = None
+
+    @functools.cached_property
+    def _forecast_step_to_index(self) -> dict[int, int] | None:
+        if self.forecast_steps_override is None:
+            return None
+        return {step: idx for idx, step in enumerate(self.forecast_steps_override)}
+>>>>>>> origin/develop
 
     @functools.cached_property
     def samples(self):
         """Continous indices of all samples accross all batches."""
 
-        # TODO associate samples with the sampel idx used for the time window
+        # TODO associate samples with the sample idx used for the time window
         return np.arange(len(self.sources)) + self.sample_start
 
+<<<<<<< HEAD
+=======
+    @functools.cached_property
+    def forecast_steps(self):
+        """Indices of all forecast steps adjusted by the forecast offset"""
+        # forecast offset should be either 1 for forecasting or 0 for MTM
+        assert self.forecast_offset in (0, 1)
+        if self.forecast_steps_override is not None:
+            forecast_steps = np.array(self.forecast_steps_override)
+            if self.forecast_offset == 1 and len(forecast_steps) > 0:
+                # Only the first validation chunk should expose the synthetic source step 0.
+                # Later chunks carry absolute forecast steps only, otherwise source output is
+                # written repeatedly and collides in the zarr store.
+                if forecast_steps[0] == self.forecast_offset:
+                    return np.concatenate(([0], forecast_steps))
+            if self.forecast_offset == 1 and len(forecast_steps) == 0:
+                return np.concatenate(([0], forecast_steps))
+            return forecast_steps
+        return np.arange(len(self.targets) + self.forecast_offset)
+
+>>>>>>> origin/develop
     def items(self) -> typing.Generator[OutputItem, None, None]:
         """Iterate over possible output items"""
         # TODO: filter for empty items?
@@ -667,11 +699,24 @@ class OutputBatchData:
             - `sample` is adjusted from a global continous index to a per batch index
             - `forecast_step` is adjusted from a global step to an index into this chunk's data
         """
+<<<<<<< HEAD
         return ItemKey(
             key.sample - self.sample_start,
             key.forecast_step - self.forecast_steps[0],  # as in ModelOutput.chunk_idx()
             key.stream,
         )
+=======
+        if self._forecast_step_to_index is None:
+            forecast_step = key.forecast_step - self.forecast_offset
+        elif key.with_source and self.forecast_offset == 1:
+            forecast_step = 0
+        else:
+            if key.forecast_step not in self._forecast_step_to_index:
+                raise KeyError(f"Unknown forecast_step {key.forecast_step}")
+            forecast_step = self._forecast_step_to_index[key.forecast_step]
+
+        return ItemKey(key.sample - self.sample_start, forecast_step, key.stream)
+>>>>>>> origin/develop
 
     def _extract_targets_predictions(self, stream_idx, offset_key, key, source_interval):
         datapoints = self._get_datapoints_per_sample(offset_key, stream_idx)
@@ -837,10 +882,10 @@ def zarrio_reader(store_path: pathlib.Path) -> ZarrIO:
         store_path: Full path to the storage location.
     """
 
-    return _get_backend(store_path, read_only=True)
+    return _get_backend(store_path, {}, read_only=True)
 
 
-def zarrio_writer(store_path: pathlib.Path) -> ZarrIO:
+def zarrio_writer(store_path: pathlib.Path, output_options: dict) -> ZarrIO:
     """
     Get the proper io-writer for a given store.
 
@@ -848,13 +893,13 @@ def zarrio_writer(store_path: pathlib.Path) -> ZarrIO:
         store_path: Full path to the storage location.
     """
 
-    return _get_backend(store_path, read_only=False)
+    return _get_backend(store_path, output_options, read_only=False)
 
 
 _IO_CLASSES: dict[StoreType, type] = {StoreType.ZIP: ZipZarrIO, StoreType.LOCAL: ZarrIO}
 
 
-def _get_backend(store_path: pathlib.Path, read_only: bool) -> ZarrIO:
+def _get_backend(store_path: pathlib.Path, output_options: dict, read_only: bool) -> ZarrIO:
     """Get the proper io backend for a given store."""
     ext = store_path.suffix[1:]
-    return _IO_CLASSES[StoreType(ext)](store_path, read_only)
+    return _IO_CLASSES[StoreType(ext)](store_path, output_options, read_only)

@@ -38,6 +38,7 @@ from weathergen.model.utils import (
     reset_weights,
 )
 from weathergen.utils.distributed import is_root
+from weathergen.utils.performance import register_nvtx_hooks
 from weathergen.utils.utils import get_dtype
 
 logger = logging.getLogger(__name__)
@@ -76,15 +77,26 @@ def init_model_and_shard(
     with torch.device(model_creation_device):
         model = get_model(cf, training_mode, dataset, overrides)
 
+    if cf.get("profiling", {}).get("nvtx_annotate", False):
+        logger.info("Registering NVTX hooks for model.")
+        register_nvtx_hooks(model)
+
     # freeze request model part
     apply_fct_to_blocks(model, cf.freeze_modules, freeze_weights)
 
     # TODO: this should be handled in the encoder to be close where q_cells is defined
     if "q_cells" in cf.freeze_modules:
         model.encoder.q_cells.requires_grad = False
+<<<<<<< HEAD
     if "q_aux" in cf.freeze_modules:
         if model.encoder.q_aux is not None:
             model.encoder.q_aux.requires_grad = False
+=======
+    if "register_tokens" in cf.freeze_modules:
+        model.encoder.register_tokens.requires_grad = False
+    if "class_tokens" in cf.freeze_modules:
+        model.encoder.class_tokens.requires_grad = False
+>>>>>>> origin/develop
 
     if with_ddp and not with_fsdp:
         # create DDP model if running without FSDP
@@ -185,8 +197,7 @@ def init_model_and_shard(
         # because the input tensors are not converted to DTensors. This seems to primarily
         # occur during validation.
         for embed in model.encoder.embed_engine.embeds.values():
-            torch.distributed.fsdp.register_fsdp_forward_method(embed, "forward_channels")
-            torch.distributed.fsdp.register_fsdp_forward_method(embed, "forward_columns")
+            torch.distributed.fsdp.register_fsdp_forward_method(embed, "forward")
 
     # complete initalization and load model if inference/continuing a run
     loaded_from_run_id = None
@@ -303,7 +314,7 @@ def load_model(cf, model, device, run_id: str, with_ddp: bool, with_fsdp: bool, 
         mini_epoch : The mini_epoch to load.
     """
 
-    path_run = get_path_model(run_id=run_id)
+    path_run = get_path_model(cf, run_id=run_id)
     mini_epoch_id = (
         f"chkpt{mini_epoch:05d}" if mini_epoch != -1 and mini_epoch is not None else "latest"
     )

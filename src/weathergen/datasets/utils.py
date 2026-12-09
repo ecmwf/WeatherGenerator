@@ -11,7 +11,6 @@
 import astropy_healpix as hp
 import numpy as np
 import torch
-from astropy_healpix.healpy import ang2pix
 
 from weathergen.datasets.batch import BatchSamples
 
@@ -95,12 +94,17 @@ def r3tos2(pos: torch.Tensor) -> torch.Tensor:
 
 
 ####################################################################################################
+<<<<<<< HEAD
 def locs_to_cell_coords(hl: int, locs: list, dx=0.5, dy=0.5) -> list:
+=======
+def locs_to_ctr_coords(ctrs_r3, locs: list[torch.Tensor]) -> list:
+>>>>>>> origin/develop
     """
     Map a list of locations per cell to spherical local coordinates centered
     at the healpix cell center
     """
 
+<<<<<<< HEAD
     assert locs[13].shape[-1] == 3 if len(locs[13]) > 0 else True
 
     # centroids of healpix cells
@@ -139,6 +143,30 @@ def healpix_verts(hl: int, dx=0.5, dy=0.5):
     verts = s2tor3(torch.from_numpy(np.pi / 2.0 - lats.value), torch.from_numpy(lons.value))
 
     return verts
+=======
+    ctrs_rots = vecs_to_rots(ctrs_r3).to(torch.float32)
+
+    ## express each centroid in local coordinates w.r.t to healpix center
+    #  by rotating center to origin
+
+    # Concatenate all points into single tensor
+    all_points = torch.cat(locs, dim=0)
+
+    lengths = torch.tensor([len(s) for s in locs], device=all_points.device)
+    batch_indices = torch.repeat_interleave(
+        torch.arange(len(locs), device=all_points.device), lengths
+    )
+
+    point_rotations = ctrs_rots[batch_indices]
+
+    # Single vectorized batch matrix multiplication
+    rotated_points = torch.bmm(point_rotations, all_points.unsqueeze(-1)).squeeze(-1)
+
+    # Split back using tensor operations
+    local_locs = torch.split(rotated_points, lengths.tolist())
+
+    return list(local_locs)
+>>>>>>> origin/develop
 
 
 ####################################################################################################
@@ -159,6 +187,7 @@ def healpix_verts_rots(hl: int, dx=0.5, dy=0.5):
 
 
 ####################################################################################################
+<<<<<<< HEAD
 def coords_to_hpyidxs(hl, thetas, phis):
     thetas = ((90.0 - thetas) / 180.0) * np.pi
     phis = ((180.0 + phis) / 360.0) * 2.0 * np.pi
@@ -194,6 +223,35 @@ def add_local_vert_coords_ctrs2(verts_local, tcs_lens, a, zi, geoinfo_offset):
     aa = aa.flatten(1, 2)
     a[..., (geoinfo_offset + zi) : (geoinfo_offset + zi + aa.shape[-1])] = aa
     return a
+=======
+def locs_to_cell_coords_ctrs(
+    healpix_centers_rots: torch.Tensor, locs: list[torch.Tensor]
+) -> torch.Tensor:
+    """
+    Map a list of locations per cell to spherical local coordinates centered
+    at the healpix cell center
+    """
+
+    ## express each centroid in local coordinates w.r.t to healpix center
+    #  by rotating center to origin
+
+    # Concatenate all non-empty locations
+    all_points = torch.cat(locs, dim=0)
+    lengths = torch.tensor([len(s) for s in locs], device=all_points.device)
+
+    # Efficiently create batch indices using torch.repeat_interleave
+    batch_indices = torch.repeat_interleave(
+        torch.arange(len(locs), device=all_points.device), lengths
+    )
+
+    # Select rotation matrices for each point
+    rotations_selected = healpix_centers_rots[batch_indices]
+
+    # Vectorized matrix multiplication
+    local_locs = torch.bmm(rotations_selected, all_points.unsqueeze(-1)).squeeze(-1)
+
+    return local_locs
+>>>>>>> origin/develop
 
 
 def get_tokens_lens(

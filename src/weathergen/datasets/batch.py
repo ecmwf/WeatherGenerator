@@ -49,7 +49,9 @@ class Sample:
     streams_data: dict[str, StreamData | None]
 
     def pin_memory(self):
-        """Pin all tensors in this Sample to CPU pinned memory"""
+        """
+        Pin all tensors in this Sample to CPU pinned memory
+        """
 
         # Pin StreamData objects in streams_data dict
         if hasattr(self, "streams_data") and isinstance(self.streams_data, dict):
@@ -68,6 +70,12 @@ class Sample:
         return self
 
     def __init__(self, stream_names: list[str]) -> None:
+<<<<<<< HEAD
+=======
+        """
+        Initialize a sample with the given stream names.
+        """
+>>>>>>> origin/develop
         self.meta_info = {}
         self.sample_meta_info = {}
 
@@ -83,6 +91,12 @@ class Sample:
         include_target_coords: bool = True,
         include_target_tokens: bool = True,
     ) -> None:
+<<<<<<< HEAD
+=======
+        """
+        Move all tensors of the sample to the specified device.
+        """
+>>>>>>> origin/develop
         for key in self.meta_info.keys():
             self.meta_info[key].mask = (
                 self.meta_info[key].mask.to(device, non_blocking=True)
@@ -100,10 +114,20 @@ class Sample:
                     include_target_tokens,
                 )
 
+<<<<<<< HEAD
     def clear_target_coordinates(self, target_steps: list[int]) -> None:
         for stream_data in self.streams_data.values():
             if stream_data is not None:
                 stream_data.clear_target_coordinates(target_steps)
+=======
+    def del_target_coordinates(self, target_steps: list[int]) -> None:
+        """
+        Delete target coordinates for steps
+        """
+        for stream_data in self.streams_data.values():
+            if stream_data is not None:
+                stream_data.del_target_coordinates(target_steps)
+>>>>>>> origin/develop
 
     def is_empty(self) -> bool:
         """
@@ -174,6 +198,28 @@ class Sample:
         assert self.streams_data.get(stream_name, -1) != -1, "stream name does not exist"
         return self.streams_data[stream_name]
 
+    def get_num_source_steps(self) -> int:
+        """
+        Get number of source steps from smallest of all available streams
+        """
+        lens = [
+            stream.get_num_source_steps()
+            for _, stream in self.streams_data.items()
+            if stream is not None
+        ]
+        return min(lens) if len(lens) > 0 else 0
+
+    def get_num_target_steps(self) -> int:
+        """
+        Get number of target steps from smallest of all available streams
+        """
+        lens = [
+            stream.get_num_target_steps()
+            for _, stream in self.streams_data.items()
+            if stream is not None
+        ]
+        return min(lens) if len(lens) > 0 else 0
+
 
 class BatchSamples:
     """
@@ -185,6 +231,8 @@ class BatchSamples:
     output_steps: int
     output_idxs: list[int]
     device: str | None
+    step_offset: int
+    latent: list[dict] | None
 
     def __init__(
         self, stream_names: list[str], num_samples: int, output_steps, output_idxs
@@ -194,11 +242,16 @@ class BatchSamples:
         self.output_steps = output_steps
         self.output_idxs = output_idxs
         self.device = None
+<<<<<<< HEAD
         self.latent = []
 
     @property
     def batch_samples(self) -> typing.Self:
         return self
+=======
+        self.step_offset = 0
+        self.latent = []
+>>>>>>> origin/develop
 
     def __len__(self) -> int:
         return len(self.samples)
@@ -231,9 +284,15 @@ class BatchSamples:
 
         return self
 
+<<<<<<< HEAD
     def clear_target_coordinates(self, target_steps: list[int]) -> None:
         for sample in self.samples:
             sample.clear_target_coordinates(target_steps)
+=======
+    def del_target_coordinates(self, target_steps: list[int]) -> None:
+        for sample in self.samples:
+            sample.del_target_coordinates(target_steps)
+>>>>>>> origin/develop
 
     def get_samples(self) -> list[Sample]:
         return self.samples
@@ -275,16 +334,17 @@ class BatchSamples:
             bs.tokens_lens = torch.index_select(bs.tokens_lens, 1, torch_idxs)
             return bs
 
-    def get_num_steps(self) -> int:
+    def get_num_source_steps(self) -> int:
         """
         Get number of input/source steps from smallest of all available streams
         """
-        # TODO: define explicitly
-        lens = [
-            len(stream.source_tokens_cells) for _, stream in self.samples[0].streams_data.items()
-        ]
+        return self.samples[0].get_num_source_steps()
 
-        return min(lens)
+    def get_num_target_steps(self) -> int:
+        """
+        Get number of target steps from smallest of all available streams
+        """
+        return self.samples[0].get_num_target_steps()
 
     def get_output_idxs(self) -> int:
         """
@@ -429,11 +489,17 @@ class ModelBatch:
 
         return self
 
-    def to_device(self, device):  # -> ModelBatch
+    def set_device(self, device):
+        """Set a device to be used by to_device() and related functions."""
+        self.device = device
+        return self
+
+    def to_device(self, device=None):
         """
         Move batch to device
         """
 
+        device = device if device is not None else self.device
         self.source_samples.to_device(device)
         self.target_samples.to_device(device)
 
@@ -441,14 +507,22 @@ class ModelBatch:
 
         return self
 
+<<<<<<< HEAD
     def to_device_for_chunked_inference(self, device, loss_steps: list[int]):
         """Move source inputs and the targets required for the final chunk loss."""
+=======
+    def to_device_input_chunk(self, device=None):
+        """Move source inputs and the targets for one chunk."""
+
+        device = device if device is not None else self.device
+>>>>>>> origin/develop
         self.source_samples.to_device(
             device,
             target_steps=[],
             include_target_coords=False,
             include_target_tokens=False,
         )
+<<<<<<< HEAD
         self.target_samples.to_device(
             device,
             target_steps=loss_steps,
@@ -461,6 +535,14 @@ class ModelBatch:
 
     def to_device_for_output_chunk(self, device, target_steps: list[int]):
         """Move decoder coordinates for the active forecast chunk."""
+=======
+
+        return self
+
+    def to_device_output_chunk(self, target_steps: list[int], device=None):
+        """Move decoder coordinates for the active forecast chunk."""
+        device = device if device is not None else self.device
+>>>>>>> origin/develop
         self.source_samples.to_device(
             device,
             target_steps=target_steps,
@@ -470,9 +552,15 @@ class ModelBatch:
 
         return self
 
+<<<<<<< HEAD
     def clear_output_chunk_coordinates(self, target_steps: list[int]) -> None:
         """Release decoder coordinates after output for a forecast chunk was written."""
         self.source_samples.clear_target_coordinates(target_steps)
+=======
+    def del_output_chunk_coordinates(self, target_steps: list[int]) -> None:
+        """Release decoder coordinates after output for a forecast chunk was written."""
+        self.source_samples.del_target_coordinates(target_steps)
+>>>>>>> origin/develop
 
     def add_source_stream(
         self,
@@ -611,23 +699,10 @@ class ModelBatch:
         """
         Get number of input/source steps from smallest of all available streams
         """
-        # TODO: define explicitly
-        lens = [
-            len(stream.source_tokens_cells)
-            for _, stream in self.target_samples.samples[0].streams_data.items()
-        ]
-
-        return min(lens)
+        return self.source_samples.get_num_source_steps()
 
     def get_num_target_steps(self) -> int:
         """
-        Get number of input/source steps from smallest of all available streams
+        Get number of target steps from smallest of all available streams
         """
-        # TODO: define explicitly
-        # TODO: ensure that num_input_steps is constant across batch with different strategies
-        lens = [
-            len(stream.target_tokens)
-            for _, stream in self.target_samples.samples[0].streams_data.items()
-        ]
-
-        return min(lens)
+        return self.target_samples.get_num_target_steps()

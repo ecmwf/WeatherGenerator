@@ -17,14 +17,23 @@ import weathergen.common.config as config
 import weathergen.common.io as io
 from weathergen.common.io import TimeRange, zarrio_writer
 from weathergen.datasets.data_reader_base import TimeWindowHandler
+<<<<<<< HEAD
 from weathergen.model.engines import LatentState
+=======
+>>>>>>> origin/develop
 from weathergen.utils.utils import is_stream_reconstructed
 
 _logger = logging.getLogger(__name__)
 
 
 def _empty_step(n_samples: int, n_ens: int, n_channels: int):
+<<<<<<< HEAD
     """Zero-sized target/prediction entries for a step that carries no data."""
+=======
+    """
+    Zero-sized target/prediction entries for a step that carries no data.
+    """
+>>>>>>> origin/develop
     return (
         [np.zeros((n_ens, 0, n_channels), dtype=np.float32) for _ in range(n_samples)],
         [np.zeros((0, n_channels), dtype=np.float32) for _ in range(n_samples)],
@@ -33,6 +42,85 @@ def _empty_step(n_samples: int, n_ens: int, n_channels: int):
     )
 
 
+<<<<<<< HEAD
+=======
+def _extract_one_tstep(
+    forecast_offset: int,
+    t_idx: int,
+    chunk_idx: int,
+    n_samples: int,
+    sname: str,
+    streams,
+    model_output,
+    batch,
+    target_aux_out,
+    dn_data,
+    chunked_inference,
+):
+    """
+    Extract data for one time step
+    """
+
+    fp32 = torch.float32
+
+    n_channels = len(streams[sname].val_target_channels)
+    preds = model_output.get_physical_prediction(chunk_idx, sname)
+    n_ens = preds[0].shape[0] if preds is not None and len(preds) > 0 else 1
+
+    # handle spoof data: do not write since it might corrupt validation (spoofing invisible
+    # there), also handle non-output streams
+    not_reconstructed = not is_stream_reconstructed(streams[sname])
+
+    # empty, no predition or spoofed step
+    if t_idx < forecast_offset or not_reconstructed or preds is None:
+        preds_s, targets_s, t_coords_s, t_times_s = _empty_step(n_samples, n_ens, n_channels)
+
+    else:
+        targets = target_aux_out.physical[t_idx][sname]["target"]
+        preds_s, targets_s, t_coords_s, t_times_s = [], [], [], []
+        # extract prediction and targets for different samples in batch
+        for i_batch, (pred, target) in enumerate(zip(preds, targets, strict=True)):
+            # empty sample for spoofed data
+            if chunked_inference:
+                sample = batch.source_samples.samples[i_batch]
+                is_spoof = sample.streams_data[sname].is_spoof(t_idx)
+            else:
+                is_spoof = target_aux_out.physical[t_idx][sname]["is_spoof"][i_batch]
+
+            if is_spoof:
+                preds_s += [np.zeros((0, 0, n_channels), dtype=np.float32)]
+                targets_s += [np.zeros((0, n_channels), dtype=np.float32)]
+                t_coords_s += [np.zeros((0, 2), dtype=np.float32)]
+                t_times_s += [np.array([]).astype("datetime64[ns]")]
+                continue
+
+            source_sample = batch.source_samples.samples[i_batch].streams_data[sname]
+            t_times = source_sample.target_times_raw[t_idx]
+            t_coords = source_sample.target_coords_raw[t_idx]
+            idxs_inv = source_sample.idxs_inv[t_idx]
+
+            if len(target) == 0:
+                target = torch.zeros((0, n_channels), dtype=torch.float32)
+
+            # invert random reordering from healpix cell-based embedding
+            if idxs_inv is not None and len(idxs_inv > 0):
+                pred = pred[:, idxs_inv]
+                target = target[idxs_inv] if len(target) > 0 else target
+                t_coords = t_coords[idxs_inv]
+                t_times = t_times[idxs_inv]
+
+            # denormalize data if requested and map to storage format
+            preds_s += [dn_data(sname, pred.to(fp32)).detach().cpu().numpy()]
+            targets_s += [dn_data(sname, target.to(fp32)).detach().cpu().numpy()]
+
+            # extract original target coords and times from target data
+            t_coords_s += [t_coords.cpu().numpy()]
+            t_times_s += [t_times.astype("datetime64[ns]")]
+
+    return preds_s, targets_s, t_coords_s, t_times_s
+
+
+>>>>>>> origin/develop
 def write_output(
     cf,
     val_cfg,
@@ -43,7 +131,11 @@ def write_output(
     batch,
     model_output,
     target_aux_out,
+<<<<<<< HEAD
     store_path: "pathlib.Path | None" = None,
+=======
+    chunked_inference,
+>>>>>>> origin/develop
 ):
     """
     Interface for writing model output
@@ -59,8 +151,8 @@ def write_output(
     target_aux_out = target_aux_out[outputs_physical[0]]
 
     # collect all target / prediction-related information
-    fp32 = torch.float32
     preds_all, targets_all, targets_coords_all, targets_times_all = [], [], [], []
+<<<<<<< HEAD
 
     # _get_output_length clamps to at least one output step, so this always holds
     assert len(batch.get_output_idxs()) > 0, "Batch carries no output steps."
@@ -78,11 +170,30 @@ def write_output(
     targets_lens = []
 
     for t_idx in timestep_idxs:
+=======
+    targets_lens = []
+
+    # _get_output_length clamps to at least one output step, so this always holds
+    assert len(batch.get_output_idxs()) > 0, "Batch carries no output steps."
+    forecast_offset = batch.get_output_idxs()[0]
+
+    # chunk's ModelOutput includes a leading padding range [0..forecast_offset) so
+    # that slot indices equal global forecast step numbers. zarr writing must
+    # only emit the steps that this chunk actually computed
+    chunk_forecast_offset = model_output.forecast_offset
+    timestep_idxs_chunk = [s for s in model_output.forecast_steps if s >= chunk_forecast_offset]
+
+    n_samples = len(batch.get_source_samples().get_samples())
+
+    # process all time steps in current chunk
+    for t_idx in timestep_idxs_chunk:
+>>>>>>> origin/develop
         preds_all += [[]]
         targets_all += [[]]
         targets_coords_all += [[]]
         targets_times_all += [[]]
         targets_lens += [[]]
+<<<<<<< HEAD
         for sname in cf.streams.keys():
             chunk_idx = model_output.chunk_idx(t_idx)
             assert model_output.forecast_steps[chunk_idx] == t_idx, (
@@ -143,9 +254,32 @@ def write_output(
                     # extract original target coords and times from target data
                     t_coords_s += [t_coords.cpu().numpy()]
                     t_times_s += [t_times.astype("datetime64[ns]")]
+=======
+
+        for sname in cf.streams.keys():
+            chunk_idx = model_output.chunk_idx(t_idx)
+            assert model_output.forecast_steps[chunk_idx] == t_idx, (
+                f"Prediction at index {chunk_idx} is valid for forecast step "
+                f"{model_output.forecast_steps[chunk_idx]}, but the target is valid for {t_idx}."
+            )
+
+            preds_s, targets_s, t_coords_s, t_times_s = _extract_one_tstep(
+                forecast_offset,
+                t_idx,
+                chunk_idx,
+                n_samples,
+                sname,
+                cf.streams,
+                model_output,
+                batch,
+                target_aux_out,
+                dn_data,
+                chunked_inference,
+            )
+>>>>>>> origin/develop
 
             targets_lens[-1] += [[]]
-            targets_lens[-1][-1] += [t.shape[0] for t in targets_s]
+            targets_lens[-1][-1] += [t.shape[1] for t in preds_s]
 
             preds_all[-1] += [np.concatenate(preds_s, axis=1)]
             targets_all[-1] += [np.concatenate(targets_s)]
@@ -161,7 +295,10 @@ def write_output(
     for sample in batch.get_source_samples().get_samples():
         sources += [[]]
         for _, stream_data in sample.streams_data.items():
+            rdata = stream_data.source_raw[0]
             # TODO: support multiple input steps
+            if rdata is not None and any(stream_data.source_is_spoof):
+                rdata.clear()
             sources[-1] += [stream_data.source_raw[0]]
 
     sample_idxs = [
@@ -221,6 +358,7 @@ def write_output(
         target_channels,
         source_channels,
         geoinfo_channels,
+<<<<<<< HEAD
         latents=latents_all,
         sample_start=sample_start,
         forecast_offset=forecast_offset,
@@ -230,6 +368,13 @@ def write_output(
     store_path = store_path if store_path is not None else config.get_path_results(cf, mini_epoch)
 
     with zarrio_writer(store_path) as zio:
+=======
+        sample_start,
+        forecast_offset,
+        forecast_steps_override=timestep_idxs_chunk,
+    )
+    with zarrio_writer(config.get_path_results(cf, mini_epoch), val_cfg.get("output", {})) as zio:
+>>>>>>> origin/develop
         for subset in data.items():
             zio.write_zarr(subset)
 

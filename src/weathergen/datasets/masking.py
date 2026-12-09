@@ -255,9 +255,13 @@ class Masker:
     def build_effective_masking_cfgs(self, streams: Config, mode_cfg):
         """Build effective masking configs for all streams."""
         cfgs = {}
+<<<<<<< HEAD
         for name, stream_info in streams.items():
+=======
+        for stream_name, stream_info in streams.items():
+>>>>>>> origin/develop
             override = stream_info.get("masking_override", {})
-            cfgs[name] = self.merge_masking_config(mode_cfg, override)
+            cfgs[stream_name] = self.merge_masking_config(mode_cfg, override)
 
         return cfgs
 
@@ -278,22 +282,6 @@ class Masker:
         assert 0.0 <= rate <= 1.0, f"keep_rate out of bounds: {rate}"
 
         return rate
-
-    def get_target_rel_mask(self, target_masks, masking_config):
-        """
-        Get target relationship strategy and target mask
-        """
-        relationship = masking_config.get("target_relationship", {"independent": None})
-        assert len(relationship) == 1, "Only one target_relationship supported."
-
-        target_idx = list(relationship.values())[0]
-
-        target_relationship_mask = (
-            list(relationship.keys())[0],  # target relationship strategy
-            target_masks.get_mask(target_idx),  # target mask
-        )
-
-        return target_relationship_mask, target_idx
 
     def parse_src_target_correspondence(self, losses, target_cfgs, source_cfgs) -> dict:
         """

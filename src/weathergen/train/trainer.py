@@ -8,6 +8,7 @@
 # In applying this licence, ECMWF does not waive the privileges and immunities
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
+import contextlib
 import copy
 import json
 import logging
@@ -40,8 +41,10 @@ from weathergen.train.target_and_aux_ssl_teacher import EMATeacher
 from weathergen.train.target_and_aux_utils import get_target_aux_calculator
 from weathergen.train.trainer_base import TrainerBase
 from weathergen.train.utils import (
+    TEST,
     TRAIN,
     VAL,
+    NoOpGradScaler,
     Stage,
     cfg_keys_to_filter,
     extract_batch_metadata,
@@ -51,6 +54,7 @@ from weathergen.train.utils import (
     get_target_idxs_from_cfg,
 )
 from weathergen.utils.distributed import is_root
+<<<<<<< HEAD
 from weathergen.utils.inference_logger import EXTRA_INFERENCE_WRITERS
 from weathergen.utils.performance import NullThroughputTracker, ThroughputTracker
 from weathergen.utils.train_logger import (
@@ -58,6 +62,10 @@ from weathergen.utils.train_logger import (
     TrainLogger,
     prepare_losses_for_logging,
 )
+=======
+from weathergen.utils.performance import NullThroughputTracker, ThroughputTracker, nvtx_range
+from weathergen.utils.train_logger import TrainLogger, prepare_losses_for_logging
+>>>>>>> origin/develop
 from weathergen.utils.utils import get_dtype
 from weathergen.utils.validation_io import write_output
 
@@ -124,7 +132,7 @@ class Trainer(TrainerBase):
         self.dataset_val: MultiStreamDataSampler | None = None
         self.device: torch.device = None
         self.ema_model = None
-        self.grad_scaler: torch.amp.GradScaler | None = None
+        self.grad_scaler: torch.amp.GradScaler | NoOpGradScaler = NoOpGradScaler()
         self.last_grad_norm = None
         self.loss_calculator: LossCalculator | None = None
         self.loss_calculator_val: LossCalculator | None = None
@@ -142,9 +150,14 @@ class Trainer(TrainerBase):
         self.batch_size_test_per_gpu = -1
         self.collapse_monitor: CollapseMonitor | None = None
         self.perf_tracker: ThroughputTracker | NullThroughputTracker = NullThroughputTracker()
+<<<<<<< HEAD
         self.loss_spike_cfg = None
         self.loss_spike_file = None
         self.loss_spike_history = deque()
+=======
+        self.t_training_start: float = 0
+        self.training_loop_annotation_context = contextlib.nullcontext
+>>>>>>> origin/develop
 
     def get_batch_size_total(self, batch_size_per_gpu) -> int:
         """
@@ -231,11 +244,15 @@ class Trainer(TrainerBase):
 
         # create output directory
         if is_root():
-            config.get_path_run(cf).mkdir(exist_ok=True, parents=True)
+            config.get_path_results(cf).mkdir(exist_ok=True, parents=True)
             config.get_path_model(cf).mkdir(exist_ok=True, parents=True)
 
+<<<<<<< HEAD
         self.train_logger = TrainLogger(cf, config.get_path_run(self.cf))
         self._init_loss_spike_detection()
+=======
+        self.train_logger = TrainLogger(cf, config.get_path_results(self.cf))
+>>>>>>> origin/develop
 
         # Initialize collapse monitor for SSL training
         collapse_config = cf.train_logging.get("collapse_monitoring", {})
@@ -253,6 +270,8 @@ class Trainer(TrainerBase):
                 warmup_steps=cf.train_logging.get("performance_tracking_warmup_steps", 2),
                 batch_size_per_gpu=self.batch_size_per_gpu,
             )
+        if cf.get("profiling", {}).get("nvtx_annotate", False):
+            self.training_loop_annotation_context = nvtx_range
 
     def get_target_aux_calculators(self, mode_cfg):
         """
@@ -286,6 +305,7 @@ class Trainer(TrainerBase):
         mini_epoch,
         bidx,
         targets_and_auxs,
+<<<<<<< HEAD
         is_diffusion: bool = False,
     ) -> ModelOutput:
         """Run the rollout in chunks and assemble the predictions for the whole batch."""
@@ -333,6 +353,34 @@ class Trainer(TrainerBase):
             if not compute_full_loss:
                 batch.to_device_for_output_chunk(self.device, chunk)
 
+=======
+        denormalize_data_fct,
+    ):
+        """
+        Run the rollout in chunks and assemble the predictions for the whole batch.
+        """
+        forecast_cfg = mode_cfg.get("forecast", {})
+
+        output_idxs = batch.get_output_idxs()
+        chunk_size = forecast_cfg.get("chunk_size", len(output_idxs))
+        chunks = self._get_forecast_step_chunks(output_idxs, chunk_size)
+
+        num_samples_write = mode_cfg.get("output", {}).get("num_samples", 0) * batch_size
+
+        # inital data for forecast stepping
+        forecast_chunk = batch.get_source_samples()
+
+        # move required data to device
+        batch.set_device(self.device)
+        batch.to_device_input_chunk()
+
+        # process chunk-by-chunk
+        for chunk in chunks:
+            # move chunk to device
+            batch.to_device_output_chunk(chunk)
+
+            # model forward
+>>>>>>> origin/develop
             if self.ema_model is None:
                 forecast_chunk = self.model(
                     self.model_params,
@@ -345,6 +393,7 @@ class Trainer(TrainerBase):
                     forecast_chunk,
                     chunk,
                 )
+<<<<<<< HEAD
 
             if should_write_output:
                 if not compute_full_loss:
@@ -356,6 +405,12 @@ class Trainer(TrainerBase):
                     target_output = {physical_loss_names[0]: target_aux_chunk}
                 else:
                     target_output = targets_and_auxs
+=======
+            logger.info(f"Chunked inference: processed chunk: {chunk}")
+
+            if bidx < num_samples_write:
+                # write output incrementally
+>>>>>>> origin/develop
                 write_output(
                     self.cf,
                     mode_cfg,
@@ -365,6 +420,7 @@ class Trainer(TrainerBase):
                     denormalize_data_fct,
                     batch,
                     forecast_chunk,
+<<<<<<< HEAD
                     target_output,
                 )
 
@@ -399,6 +455,16 @@ class Trainer(TrainerBase):
             targets_and_auxs[physical_loss_names[0]] = target_aux_chunk
 
         return preds, targets_and_auxs
+=======
+                    targets_and_auxs,
+                    True,
+                )
+
+            forecast_chunk.physical.clear()
+            forecast_chunk.latent = [forecast_chunk.latent[-1]]
+            # clear chunk from device
+            batch.del_output_chunk_coordinates(chunk)
+>>>>>>> origin/develop
 
     def inference(self, cf, devices, run_id_contd, mini_epoch_contd):
         # general initalization
@@ -414,12 +480,14 @@ class Trainer(TrainerBase):
         self.dataset = MultiStreamDataSampler(
             cf,
             self.test_cfg,
-            stage=VAL,
+            stage=TEST,
         )
         self.dataset_val = self.dataset
 
         # make sure number of loaders does not exceed requested samples
-        loader_num_workers = min(self.test_cfg.samples_per_mini_epoch, cf.data_loading.num_workers)
+        loader_num_workers = min(
+            self.test_cfg.samples_per_mini_epoch, cf.data_loading.get("num_workers_validation", 0)
+        )
         loader_params = {
             "batch_size": None,
             "batch_sampler": None,
@@ -451,11 +519,16 @@ class Trainer(TrainerBase):
         if is_root():
             config.save(self.cf, mini_epoch=0)
 
-        logger.info(f"Starting inference with id={self.cf.general.run_id}.")
+        logger.info(f"Starting inference with id: {self.cf.general.run_id}.")
 
         # inference validation set
         self.validate(0, self.test_cfg, self.batch_size_test_per_gpu)
         logger.info(f"Finished inference run with id: {cf.general.run_id}")
+
+        # Without this, NCCL's heartbeat monitor keeps polling a TCPStore whose server has
+        # already gone away, and the ranks never exit.
+        if torch.distributed.is_initialized():
+            torch.distributed.destroy_process_group()
 
     def run(self, cf, devices, run_id_contd=None, mini_epoch_contd=None):
         # general initalization
@@ -538,6 +611,7 @@ class Trainer(TrainerBase):
                 self.model.print_num_parameters()
 
         kappa = self.get_batch_size_total(self.batch_size_per_gpu)
+<<<<<<< HEAD
         shared_lr_cfg = self.training_cfg.learning_rate_scheduling
 
         built = build_optimizer(self.model, self.training_cfg.optimizer, shared_lr_cfg, kappa)
@@ -546,6 +620,22 @@ class Trainer(TrainerBase):
         self._muon_effective_lr_factor = built.muon_effective_lr_factor
         lr_cfgs = built.lr_cfgs
 
+=======
+        # aiming for beta1 = 0.9 at one node, ie kappa=B=4
+        beta1 = max(0.5, 1.0 - kappa * (1.0 - self.training_cfg.optimizer.adamw.beta1))
+        # aiming for beta2 = 0.95 at one node, ie B=4
+        beta2 = max(0.9, 1.0 - kappa * (1.0 - self.training_cfg.optimizer.adamw.beta2))
+        eps = self.training_cfg.optimizer.adamw.get("eps", 2e-08) / np.sqrt(kappa)
+
+        self.optimizer = torch.optim.AdamW(
+            self.model.parameters(),
+            lr=self.training_cfg.learning_rate_scheduling.lr_start,
+            weight_decay=self.training_cfg.optimizer.weight_decay,
+            betas=(beta1, beta2),
+            eps=eps,
+            fused=True,
+        )
+>>>>>>> origin/develop
         if cf.get("training_config").get("optimizer").get("grad_scaling", True):
             self.grad_scaler = torch.amp.GradScaler("cuda")
         assert len(self.dataset) > 0, f"No data found in {self.dataset}"
@@ -583,7 +673,7 @@ class Trainer(TrainerBase):
             mini_epoch_base = int(self.cf.general.istep / len(self.data_loader))
         else:
             len_per_rank = (
-                len(self.dataset) // (self.world_size_original * self.batch_size_per_gpu)
+                max(1, len(self.dataset) // (self.world_size_original * self.batch_size_per_gpu))
             ) * self.batch_size_per_gpu
             mini_epoch_base = int(
                 self.cf.general.istep
@@ -601,6 +691,7 @@ class Trainer(TrainerBase):
         self.validate_before_training()
 
         # training loop
+        self.t_training_start = time.time()
 
         for mini_epoch in range(mini_epoch_base, self.training_cfg.num_mini_epochs):
             if is_root():
@@ -623,6 +714,11 @@ class Trainer(TrainerBase):
 
         # log final model
         self.save_model(self.training_cfg.num_mini_epochs)
+
+        # Without this, NCCL's heartbeat monitor keeps polling a TCPStore whose server has
+        # already gone away, and the ranks never exit.
+        if torch.distributed.is_initialized():
+            torch.distributed.destroy_process_group()
 
     def validate_before_training(self):
         """
@@ -663,12 +759,14 @@ class Trainer(TrainerBase):
         # training loop
         self.t_start = time.time()
         for bidx, batch in enumerate(dataset_iter):
-            if cf.data_loading.get("memory_pinning", False):
-                # pin memory for faster CPU-GPU transfer
-                batch = batch.pin_memory()
+            with self.training_loop_annotation_context(f"batch_{bidx}"):
+                if cf.data_loading.get("memory_pinning", False):
+                    # pin memory for faster CPU-GPU transfer
+                    batch = batch.pin_memory()
 
-            batch.to_device(self.device)
+                batch.to_device(self.device)
 
+<<<<<<< HEAD
             with torch.autocast(
                 device_type=f"cuda:{cf.local_rank}",
                 dtype=self.mixed_precision_dtype,
@@ -711,22 +809,44 @@ class Trainer(TrainerBase):
                         loss_value,
                     )
                 continue
+=======
+                with torch.autocast(
+                    device_type=f"cuda:{cf.local_rank}",
+                    dtype=self.mixed_precision_dtype,
+                    enabled=cf.with_mixed_precision,
+                ):
+                    preds = self.model(
+                        model_params=self.model_params,
+                        batch=batch.get_source_samples(),
+                        forecast_steps=batch.get_output_idxs(),
+                    )
 
-            # TODO re-enable this, need to think on how to make it compatible with
-            # student-teacher training
-            # if cf.latent_noise_kl_weight > 0.0:
-            #     kl = torch.cat([posterior.kl() for posterior in output.latent["posteriors"]])
-            #     loss_values.loss += cf.latent_noise_kl_weight * kl.mean()
+                    targets_and_auxs = {}
+                    for loss_name, target_aux in self.target_and_aux_calculators.items():
+                        # find targets for this target-aux calculator
+                        target_idxs = get_target_idxs_from_cfg(self.training_cfg, loss_name)
+                        # apply target-aux calculator
+                        targets_and_auxs[loss_name] = target_aux.compute(
+                            self.cf.general.istep,
+                            batch.get_target_samples(target_idxs),
+                            self.model_params,
+                            self.model,
+                        )
+>>>>>>> origin/develop
 
-            [
-                target_aux.update_state_pre_backward(self.cf.general.istep, batch, self.model)
-                for _, target_aux in self.target_and_aux_calculators.items()
-            ]
-            [
-                target_aux.update_state_pre_backward(self.cf.general.istep, batch, self.model)
-                for _, target_aux in self.target_and_aux_calculators_val.items()
-            ]
+                loss = self.loss_calculator.compute_loss(
+                    preds=preds,
+                    targets_and_aux=targets_and_auxs,
+                    metadata=extract_batch_metadata(batch),
+                )
 
+                # TODO re-enable this, need to think on how to make it compatible with
+                # student-teacher training
+                # if cf.latent_noise_kl_weight > 0.0:
+                #     kl = torch.cat([posterior.kl() for posterior in output.latent["posteriors"]])
+                #     loss_values.loss += cf.latent_noise_kl_weight * kl.mean()
+
+<<<<<<< HEAD
             # backward pass
             for optimizer in self.optimizers:
                 optimizer.zero_grad()
@@ -740,14 +860,28 @@ class Trainer(TrainerBase):
             total_norm = torch.nn.utils.clip_grad_norm_(
                 self.model.parameters(), max_norm=self.training_cfg.optimizer.grad_clip
             )
+=======
+                [
+                    target_aux.update_state_pre_backward(self.cf.general.istep, batch, self.model)
+                    for _, target_aux in self.target_and_aux_calculators.items()
+                ]
+                [
+                    target_aux.update_state_pre_backward(self.cf.general.istep, batch, self.model)
+                    for _, target_aux in self.target_and_aux_calculators_val.items()
+                ]
 
-            # log gradient norms
-            if self.log_grad_norms:
-                if bidx % self.train_logging.terminal == 0:
-                    self.last_grad_norm = self._get_tensor_item(total_norm)
-                if bidx % self.train_logging.metrics == 0:
-                    self._log_instant_grad_norms(TRAIN)
+                # backward pass
+                self.optimizer.zero_grad()
+                self.grad_scaler.scale(loss).backward()
+>>>>>>> origin/develop
 
+                # gradient clipping
+                self.grad_scaler.unscale_(self.optimizer)
+                total_norm = torch.nn.utils.clip_grad_norm_(
+                    self.model.parameters(), max_norm=self.training_cfg.optimizer.grad_clip
+                )
+
+<<<<<<< HEAD
             # optimizer step
             for optimizer in self.optimizers:
                 self.grad_scaler.step(optimizer)
@@ -756,18 +890,33 @@ class Trainer(TrainerBase):
             # update learning rate
             for lr_scheduler in self.lr_schedulers:
                 lr_scheduler.step()
+=======
+                # log gradient norms
+                if self.log_grad_norms:
+                    if bidx % self.train_logging.terminal == 0:
+                        self.last_grad_norm = self._get_tensor_item(total_norm)
+                    if bidx % self.train_logging.metrics == 0:
+                        self._log_instant_grad_norms(TRAIN)
 
-            batch_size_total = self.get_batch_size_total(self.batch_size_per_gpu)
-            step = batch_size_total * self.cf.general.istep
+                # optimizer step
+                self.grad_scaler.step(self.optimizer)
+                self.grad_scaler.update()
+>>>>>>> origin/develop
 
-            [
-                target_aux.update_state_post_opt_step(step, batch, self.model)
-                for _, target_aux in self.target_and_aux_calculators.items()
-            ]
-            [
-                target_aux.update_state_post_opt_step(step, batch, self.model)
-                for _, target_aux in self.target_and_aux_calculators_val.items()
-            ]
+                # update learning rate
+                self.lr_scheduler.step()
+
+                batch_size_total = self.get_batch_size_total(self.batch_size_per_gpu)
+                step = batch_size_total * self.cf.general.istep
+
+                [
+                    target_aux.update_state_post_opt_step(step, batch, self.model)
+                    for _, target_aux in self.target_and_aux_calculators.items()
+                ]
+                [
+                    target_aux.update_state_post_opt_step(step, batch, self.model)
+                    for _, target_aux in self.target_and_aux_calculators_val.items()
+                ]
 
             # EMA update
             if self.validate_with_ema:
@@ -813,9 +962,19 @@ class Trainer(TrainerBase):
         cf = self.cf
         self.model.eval()
 
+<<<<<<< HEAD
         is_diffusion = cf.get("diffusion", {}).get("enabled", False)
 
         dataset_val_iter = iter(self.data_loader_validation)
+=======
+        dataset_val_iter = iter(self.data_loader_validation)
+        # denormalization function for data
+        denormalize_data_fct = (
+            (lambda x0, x1: x1)
+            if mode_cfg.get("output", {}).get("normalized_samples", False)
+            else self.dataset_val.denormalize_target_channels
+        )
+>>>>>>> origin/develop
 
         with torch.no_grad():
             # print progress bar but only in interactive mode, i.e. when without ddp
@@ -826,6 +985,7 @@ class Trainer(TrainerBase):
                 position=0,
             ) as pbar:
                 for bidx, batch in enumerate(dataset_val_iter):
+<<<<<<< HEAD
                     compute_full_loss = mode_cfg.get("compute_full_validation_loss", True)
                     if compute_full_loss or is_diffusion:
                         batch.to_device(self.device)
@@ -834,6 +994,11 @@ class Trainer(TrainerBase):
                         chunk_size = mode_cfg.forecast.get("chunk_size", len(output_idxs))
                         chunks = self._get_forecast_step_chunks(output_idxs, chunk_size)
                         batch.to_device_for_chunked_inference(self.device, chunks[-1])
+=======
+                    # in chunked inference the data is pushed to the device also in chunks
+                    if mode_cfg.forecast.get("chunk_size") is None:
+                        batch.to_device(self.device)
+>>>>>>> origin/develop
 
                     # evaluate model
                     with torch.autocast(
@@ -854,6 +1019,7 @@ class Trainer(TrainerBase):
                                 self.model,
                             )
 
+<<<<<<< HEAD
                         preds, targets_and_auxs = self._process_validation_chunks(
                             batch,
                             mode_cfg,
@@ -882,6 +1048,50 @@ class Trainer(TrainerBase):
                                 if mode_cfg.get("output", {}).get("normalized_samples", False)
                                 else self.dataset_val.denormalize_target_channels
                             )
+=======
+                        # standard validation/inference
+                        if mode_cfg.forecast.get("chunk_size") is None:
+                            if self.ema_model is None:
+                                preds = self.model(
+                                    self.model_params,
+                                    batch.get_source_samples(),
+                                    batch.get_output_idxs(),
+                                )
+                            else:
+                                preds = self.ema_model.forward_eval(
+                                    self.model_params,
+                                    batch.get_source_samples(),
+                                    batch.get_output_idxs(),
+                                )
+
+                        # chunked model evaluation across forceast steps (for inference)
+                        else:
+                            self._process_validation_chunks(
+                                batch,
+                                mode_cfg,
+                                batch_size,
+                                mini_epoch,
+                                bidx,
+                                targets_and_auxs,
+                                denormalize_data_fct,
+                            )
+
+                    # compute validation loss and write output if not in chunked inference mode
+                    # where no loss is computed and writing is done per chunk
+                    if mode_cfg.forecast.get("chunk_size") is None:
+                        # compute validation loss
+                        _ = self.loss_calculator_val.compute_loss(
+                            preds=preds,
+                            targets_and_aux=targets_and_auxs,
+                            metadata=extract_batch_metadata(batch),
+                        )
+
+                        # write output
+                        num_samples_write = (
+                            mode_cfg.get("output", {}).get("num_samples", 0) * batch_size
+                        )
+                        if bidx < num_samples_write:
+>>>>>>> origin/develop
                             write_output(
                                 self.cf,
                                 mode_cfg,
@@ -892,6 +1102,7 @@ class Trainer(TrainerBase):
                                 batch,
                                 preds,
                                 targets_and_auxs,
+<<<<<<< HEAD
                             )
                             # Dedicated inference writers (see EXTRA_INFERENCE_WRITERS)
                             if self.cf.stage == "inference":
@@ -915,12 +1126,19 @@ class Trainer(TrainerBase):
                         metadata=extract_batch_metadata(batch),
                     )
                     pbar.update(batch_size * self.cf.world_size)
+=======
+                                mode_cfg.forecast.get("chunk_size") is not None,
+                            )
+
+                    pbar.update(batch_size)
+>>>>>>> origin/develop
 
                     if (bidx * batch_size) > mode_cfg.samples_per_mini_epoch:
                         break
 
-                self._log_terminal(0, mini_epoch, VAL)
-                self._log(VAL)
+                if mode_cfg.forecast.get("chunk_size") is None:
+                    self._log_terminal(0, mini_epoch, VAL)
+                    self._log(VAL)
 
         # avoid that there is a systematic bias in the validation subset
         self.dataset_val.advance()
@@ -1180,13 +1398,19 @@ class Trainer(TrainerBase):
                 self.train_logger.add_logs(stage, samples, losses_all, stddev_all)
 
             elif self.cf.general.istep >= 0:
+                elapsed_time = time.time() - self.t_training_start
                 self.train_logger.add_logs(
                     stage,
                     samples,
                     losses_all,
                     stddev_all,
                     avg_loss=avg_loss,
+<<<<<<< HEAD
                     lr=self.lr_schedulers[0].get_lr(),
+=======
+                    lr=self.lr_scheduler.get_lr(),
+                    elapsed_training_time_seconds=elapsed_time,
+>>>>>>> origin/develop
                 )
 
         loss_calculator.loss_hist = []

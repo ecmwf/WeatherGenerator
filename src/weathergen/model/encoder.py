@@ -168,9 +168,17 @@ class EncoderModule(torch.nn.Module):
         )
         intermediates.extend(global_intermediates)
 
+<<<<<<< HEAD
         tokens_global = self.ln(tokens_global)
 
         return tokens_global, posteriors, intermediates
+=======
+        # recover batch and input step dimensions
+        num_steps_input = batch.get_num_source_steps()
+        tokens = tokens_global.reshape(len(batch), num_steps_input, *tokens_global.shape[1:])
+
+        return tokens, posteriors
+>>>>>>> origin/develop
 
     def interpolate_latents(self, tokens: torch.Tensor) -> (torch.Tensor, torch.Tensor):
         """ "
@@ -322,7 +330,7 @@ class EncoderModule(torch.nn.Module):
 
         cell_lens = torch.sum(batch.tokens_lens, 2).flatten()
 
-        num_steps_input = batch.get_num_steps()
+        num_steps_input = batch.get_num_source_steps()
         rs = num_steps_input * len(batch)
 
         # create dedicated auxiliary tokens and prepend them to the spatial tokens

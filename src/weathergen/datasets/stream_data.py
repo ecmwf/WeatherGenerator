@@ -54,6 +54,7 @@ class StreamData:
 
     def __init__(
         self,
+        stage: Stage,
         idx: int,
         input_steps: int,
         output_steps: int,
@@ -78,6 +79,8 @@ class StreamData:
         -------
         None
         """
+
+        self.stage = stage
 
         self.mask_value = 0.0
 
@@ -114,7 +117,9 @@ class StreamData:
         self.source_idxs_embed_pe = [torch.tensor([]) for _ in range(self.input_steps)]
 
     def pin_memory(self):
-        """Pin all tensors in this StreamData object to CPU pinned memory"""
+        """
+        Pin all tensors in this StreamData object to CPU pinned memory
+        """
 
         # Pin target tensors
         self.target_coords = _pin_tensor_list(self.target_coords)
@@ -173,15 +178,25 @@ class StreamData:
 
         return self
 
+<<<<<<< HEAD
     def clear_target_coordinates(self, target_steps: list[int]) -> None:
         """Release decoder coordinates for forecast steps that have been processed."""
+=======
+    def del_target_coordinates(self, target_steps: list[int]) -> None:
+        """
+        Delete decoder coordinates for the specified target steps
+        """
+>>>>>>> origin/develop
         for step in target_steps:
             self.target_coords[step] = torch.empty(0)
             self.target_coords_lens[step] = torch.empty(0, dtype=torch.int32)
 
     def add_source(
         self,
+<<<<<<< HEAD
         stage: Stage,
+=======
+>>>>>>> origin/develop
         step: int,
         ss_raw: IOReaderData,
         ss_lens: torch.Tensor,
@@ -205,7 +220,11 @@ class StreamData:
 
         assert step < self.input_steps
 
+<<<<<<< HEAD
         if stage == TRAIN:
+=======
+        if self.stage == TRAIN:
+>>>>>>> origin/develop
             del ss_raw
             ss_raw = None
 
@@ -271,6 +290,45 @@ class StreamData:
         targets: list,
         target_coords_raw: torch.Tensor,
         times_raw: torch.Tensor,
+        is_spoof: bool,
+    ) -> None:
+        """
+        Add data for target for one input.
+
+        Parameters
+        ----------
+        fstep : int
+            forecast step
+        targets : torch.tensor( number of healpix cells )
+            [ torch.tensor( num tokens, channels) ]
+              Target data for loss computation
+        targets_lens : torch.tensor( number of healpix cells)
+            length of targets per cell
+        target_coords : list( number of healpix cells)
+            [ torch.tensor( points per cell, 105) ]
+              target coordinates
+        target_times : list( number of healpix cells)
+            [ torch.tensor( points per cell) ]
+              absolute target times
+
+        Returns
+        -------
+        None
+        """
+
+        self.target_tokens[fstep] = targets
+        self.target_times_raw[fstep] = times_raw
+        self.target_coords_raw[fstep] = target_coords_raw
+
+        self.target_is_spoof[fstep] = is_spoof
+
+    def add_target_coords(
+        self,
+        fstep: int,
+        times_raw: torch.Tensor,
+        target_coords_raw: torch.Tensor,
+        target_coords: torch.Tensor,
+        target_coords_per_cell: torch.Tensor,
         idxs_inv: torch.Tensor,
         is_spoof: bool,
     ) -> None:
@@ -300,6 +358,7 @@ class StreamData:
         None
         """
 
+<<<<<<< HEAD
         if stage == TRAIN:
             del idxs_inv
             idxs_inv = None
@@ -344,9 +403,16 @@ class StreamData:
         -------
         None
         """
+=======
+        self.target_times_raw[fstep] = times_raw
+        self.target_coords_raw[fstep] = target_coords_raw
+>>>>>>> origin/develop
 
         self.target_coords[fstep] = target_coords
         self.target_coords_lens[fstep] = target_coords_per_cell
+
+        if self.stage != TRAIN:
+            self.idxs_inv[fstep] = idxs_inv
 
         self.target_is_spoof[fstep] = is_spoof
 
@@ -365,9 +431,10 @@ class StreamData:
         """
 
         # cat over forecast steps
-        target_coords_empty = torch.cat(self.target_coords_lens).sum() == 0
-        target_tokens_empty = torch.cat(self.target_tokens).sum() == 0
-        return target_coords_empty and target_tokens_empty
+        is_empty = torch.cat(self.target_coords_lens).sum() == 0
+        if self.stage == TRAIN:
+            is_empty = is_empty and torch.cat(self.target_tokens).sum() == 0
+        return is_empty
 
     def source_empty(self) -> bool:
         """
@@ -465,6 +532,18 @@ class StreamData:
         """
         return any(self.source_is_spoof) or self.target_is_spoof[step]
 
+    def get_num_source_steps(self) -> int:
+        """
+        Get number of input/source steps
+        """
+        return len(self.source_tokens_cells)
+
+    def get_num_target_steps(self) -> int:
+        """
+        Get number of target steps
+        """
+        return len(self.target_tokens)
+
 
 def spoof(healpix_level: int, datetime, geoinfo_size, num_channels) -> IOReaderData:
     """
@@ -478,11 +557,14 @@ def spoof(healpix_level: int, datetime, geoinfo_size, num_channels) -> IOReaderD
     lons, lats = hp.healpix_to_lonlat(
         np.arange(0, num_healpix_cells), 2**healpix_level, dx=dx, dy=dy, order="nested"
     )
+<<<<<<< HEAD
     coords = np.stack([lats.deg, lons.deg], axis=-1, dtype=np.float32)
     # spoof two tokens to avoid unnecessary computational load
     coords = coords[np.random.choice(coords.shape[0], size=2, replace=False)]
 
     geoinfos = np.zeros((coords.shape[0], geoinfo_size), dtype=np.float32)
+=======
+>>>>>>> origin/develop
 
     coords = np.stack([lats.deg, lons.deg], axis=-1, dtype=np.float32)
     # spoof two tokens to avoid unnecessary computational load

@@ -13,8 +13,12 @@ import torch
 from flash_attn import flash_attn_func, flash_attn_varlen_func
 from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 
+<<<<<<< HEAD
 from weathergen.model.layers import LinearNormConditioning
 from weathergen.model.norms import AdaLayerNorm, AdaLNZero, RMSNorm
+=======
+from weathergen.model.norms import AdaLayerNorm, RMSNorm
+>>>>>>> origin/develop
 from weathergen.model.positional_encoding import rotary_pos_emb_2d
 
 """
@@ -54,8 +58,11 @@ class MultiSelfAttentionHeadVarlen(torch.nn.Module):
         norm_eps=1e-5,
         attention_dtype=torch.bfloat16,
         with_2d_rope=False,
+<<<<<<< HEAD
         use_xsa=False,
         rope_2d_base=10000.0,
+=======
+>>>>>>> origin/develop
     ):
         super(MultiSelfAttentionHeadVarlen, self).__init__()
 
@@ -64,10 +71,14 @@ class MultiSelfAttentionHeadVarlen(torch.nn.Module):
         self.with_flash = with_flash
         self.softcap = softcap
         self.with_residual = with_residual
+<<<<<<< HEAD
         self.use_xsa = use_xsa
         self.with_2d_rope = with_2d_rope
         self.rope_2d_base = rope_2d_base
         self.use_xsa = use_xsa
+=======
+        self.with_2d_rope = with_2d_rope
+>>>>>>> origin/develop
 
         assert dim_embed % num_heads == 0
         self.dim_head_proj = dim_embed // num_heads if dim_head_proj is None else dim_head_proj
@@ -102,7 +113,11 @@ class MultiSelfAttentionHeadVarlen(torch.nn.Module):
 
         assert with_flash, "Only flash attention supported at the moment"
 
+<<<<<<< HEAD
     def forward(self, x, x_lens, ada_ln_aux=None, coords=None, max_lens=None, **kwargs):
+=======
+    def forward(self, x, x_lens, ada_ln_aux=None, coords=None, max_lens=None):
+>>>>>>> origin/develop
         # max_lens (q, kv) as python ints, passed in by the caller,
         # else computed here with a gpu to cpu sync
         if self.with_residual:
@@ -119,7 +134,11 @@ class MultiSelfAttentionHeadVarlen(torch.nn.Module):
         if self.with_2d_rope:
             if coords is None:
                 raise ValueError("coords must be provided when with_2d_rope=True")
+<<<<<<< HEAD
             qs, ks = rotary_pos_emb_2d(qs, ks, coords, base=self.rope_2d_base, unsqueeze_dim=1)
+=======
+            qs, ks = rotary_pos_emb_2d(qs, ks, coords, unsqueeze_dim=1)
+>>>>>>> origin/develop
 
         # set dropout rate according to training/eval mode as required by flash_attn
         dropout_rate = self.dropout_rate if self.training else 0.0
@@ -254,11 +273,15 @@ class MultiSelfAttentionHeadLocal(torch.nn.Module):
         dim_aux=None,
         norm_eps=1e-5,
         attention_dtype=torch.bfloat16,
+<<<<<<< HEAD
         use_xsa=False,
         with_2d_rope=False,
         is_dit=False,
         dit_is_cond=False,
         rope_2d_base=10000.0,
+=======
+        with_2d_rope=False,
+>>>>>>> origin/develop
     ):
         super(MultiSelfAttentionHeadLocal, self).__init__()
 
@@ -266,11 +289,15 @@ class MultiSelfAttentionHeadLocal(torch.nn.Module):
         self.with_flash = with_flash
         self.softcap = softcap
         self.with_residual = with_residual
+<<<<<<< HEAD
         self.use_xsa = use_xsa
         self.with_2d_rope = with_2d_rope
         self.rope_2d_base = rope_2d_base
         self.dtype = attention_dtype
         self.use_xsa = use_xsa
+=======
+        self.with_2d_rope = with_2d_rope
+>>>>>>> origin/develop
 
         assert dim_embed % num_heads == 0
         self.dim_head_proj = dim_embed // num_heads if dim_head_proj is None else dim_head_proj
@@ -354,7 +381,11 @@ class MultiSelfAttentionHeadLocal(torch.nn.Module):
         if self.with_2d_rope:
             if coords is None:
                 raise ValueError("coords must be provided when with_2d_rope=True")
+<<<<<<< HEAD
             qs, ks = rotary_pos_emb_2d(qs, ks, coords, base=self.rope_2d_base, unsqueeze_dim=1)
+=======
+            qs, ks = rotary_pos_emb_2d(qs, ks, coords, unsqueeze_dim=1)
+>>>>>>> origin/develop
 
         outs = self.flex_attention(qs, ks, vs, block_mask=self.block_mask).transpose(1, 2)
 
@@ -433,9 +464,13 @@ class MultiCrossAttentionHeadVarlen(torch.nn.Module):
         self.dtype = attention_dtype
         assert with_flash, "Only flash attention supported at the moment"
 
+<<<<<<< HEAD
     def forward(
         self, x_q, x_kv, x_q_lens=None, x_kv_lens=None, ada_ln_aux=None, max_lens=None, **kwargs
     ):
+=======
+    def forward(self, x_q, x_kv, x_q_lens=None, x_kv_lens=None, ada_ln_aux=None, max_lens=None):
+>>>>>>> origin/develop
         # max_lens (q, kv) as python ints, passed in by the caller,
         # else computed here with a gpu to cpu sync
         if self.with_residual:
@@ -612,6 +647,7 @@ class MultiSelfAttentionHead(torch.nn.Module):
         dim_aux=None,
         norm_eps=1e-5,
         attention_dtype=torch.bfloat16,
+<<<<<<< HEAD
         use_xsa=False,
         with_2d_rope=False,
         is_dit=False,  # should only be True for diffusion model
@@ -621,6 +657,9 @@ class MultiSelfAttentionHead(torch.nn.Module):
         # or output of the attention layer
         dit_is_cond=False,
         rope_2d_base=10000.0,
+=======
+        with_2d_rope=False,
+>>>>>>> origin/develop
     ):
         super(MultiSelfAttentionHead, self).__init__()
 
@@ -629,10 +668,14 @@ class MultiSelfAttentionHead(torch.nn.Module):
         self.softcap = softcap
         self.dropout_rate = dropout_rate
         self.with_residual = with_residual
+<<<<<<< HEAD
         self.use_xsa = use_xsa
         self.with_2d_rope = with_2d_rope
         self.rope_2d_base = rope_2d_base
         self.use_xsa = use_xsa
+=======
+        self.with_2d_rope = with_2d_rope
+>>>>>>> origin/develop
 
         assert dim_embed % num_heads == 0
         self.dim_head_proj = dim_embed // num_heads if dim_head_proj is None else dim_head_proj
@@ -712,7 +755,11 @@ class MultiSelfAttentionHead(torch.nn.Module):
         if self.with_2d_rope:
             if coords is None:
                 raise ValueError("coords must be provided when with_2d_rope=True")
+<<<<<<< HEAD
             qs, ks = rotary_pos_emb_2d(qs, ks, coords, base=self.rope_2d_base, unsqueeze_dim=2)
+=======
+            qs, ks = rotary_pos_emb_2d(qs, ks, coords, unsqueeze_dim=2)
+>>>>>>> origin/develop
 
         # set dropout rate according to training/eval mode as required by flash_attn
         dropout_rate = self.dropout_rate if self.training else 0.0
