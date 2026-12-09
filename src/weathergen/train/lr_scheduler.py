@@ -58,7 +58,7 @@ class LearningRateScheduler:
 
         assert lr_cfg.lr_final_decay >= lr_cfg.lr_final
 
-        if lr_cfg.parallel_scaling_policy == "constant":
+        if lr_cfg.parallel_scaling_policy in ("constant", "const"):  # "const": develop name
             kappa = 1
         elif lr_cfg.parallel_scaling_policy == "sqrt":
             kappa = np.sqrt(batch_size * self.world_size)

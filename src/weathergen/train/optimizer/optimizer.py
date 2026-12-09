@@ -66,7 +66,7 @@ def _muon_adjust_lr_factor(shape, adjust_lr_fn: str) -> float:
 
 class AdamW:
     """
-    Single torch.optim.AdamW optimizer over all of the model's parameters.
+    Single torch.optim.AdamW fused optimizer over all of the model's parameters.
     """
 
     def __init__(self, model: torch.nn.Module, optimizer_cfg, shared_lr_cfg, kappa: float):
