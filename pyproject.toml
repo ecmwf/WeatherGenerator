@@ -82,13 +82,16 @@ dev = [
 [project.optional-dependencies]
 
 cpu = [
-  'torch==2.9.1',
+  'torch==2.13.0',
 ]
 
 gpu = [
-  "torch==2.9.1; sys_platform == 'linux'",
+  "torch==2.13.0; sys_platform == 'linux'",
   # flash-attn also has a torch dependency.
-  "flash-attn",
+  # Restricted to aarch64: there is no published flash-attn 2 wheel for torch 2.13, and the
+  # only one we have is built from source for GH200 (see [tool.uv.sources]).
+  # To restore x86_64 GPU support, add an x86_64 wheel below and drop the marker.
+  "flash-attn; platform_machine == 'aarch64'",
 ]
 
 
@@ -175,10 +178,11 @@ link-mode = "symlink"
 # See https://docs.astral.sh/uv/reference/settings/#exclude-newer
 # TODO: pytorch does not publish valid release timestamps, so sadly it does not work.
 exclude-newer = "2026-04-27T00:00:00Z"
+# torch 2.13 (and its triton pin) were released after the cutoff above.
+exclude-newer-package = { triton = "2026-07-15T00:00:00Z", torch = "2026-07-15T00:00:00Z" }
 
-# torch 2.9.1 pulls nvidia-nccl-cu12==2.27.5. Override
-# torch's pin UP to 2.29 (newer than 2.27.5 = ABI-safe direction). See issue #<TODO>.
-override-dependencies = ["nvidia-nccl-cu12>=2.29; sys_platform == 'linux'"]
+# Keep NCCL at >= 2.29 (only ever override torch's pin upwards, the ABI-safe direction).
+override-dependencies = ["nvidia-nccl-cu13>=2.29; sys_platform == 'linux'"]
 
 # The minimum version of uv required.
 # It is tightly controlled because the format of uv.lock has changed
@@ -243,19 +247,20 @@ weathergen-metrics = { workspace = true }
 weathergen-readers-extra = { workspace = true }
 
 
+# flash-attn 2.8.3 compiled against torch 2.13.0+cu130 for sm90 (GH200) on Jupiter
+# (Stages/2026, GCC 14.3, CUDA 13.0, FLASH_ATTN_CUDA_ARCHS=90). Upstream publishes no
+# wheels for torch>2.9. There is no official support for flash-attn on macos.
 flash-attn = [
-  { url = "https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3/flash_attn-2.8.3+cu12torch2.9cxx11abiTRUE-cp312-cp312-linux_aarch64.whl", marker = "sys_platform == 'linux' and platform_machine == 'aarch64'" },
-  { url = "https://github.com/cathalobrien/get-flash-attn/releases/download/v0.1-alpha/flash_attn-2.8.3+cu12torch2.9cxx11abiFALSE-cp312-cp312-linux_x86_64.whl", marker = "sys_platform == 'linux'  and platform_machine == 'x86_64'" },
-  # There is no official support for flash-attn on macos
+  { path = "/e/project1/weatherai/wheels/flash-attn-2.8.3-torch2.13-cu130-sm90/flash_attn-2.8.3-cp312-cp312-linux_aarch64.whl", marker = "sys_platform == 'linux' and platform_machine == 'aarch64'" },
 ]
 
 torch = [
 # Explicit pin for GPU
-  { url = "https://download-r2.pytorch.org/whl/cu126/torch-2.9.1+cu126-cp312-cp312-manylinux_2_28_aarch64.whl", marker = 'sys_platform == "linux" and platform_machine == "aarch64"', extra="gpu" },
-  { url = "https://download-r2.pytorch.org/whl/cu126/torch-2.9.1+cu126-cp312-cp312-manylinux_2_28_x86_64.whl", marker = 'sys_platform == "linux"  and platform_machine == "x86_64"', extra="gpu" },
+  { url = "https://download-r2.pytorch.org/whl/cu130/torch-2.13.0%2Bcu130-cp312-cp312-manylinux_2_28_aarch64.whl", marker = 'sys_platform == "linux" and platform_machine == "aarch64"', extra="gpu" },
+  { url = "https://download-r2.pytorch.org/whl/cu130/torch-2.13.0%2Bcu130-cp312-cp312-manylinux_2_28_x86_64.whl", marker = 'sys_platform == "linux"  and platform_machine == "x86_64"', extra="gpu" },
 # Explicit pin for CPU.
-  { url = "https://download-r2.pytorch.org/whl/cpu/torch-2.9.1+cpu-cp312-cp312-manylinux_2_28_aarch64.whl",marker = "sys_platform == 'linux' and platform_machine == 'aarch64'",extra = "cpu" },
-  { url = "https://download-r2.pytorch.org/whl/cpu/torch-2.9.1+cpu-cp312-cp312-manylinux_2_28_x86_64.whl",marker = "sys_platform == 'linux' and platform_machine == 'x86_64'",extra = "cpu" },
+  { url = "https://download-r2.pytorch.org/whl/cpu/torch-2.13.0%2Bcpu-cp312-cp312-manylinux_2_28_aarch64.whl",marker = "sys_platform == 'linux' and platform_machine == 'aarch64'",extra = "cpu" },
+  { url = "https://download-r2.pytorch.org/whl/cpu/torch-2.13.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl",marker = "sys_platform == 'linux' and platform_machine == 'x86_64'",extra = "cpu" },
 
   # No acceleration for now.
   # TODO: explore pytorch + metal backend

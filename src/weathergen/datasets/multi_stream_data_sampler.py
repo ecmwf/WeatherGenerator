@@ -105,6 +105,9 @@ class MultiStreamDataSampler(torch.utils.data.IterableDataset):
         self.world_size = cf.world_size
         self.diffusion_model_conditioning = cf.get("diffusion", {}).get("conditioning", None)
         self.repeat_data = cf.data_loading.get("repeat_data_in_mini_epoch", False)
+        # replace empty stream windows with two dummy points (masked out of the loss), see
+        # https://github.com/pytorch/pytorch/issues/158719; not needed with torch>=2.13
+        self.spoof_empty_streams = cf.data_loading.get("spoof_empty_streams", False)
 
         # initialise healpix
         self.healpix_level = cf.healpix_level
@@ -624,16 +627,19 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
                 rdata = collect_datasources(stream_ds, idx, "source", self.rng)
 
                 if rdata.is_empty():
-                    # work around for https://github.com/pytorch/pytorch/issues/158719
-                    # create non-empty mean data instead of empty tensor
-                    time_win = self.time_window_handler.window(idx)
-                    rdata = spoof(
-                        self.healpix_level,
-                        time_win.start,
-                        stream_ds[0].get_geoinfo_size(),
-                        len(stream_ds[0].mean[stream_ds[0].source_idx]),
-                    )
-                    rdata.is_spoof = True
+                    if self.spoof_empty_streams:
+                        # create non-empty mean data instead of empty tensor
+                        time_win = self.time_window_handler.window(idx)
+                        rdata = spoof(
+                            self.healpix_level,
+                            time_win.start,
+                            stream_ds[0].get_geoinfo_size(),
+                            len(stream_ds[0].mean[stream_ds[0].source_idx]),
+                        )
+                        rdata.is_spoof = True
+                    else:
+                        # genuinely empty: keep it so the stream is skipped downstream
+                        rdata.is_spoof = False
 
                 input_data += [rdata]
 
@@ -647,16 +653,19 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
                 rdata = collect_datasources(stream_ds, step_forecast_dt, "target", self.rng)
 
                 if rdata.is_empty():
-                    # work around for https://github.com/pytorch/pytorch/issues/158719
-                    # create non-empty mean data instead of empty tensor
-                    time_win = self.time_window_handler.window(step_forecast_dt)
-                    rdata = spoof(
-                        self.healpix_level,
-                        time_win.start,
-                        stream_ds[0].get_geoinfo_size(),
-                        len(stream_ds[0].mean[stream_ds[0].target_idx]),
-                    )
-                    rdata.is_spoof = True
+                    if self.spoof_empty_streams:
+                        # create non-empty mean data instead of empty tensor
+                        time_win = self.time_window_handler.window(step_forecast_dt)
+                        rdata = spoof(
+                            self.healpix_level,
+                            time_win.start,
+                            stream_ds[0].get_geoinfo_size(),
+                            len(stream_ds[0].mean[stream_ds[0].target_idx]),
+                        )
+                        rdata.is_spoof = True
+                    else:
+                        # genuinely empty: keep it so the stream is skipped downstream
+                        rdata.is_spoof = False
 
                 output_data += [rdata]
 
