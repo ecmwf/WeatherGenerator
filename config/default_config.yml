@@ -126,8 +126,6 @@ general:
   # run_path, 
   # path_shared_
   
-  multiprocessing_method: "fork"
-
   desc: ""
   run_id: ???
   run_history: []
