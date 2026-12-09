@@ -1,6 +1,6 @@
 #!/usr/bin/env -S uv run
 # /// script
-# dependencies = ["boto3<1.36", "certifi>=2026.10.19"]
+# dependencies = ["boto3<1.36", "certifi>=2026.10.19", "huggingface_hub>=0.34,<2"]
 # [tool.uv]
 # exclude-newer = "2026-11-16T00:00:00Z"
 # ///
@@ -18,11 +18,13 @@ import boto3
 import certifi
 from botocore import UNSIGNED
 from botocore.config import Config
+from huggingface_hub import hf_hub_download
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _ENDPOINT_URL = "https://object-store.os-api.cci1.ecmwf.int"
 _BUCKET = "weathergenerator-dev"
 _BUCKET_RELEASE = "weathergenerator-release"
+_HF_REPO_ID = "weathergen-dev/test-preprint-model"
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 logger = logging.getLogger(__name__)
@@ -40,10 +42,21 @@ def _refresh_atime_if_size_matches(path: Path, expected_size: int) -> bool:
     return True
 
 
+def _download_hf(run_id: str, epoch: int | None, repo_id: str, output_dir: Path) -> None:
+    """
+    Downloads the model config and checkpoint of a run from the <run_id>/ folder of a Hugging
+    Face model repository into output_dir/<run_id>/, skipping files that are already there.
+    """
+    epoch_id = "latest" if epoch is None else f"chkpt{epoch:05d}"
+    hf_hub_download(repo_id, f"{run_id}/model_{run_id}_{epoch_id}.json", local_dir=output_dir)
+    hf_hub_download(repo_id, f"{run_id}/{run_id}_{epoch_id}.chkpt", local_dir=output_dir)
+    logger.info("Downloaded model artifacts to %s", output_dir / run_id)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-id", required=True, help="Experiment run ID to download.")
-    parser.add_argument("--source", choices=("dev", "release"), default="dev")
+    parser.add_argument("--source", choices=("dev", "release", "hf"), default="dev")
     parser.add_argument(
         "--epoch",
         type=int,
@@ -55,6 +68,11 @@ def main() -> None:
         default=_REPO_ROOT / "models",
         help="Directory that will contain the downloaded run directory (default: %(default)s).",
     )
+    parser.add_argument(
+        "--repo-id",
+        default=_HF_REPO_ID,
+        help="Hugging Face model repository for --source hf (default: %(default)s).",
+    )
     parser.add_argument("--profile", help="Optional AWS profile name.")
     parser.add_argument("--bucket", default=os.environ.get("WEATHERGEN_S3_BUCKET"))
     parser.add_argument(
@@ -62,6 +80,9 @@ def main() -> None:
         default=os.environ.get("WEATHERGEN_S3_ENDPOINT", _ENDPOINT_URL),
     )
     args = parser.parse_args()
+    if args.source == "hf":
+        _download_hf(args.run_id, args.epoch, args.repo_id, args.output_dir.expanduser().resolve())
+        return
     if args.bucket is None:
         args.bucket = _BUCKET if args.source == "dev" else _BUCKET_RELEASE
 
