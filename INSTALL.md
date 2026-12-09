@@ -38,8 +38,9 @@ Inference looks for the model in `<path_shared_working_dir>/models/<run_id>/`, w
 uv run inference --from-run-id <run_id>
 ```
 
-Files that are already there are skipped. `--epoch <n>` downloads the checkpoint of epoch `n`
-instead of the latest one, and `--repo-id` selects another Hugging Face repository.
+Files that are already there are skipped. A different file with the same name is never
+overwritten. `--mini-epoch <n>` downloads the checkpoint of mini-epoch `n` instead of the latest
+one, which short runs do not have. `--repo-id` selects another Hugging Face repository.
 
 ## Share a model on Hugging Face
 
@@ -58,5 +59,6 @@ Check which files will be uploaded, then upload them:
 ```
 
 The files are taken from the model directory of the run, where inference looks for them.
-`--model-dir` uploads from another directory, and `--epoch <n>` uploads the checkpoint of
-epoch `n` instead of the latest one.
+`--model-dir` uploads from another directory, and `--mini-epoch <n>` uploads the checkpoint of
+mini-epoch `n` instead of the latest one, which short runs do not have. A missing repository is
+created as a private one, `--no-private` makes it public.

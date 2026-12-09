@@ -13,7 +13,8 @@ Upload the model config and checkpoint of a run to a Hugging Face model reposito
 
 The files are taken from the model directory of the run (get_path_model, as for inference)
 and uploaded with their names to the <run_id>/ folder of the repository, e.g.
-<run_id>/model_<run_id>_latest.json and <run_id>/<run_id>_latest.chkpt. They are downloaded
+<run_id>/model_<run_id>_latest.json and <run_id>/<run_id>_latest.chkpt. The repository is
+created if it does not exist, private unless --no-private is given. The files are downloaded
 again with:
     ./scripts/actions.sh download --source hf --run-id <run_id>
 
@@ -41,18 +42,23 @@ logger = logging.getLogger(__name__)
 _HF_REPO_ID = "weathergen-dev/test-preprint-model"
 
 
-def get_model_files(model_dir: Path, run_id: str, epoch: int | None) -> list[Path]:
+def get_model_files(model_dir: Path, run_id: str, mini_epoch: int | None) -> list[Path]:
     """
-    Returns the model config and checkpoint of the given epoch (latest if None) in model_dir.
+    Returns the model config and checkpoint of the given mini-epoch (latest if None) in
+    model_dir. If files are missing, the error lists the checkpoints that exist in model_dir.
     """
-    epoch_id = "latest" if epoch is None else f"chkpt{epoch:05d}"
+    epoch_id = "latest" if mini_epoch is None else f"chkpt{mini_epoch:05d}"
     files = [
         model_dir / f"model_{run_id}_{epoch_id}.json",
         model_dir / f"{run_id}_{epoch_id}.chkpt",
     ]
     missing = [f.name for f in files if not f.is_file()]
     if missing:
-        raise FileNotFoundError(f"Missing files in {model_dir}: {missing}")
+        available = sorted(p.name for p in model_dir.glob(f"{run_id}_*.chkpt"))
+        raise FileNotFoundError(
+            f"Missing files in {model_dir}: {missing}. Available checkpoints: "
+            f"{available or 'none'}. Select one with --mini-epoch <n>."
+        )
     return files
 
 
@@ -60,17 +66,28 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[1])
     parser.add_argument("--run-id", required=True, help="Run ID of the model to upload.")
     parser.add_argument(
-        "--epoch", type=int, help="Checkpoint epoch to upload; defaults to the latest checkpoint."
+        "--mini-epoch",
+        type=int,
+        help=(
+            "Mini-epoch of the checkpoint to upload, as in inference. Defaults to the latest "
+            "checkpoint, which runs only write every 250 batches within a mini-epoch."
+        ),
     )
     parser.add_argument("--repo-id", default=_HF_REPO_ID, help="Default: %(default)s.")
     parser.add_argument(
         "--model-dir", type=Path, help="Directory with the model files; defaults to the run's."
     )
+    parser.add_argument(
+        "--private",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Visibility of the repository if it is created; existing ones are unchanged.",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Only list the files to upload.")
     args = parser.parse_args()
 
     model_dir = args.model_dir or get_path_model(run_id=args.run_id)
-    files = get_model_files(model_dir.expanduser().resolve(), args.run_id, args.epoch)
+    files = get_model_files(model_dir.expanduser().resolve(), args.run_id, args.mini_epoch)
     for f in files:
         logger.info("%s (%.2f GB) -> %s/%s/", f, f.stat().st_size / 1e9, args.repo_id, args.run_id)
     if args.dry_run:
@@ -78,6 +95,7 @@ def main() -> None:
 
     api = HfApi()
     logger.info("Logged in to Hugging Face as %s", api.whoami()["name"])
+    api.create_repo(args.repo_id, repo_type="model", private=args.private, exist_ok=True)
     commit = api.create_commit(
         repo_id=args.repo_id,
         repo_type="model",
