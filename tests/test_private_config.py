@@ -96,3 +96,47 @@ def test_wrong_private_repo_env_var_raises(public_setup, monkeypatch, tmp_path):
 
     with pytest.raises(FileNotFoundError):
         paths.get_platform_env_script()
+
+
+def test_url_and_home_entries_in_data_paths(public_setup, monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    public_setup.parent.mkdir(parents=True)
+    public_setup.write_text(
+        "path_shared_working_dir: work\n"
+        "data_paths: [https://example.org/data, s3://bucket/data, '~/data', datasets]\n"
+    )
+
+    private_cf = config._load_private_conf()
+
+    repo_root = public_setup.parent.resolve()
+    assert list(private_cf.data_paths) == [
+        "https://example.org/data",
+        "s3://bucket/data",
+        str(tmp_path / "home" / "data"),
+        str(repo_root / "datasets"),
+    ]
+
+
+def test_private_conf_without_shared_working_dir(public_setup):
+    public_setup.parent.mkdir(parents=True)
+    public_setup.write_text("data_paths: [datasets]\n")
+
+    private_cf = config._load_private_conf()
+
+    assert private_cf.get("path_shared_working_dir") is None
+    assert list(private_cf.data_paths) == [str(public_setup.parent.resolve() / "datasets")]
+
+
+def test_stale_private_repo_env_var_ignored_with_explicit_conf(public_setup, monkeypatch, tmp_path):
+    monkeypatch.setenv("WEATHERGEN_PRIVATE_REPO_PATH", str(tmp_path / "missing"))
+    explicit_conf = write_private_conf(tmp_path / "explicit.yml", working_dir="/explicit/work")
+
+    assert config._load_private_conf(explicit_conf).path_shared_working_dir == "/explicit/work"
+
+
+def test_stale_private_repo_env_var_ignored_with_conf_env_var(public_setup, monkeypatch, tmp_path):
+    monkeypatch.setenv("WEATHERGEN_PRIVATE_REPO_PATH", str(tmp_path / "missing"))
+    env_conf = write_private_conf(tmp_path / "env.yml", working_dir="/env/work")
+    monkeypatch.setenv("WEATHERGEN_PRIVATE_CONF", str(env_conf))
+
+    assert config._load_private_conf().path_shared_working_dir == "/env/work"

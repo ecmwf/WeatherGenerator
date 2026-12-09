@@ -542,6 +542,18 @@ def _load_overwrite_conf(overwrite: Path | dict | DictConfig) -> DictConfig:
     return overwrite_config
 
 
+def _resolve_path(path: str, base_dir: Path) -> str:
+    """
+    Return path as a string, made absolute against base_dir if it is relative.
+
+    Entries with a URL scheme ("://") are returned unchanged and "~" is expanded first.
+    """
+    path = str(path)
+    if "://" in path:
+        return path
+    return str(base_dir / Path(path).expanduser())
+
+
 def _load_private_conf(private_home: Path | None = None) -> DictConfig:
     """
     Return the private configuration:
@@ -552,11 +564,9 @@ def _load_private_conf(private_home: Path | None = None) -> DictConfig:
         - the config of the HPC system, selected by hpc/platform-env.py
         - private_config.yaml in the root of this repository (public setup)
 
-    Relative paths in path_shared_working_dir and data_paths are relative to the directory of
-    the private config.
+    Relative paths in path_shared_working_dir (optional) and data_paths are relative to the
+    directory of the private config. Explicit configs never trigger the platform-env.py lookup.
     """
-    env_script_path = get_platform_env_script()
-
     if private_home is not None:
         _logger.info(f"Loading private config from {private_home}.")
 
@@ -564,7 +574,7 @@ def _load_private_conf(private_home: Path | None = None) -> DictConfig:
         private_home = Path(os.environ["WEATHERGEN_PRIVATE_CONF"])
         _logger.info(f"Loading private config from WEATHERGEN_PRIVATE_CONF:{private_home}.")
 
-    elif env_script_path is not None and env_script_path.is_file():
+    elif (env_script_path := get_platform_env_script()) is not None and env_script_path.is_file():
         _logger.info(f"Loading private config from platform-env.py: {env_script_path}.")
         # This code does many checks to ensure that any error message is surfaced.
         # Since it is a process call, it can be hard to diagnose the error.
@@ -607,8 +617,11 @@ def _load_private_conf(private_home: Path | None = None) -> DictConfig:
 
     private_cf = _check_datasets(private_cf)  # TODO: remove temp backward compatibility fix
     base_dir = private_home.resolve().parent
-    private_cf.path_shared_working_dir = str(base_dir / private_cf.path_shared_working_dir)
-    private_cf.data_paths = [str(base_dir / path) for path in private_cf.data_paths]
+    if private_cf.get("path_shared_working_dir") is not None:
+        private_cf.path_shared_working_dir = _resolve_path(
+            private_cf.path_shared_working_dir, base_dir
+        )
+    private_cf.data_paths = [_resolve_path(path, base_dir) for path in private_cf.data_paths]
 
     assert isinstance(private_cf, DictConfig)
     return private_cf
