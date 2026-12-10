@@ -31,11 +31,6 @@ evaluation:
   score_plots: [metric_plots]
   summary_dir: "./plots/"
   plot_ensemble: "members" #supported: false, "std", "minmax", "members"
-<<<<<<< HEAD
-  plot_score_maps: false #plot scores on a 2D maps. it slows down score computation
-  plot_score_animations: false #plot animations of score maps across forecast steps. it slows down score computation
-=======
->>>>>>> origin/develop
   print_summary: false #print out score values on screen. it can be verbose
   log_scale: false
   add_grid: false
@@ -53,16 +48,9 @@ default_streams:
     plotting:
       sample: [0]
       forecast_step: "all" #supported: "all", [1,2,3,...], "1-50" (equivalent of [1,2,3,...50])
-<<<<<<< HEAD
-      plot_maps: true
-      plot_histograms: false
-      plot_animations: true
-      plot_timeseries: false
-=======
       data_plots:
         - maps:
             predictions: [image, video]
->>>>>>> origin/develop
   CERRA:
     regions: ["europe"]
     channels: ["z_500", "t_850", "u_850"] #, "blah"]
@@ -72,17 +60,8 @@ default_streams:
     plotting:
       sample: [0]
       forecast_step: "all"
-<<<<<<< HEAD
-      plot_maps: true
-      plot_bias: false
-      plot_target: false
-      plot_histograms: true
-      plot_animations: true
-      plot_timeseries: false
-=======
       data_plots:
         - maps:
             predictions: [image, video]
         - histograms: [image, video]
->>>>>>> origin/develop
       
