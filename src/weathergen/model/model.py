@@ -22,7 +22,7 @@ import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
 
 from weathergen.common.config import Config
-from weathergen.datasets.batch import BatchSamples, ModelBatch
+from weathergen.datasets.batch import BatchSamples
 from weathergen.datasets.utils import healpix_verts_rots, r3tos2
 from weathergen.model.diffusion import (
     DiffusionForecastEngine,
@@ -79,13 +79,8 @@ class ModelParams(torch.nn.Module):
         )
         self.pe_global = torch.nn.Parameter(pe, requires_grad=False)
 
-<<<<<<< HEAD
         # rope coordinates used by encoder (rope_2D) or forecast engine (fe_rope_2D)
         self.rope_2D = cf.get("rope_2D", False) or bool(cf.get("fe_rope_2D", None))
-=======
-        # RoPE coordinates
-        self.rope_2D = cf.get("rope_2D", False)
->>>>>>> origin/develop
         if self.rope_2D:
             self.num_extra_tokens = cf.num_register_tokens + cf.num_class_tokens
             total_tokens = (
@@ -425,21 +420,10 @@ class Model(torch.nn.Module):
             ]
 
         if "LossPhysical" in loss_terms:
-<<<<<<< HEAD
-            for i_stream, (stream_name, si) in enumerate(cf.streams.items()):
-                # skip decoder for streams that are not physically reconstructed
-                # (forcing/input-only, or explicit reconstruct: false -> JEPA-only target)
-                if not is_stream_reconstructed(si):
-                    continue
-
-                # skip decoder for streams that are not physically reconstructed
-                # (forcing/input-only, or explicit reconstruct: false -> JEPA-only target)
-                if not is_stream_reconstructed(si):
-=======
             for i_stream, (stream_name, si) in enumerate(self.streams.items()):
-                # skip decoder if channels are empty
-                if is_stream_forcing(si):
->>>>>>> origin/develop
+                # skip decoder for streams that are not physically reconstructed
+                # (forcing/input-only, or explicit reconstruct: false -> JEPA-only target)
+                if not is_stream_reconstructed(si):
                     continue
 
                 # skip for the moment to ensure target embedding and tte exist (ordering of
@@ -531,21 +515,10 @@ class Model(torch.nn.Module):
                     )
 
             # iterate again to setup shared spatial pred heads if specified in config
-<<<<<<< HEAD
-            for i_stream, (stream_name, si) in enumerate(cf.streams.items()):
-                # skip decoder for streams that are not physically reconstructed
-                # (forcing/input-only, or explicit reconstruct: false -> JEPA-only target)
-                if not is_stream_reconstructed(si):
-                    continue
-
-                # skip decoder for streams that are not physically reconstructed
-                # (forcing/input-only, or explicit reconstruct: false -> JEPA-only target)
-                if not is_stream_reconstructed(si):
-=======
             for i_stream, (stream_name, si) in enumerate(self.streams.items()):
-                # skip decoder if channels are empty
-                if is_stream_forcing(si):
->>>>>>> origin/develop
+                # skip decoder for streams that are not physically reconstructed
+                # (forcing/input-only, or explicit reconstruct: false -> JEPA-only target)
+                if not is_stream_reconstructed(si):
                     continue
 
                 pred_spatial_shared = si.get("pred_spatial_shared")
@@ -773,39 +746,10 @@ class Model(torch.nn.Module):
             z_pre_norm=tokens,
         )
 
-<<<<<<< HEAD
     def forward(
         self,
         model_params: ModelParams,
         samples_or_output: BatchSamples | ModelOutput,
-=======
-    def get_latent_from_input(self, batch: BatchSamples, model_params: ModelParams):
-        """
-        Get initial latent space representation either from physical space source samples through
-        the encoder or directly when latent state is provided (e.g. for incremental rollout).
-        """
-
-        # physical space source samples
-        if len(batch.latent) == 0:
-            source_samples = batch
-            tokens, posteriors = self.encoder(model_params, batch)
-            # collapse along input step dimension
-            tokens = tokens.sum(axis=1)
-        # latent space is provided, so just extract
-        else:
-            source_samples = batch.batch_samples
-            tokens, posteriors = (
-                batch.latent[-1]["latent_state"].z_pre_norm,
-                None,
-            )
-
-        return source_samples, tokens, posteriors
-
-    def forward(
-        self,
-        model_params: ModelParams,
-        batch: BatchSamples,
->>>>>>> origin/develop
         forecast_steps: list[int],
     ) -> ModelOutput:
         """Forward pass of the model
@@ -818,20 +762,9 @@ class Model(torch.nn.Module):
         Returns:
             A list containing all prediction results
         """
-<<<<<<< HEAD
         source_samples, tokens, posteriors, intermediates = self._get_initial_conditions(
             samples_or_output, model_params
         )
-=======
-
-        source_samples, tokens, posteriors = self.get_latent_from_input(batch, model_params)
-
-        # output_idxs start with output_offset
-        global_steps = source_samples.get_output_idxs()
-        forecast_offset = global_steps[0]
-
-        output = ModelOutput(forecast_steps, forecast_offset, source_samples)
->>>>>>> origin/develop
 
         # output_idxs start with output_offset
         global_steps = source_samples.get_output_idxs()
@@ -852,7 +785,6 @@ class Model(torch.nn.Module):
 
         # Allow for pushforward trick
         p_fwd = self.cf.training_config.get("forecast", {}).get("pushforward", False)
-<<<<<<< HEAD
 
         # roll-out in latent space, iterate and generate output over requested output steps
         for step in forecast_steps:
@@ -885,28 +817,6 @@ class Model(torch.nn.Module):
             output = decode_spec.decode(
                 self, model_params, step, tokens, source_samples, output, intermediates
             )
-=======
-        # roll-out in latent space, iterate and generate output over requested output steps
-        for step in forecast_steps:
-            without_grad = p_fwd and self.training and step != forecast_steps[-1]
-            if without_grad:
-                with torch.no_grad():
-                    tokens = self.forecast_engine(tokens, step, model_params.rope_coords)
-                continue
-
-            tokens = self.forecast_engine(tokens, step, model_params.rope_coords)
-
-            # decoder predictions
-            output.add_latent(
-                output.chunk_idx(step),
-                "latent_state",
-                self.tokens_to_latent_state(None, tokens),
-            )
-            output = self.predict_decoders(model_params, step, tokens, source_samples, output)
-
-            # latent predictions (raw and with SSL heads)
-            output = self.predict_latent(model_params, step, tokens, batch, output)
->>>>>>> origin/develop
 
         return output
 
@@ -919,7 +829,7 @@ class Model(torch.nn.Module):
         if len(latent) == 0:
             tokens, posteriors, intermediates = self.encoder(model_params, source_samples)
             # recover batch dimension and separate input_steps
-            shape = (len(source_samples), source_samples.get_num_steps(), *tokens.shape[1:])
+            shape = (len(source_samples), source_samples.get_num_source_steps(), *tokens.shape[1:])
             # collapse along input step dimension
             tokens = tokens.reshape(shape)
             # reshape intermediates the same way as tokens
@@ -949,11 +859,10 @@ class Model(torch.nn.Module):
 
         step is the global forecast step, output converts it to the spaces it needs.
         """
-        # chunk_idx = output.chunk_idx(step)
         fstep_idx = output.fstep_idx(step)
 
         if out_step is None:
-            out_step = step
+            out_step = output.chunk_idx(step)
 
         tokens_post_norm = self.latent_pre_norm(tokens) if fstep_idx == 0 else None
         noise_pre_predictor_std = self.cf.get("noise_pre_predictor_std", 0)
@@ -966,7 +875,6 @@ class Model(torch.nn.Module):
             )
 
         latent_state = self.tokens_to_latent_state(tokens_post_norm, tokens)
-<<<<<<< HEAD
         output.add_latent_prediction(out_step, "latent_state", latent_state)
 
         # latent predictions for SSL training
@@ -986,7 +894,7 @@ class Model(torch.nn.Module):
                     predictor_out = head(fused_latent)
                     projections = self.deep_ssl_level_projections[name]
                     level_preds = [proj(predictor_out) for proj in projections]
-                    output.add_deep_latent_prediction(step, name, level_preds)
+                    output.add_deep_latent_prediction(out_step, name, level_preds)
             else:
                 # Teacher path: independent per-level prediction (no fusion)
                 level_preds_per_head: dict[str, list[torch.Tensor]] = {
@@ -998,14 +906,7 @@ class Model(torch.nn.Module):
                     for name, head in self.latent_heads.items():
                         level_preds_per_head[name].append(head(level_state))
                 for name, preds in level_preds_per_head.items():
-                    output.add_deep_latent_prediction(step, name, preds)
-=======
-        output.add_latent(output.chunk_idx(step), "latent_state", latent_state)
-
-        # latent predictions for SSL training
-        for name, head in self.latent_heads.items():
-            output.add_latent(output.chunk_idx(step), name, head(latent_state))
->>>>>>> origin/develop
+                    output.add_deep_latent_prediction(out_step, name, preds)
 
         return output
 
@@ -1034,10 +935,6 @@ class Model(torch.nn.Module):
         Returns:
             Prediction output tokens in physical representation for each target_coords.
         """
-<<<<<<< HEAD
-=======
-        chunk_idx = output.chunk_idx(step)
->>>>>>> origin/develop
         fstep_idx = output.fstep_idx(step)
 
         # Empty dicts evaluate to False in python
@@ -1045,7 +942,7 @@ class Model(torch.nn.Module):
             return output
 
         if out_step is None:
-            out_step = step
+            out_step = output.chunk_idx(step)
 
         # remove register  and class tokens
         tokens = tokens[:, self.num_aux_tokens :]
@@ -1056,14 +953,10 @@ class Model(torch.nn.Module):
         batch_size = tokens.shape[0]
         s = [batch_size, self.num_healpix_cells, self.cf.ae_local_num_queries, tokens.shape[-1]]
         # Add per-member batch offsets so that member i looks up its own rows in the
-<<<<<<< HEAD
         # flattened (batch_size * H, Q, D) tensor.  Without the offset every member
         # would index into [0, H) — i.e. always member 0's tokens — causing all
         # ensemble members to decode with identical features and produce identical
         # predictions.
-=======
-        # flattened (batch_size * H, Q, D) tensor.
->>>>>>> origin/develop
         batch_offsets = (
             torch.arange(batch_size, device=model_params.hp_nbours.device)[:, None, None]
             * self.num_healpix_cells
@@ -1149,13 +1042,9 @@ class Model(torch.nn.Module):
 
             # recover batch dimension (ragged, so as list)
             pred = torch.split(pred, t_coords_lens, dim=1)
-<<<<<<< HEAD
             # out_step (not chunk_idx derived from the constant `step`) so that decoding the
             # same real forecast step at several out_steps (e.g. one per ODE denoising step in
             # diffusion) doesn't repeatedly overwrite a single slot.
             output.add_physical_prediction(out_step, stream_name, pred)
-=======
-            output.add_physical_prediction(chunk_idx, stream_name, pred)
->>>>>>> origin/develop
 
         return output

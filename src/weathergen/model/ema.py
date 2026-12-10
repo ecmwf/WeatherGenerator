@@ -109,23 +109,8 @@ class EMAModel:
         # determine correct interpolation params
         beta = self.get_current_beta(cur_step, batch_size)
 
-<<<<<<< HEAD
         torch._foreach_mul_(self._ema_update_params, beta)
         torch._foreach_add_(self._ema_update_params, self._src_update_params, alpha=1.0 - beta)
-=======
-        for name, p_ema in self.ema_model.named_parameters():
-            p_src = self.src_params.get(name, None)
-            # Due to DDP only being applied only to the student the names may missmatch
-            # Thus, we check for the alternate naming scheme
-            p_src = self.src_params.get("module." + name, None) if p_src is None else p_src
-            if "identity" in name.lower():
-                continue
-            if p_src is None:
-                # EMA-only param or intentionally excluded
-                assert False, f"{name}: All parameters of the EMA model must be in the base model."
-
-            p_ema.lerp_(p_src, 1.0 - beta)
->>>>>>> origin/develop
 
     @torch.no_grad()
     def forward_eval(self, *args, **kwargs):

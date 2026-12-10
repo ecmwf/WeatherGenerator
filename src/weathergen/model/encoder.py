@@ -168,17 +168,9 @@ class EncoderModule(torch.nn.Module):
         )
         intermediates.extend(global_intermediates)
 
-<<<<<<< HEAD
         tokens_global = self.ln(tokens_global)
 
         return tokens_global, posteriors, intermediates
-=======
-        # recover batch and input step dimensions
-        num_steps_input = batch.get_num_source_steps()
-        tokens = tokens_global.reshape(len(batch), num_steps_input, *tokens_global.shape[1:])
-
-        return tokens, posteriors
->>>>>>> origin/develop
 
     def interpolate_latents(self, tokens: torch.Tensor) -> (torch.Tensor, torch.Tensor):
         """ "

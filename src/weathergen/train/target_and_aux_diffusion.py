@@ -70,7 +70,7 @@ class DiffusionLatentTargetEncoder(TargetAndAuxModuleBase):
             tokens, posteriors, intermediates = self.encoder.encoder(
                 model_params=model_params, batch=batch
             )
-            shape = (len(batch), batch.get_num_steps(), *tokens.shape[1:])
+            shape = (len(batch), batch.get_num_source_steps(), *tokens.shape[1:])
             tokens_multi = tokens.reshape(shape)
         # NOTE: must not set to train afterwards unless it was already in train
 

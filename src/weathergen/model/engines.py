@@ -28,11 +28,7 @@ from weathergen.model.embeddings import (
     StreamEmbedLinear,
     StreamEmbedTransformer,
 )
-<<<<<<< HEAD
 from weathergen.model.layers import MLP, KwargLayerNorm
-=======
-from weathergen.model.layers import MLP
->>>>>>> origin/develop
 from weathergen.model.utils import ActivationFactory, compile_block
 from weathergen.utils.utils import get_dtype
 
@@ -97,14 +93,10 @@ class EmbeddingEngine(torch.nn.Module):
 
         # iterate over all streams
         x_embeds = []
-<<<<<<< HEAD
         for stream_name in self.streams.keys():
             if type(self.embeds[stream_name]) is torch.nn.Identity:
                 continue
 
-=======
-        for stream_name in self.streams:
->>>>>>> origin/develop
             # collect all source tokens from all input_steps and all samples in the batch
             sdata = []
             for istep in range(num_steps_input):
@@ -451,10 +443,7 @@ class QueryAggregationEngine(torch.nn.Module):
                         norm_eps=self.cf.norm_eps,
                         attention_dtype=get_dtype(self.cf.attention_dtype),
                         with_2d_rope=self.cf.get("rope_2D", False),
-<<<<<<< HEAD
                         rope_2d_base=self.cf.get("rope_2D_base", 10000.0),
-=======
->>>>>>> origin/develop
                     )
                 )
             else:
@@ -514,10 +503,7 @@ class GlobalAssimilationEngine(torch.nn.Module):
         super(GlobalAssimilationEngine, self).__init__()
         self.cf = cf
         self.num_healpix_cells = num_healpix_cells
-<<<<<<< HEAD
         self.tap_global_layers = tap_global_layers
-=======
->>>>>>> origin/develop
 
         self.ae_global_blocks = torch.nn.ModuleList()
 
@@ -540,10 +526,7 @@ class GlobalAssimilationEngine(torch.nn.Module):
                         norm_eps=self.cf.norm_eps,
                         attention_dtype=get_dtype(self.cf.attention_dtype),
                         with_2d_rope=self.cf.get("rope_2D", False),
-<<<<<<< HEAD
                         rope_2d_base=self.cf.get("rope_2D_base", 10000.0),
-=======
->>>>>>> origin/develop
                     )
                 )
             else:
@@ -562,10 +545,7 @@ class GlobalAssimilationEngine(torch.nn.Module):
                         norm_eps=self.cf.norm_eps,
                         attention_dtype=get_dtype(self.cf.attention_dtype),
                         with_2d_rope=self.cf.get("rope_2D", False),
-<<<<<<< HEAD
                         rope_2d_base=self.cf.get("rope_2D_base", 10000.0),
-=======
->>>>>>> origin/develop
                     )
                 )
             # MLP block
@@ -739,14 +719,10 @@ class ForecastingEngine(ForecastEngineBase):
                             dim_aux=dim_aux,
                             norm_eps=self.cf.norm_eps,
                             attention_dtype=get_dtype(self.cf.attention_dtype),
-<<<<<<< HEAD
                             with_2d_rope=with_2d_rope,
                             rope_2d_base=self.cf.get("rope_2D_base", 10000.0),
                             is_dit=diff_cf.get("enabled", False),
                             dit_is_cond=self.conditioning == "ada_ln",
-=======
-                            with_2d_rope=self.cf.get("rope_2D", False),
->>>>>>> origin/develop
                         )
                     )
                 else:
@@ -765,7 +741,6 @@ class ForecastingEngine(ForecastEngineBase):
                             dim_aux=dim_aux,
                             norm_eps=self.cf.norm_eps,
                             attention_dtype=get_dtype(self.cf.attention_dtype),
-<<<<<<< HEAD
                             with_2d_rope=with_2d_rope,
                             rope_2d_base=self.cf.get("rope_2D_base", 10000.0),
                             is_dit=diff_cf.get("enabled", False),
@@ -789,9 +764,6 @@ class ForecastingEngine(ForecastEngineBase):
                             norm_eps=self.cf.norm_eps,
                             attention_dtype=get_dtype(self.cf.attention_dtype),
                             is_dit=diff_cf.get("enabled", False),
-=======
-                            with_2d_rope=self.cf.get("rope_2D", False),
->>>>>>> origin/develop
                         )
                     )
                 # Add MLP block
@@ -1033,10 +1005,7 @@ class TargetPredictionEngineClassic(nn.Module):
                     with_residual=True,
                     hidden_factor=self.tr_mlp_hidden_factor,
                     dropout_rate=pred_dropout_rate,  # Assuming dropout_rate is 0.1
-<<<<<<< HEAD
                     mlp_type=self.tr_mlp_type,
-=======
->>>>>>> origin/develop
                     norm_type=self.cf.norm_type,
                     dim_aux=(self.dim_coord_in if self.cf.pred_mlp_adaln else None),
                     norm_eps=self.cf.mlp_norm_eps,
@@ -1070,7 +1039,6 @@ class TargetPredictionEngineClassic(nn.Module):
             tokens_stream = tokens_stream.to(torch.float32)
             tcs_aux = tcs_aux.to(torch.float32) if tcs_aux is not None else None
 
-<<<<<<< HEAD
         for block in self.tte:
             if to_fp32:
                 tc_tokens = tc_tokens.to(torch.float32)
@@ -1087,41 +1055,6 @@ class TargetPredictionEngineClassic(nn.Module):
                 max_lens=(max_q, max_kv) if is_cross else (max_q, max_q),
                 use_reentrant=False,
             )
-=======
-        for ib, block in enumerate(self.tte):
-            if to_fp32:
-                tc_tokens = tc_tokens.to(torch.float32)
-            if self.cf.pred_self_attention and ib % 3 == 1:
-                tc_tokens = checkpoint(
-                    block,
-                    tc_tokens,
-                    tcs_lens,
-                    tcs_aux,
-                    max_lens=(max_q, max_q),
-                    use_reentrant=False,
-                )
-            elif isinstance(block, MultiCrossAttentionHeadVarlen):
-                tc_tokens = checkpoint(
-                    block,
-                    tc_tokens,
-                    tokens_stream,
-                    tcs_lens,
-                    tokens_lens,
-                    tcs_aux,
-                    max_lens=(max_q, max_kv),
-                    use_reentrant=False,
-                )
-            else:
-                tc_tokens = checkpoint(
-                    block,
-                    tc_tokens,
-                    tokens_stream,
-                    tcs_lens,
-                    tokens_lens,
-                    tcs_aux,
-                    use_reentrant=False,
-                )
->>>>>>> origin/develop
         return tc_tokens
 
 
@@ -1220,11 +1153,8 @@ class TargetPredictionEngine(nn.Module):
                         attention_kwargs=attention_kwargs,
                         with_adanorm=True,
                         dropout_rate=pred_dropout_rate,
-<<<<<<< HEAD
                         mlp_type=self.tr_mlp_type,
                         use_xsa=self.cf.get("use_xsa", False),
-=======
->>>>>>> origin/develop
                     )
                 )
             elif self.cf.decoder_type == "CrossAttentionConditioning":
@@ -1238,11 +1168,8 @@ class TargetPredictionEngine(nn.Module):
                         with_adanorm=False,
                         with_mlp=True,
                         dropout_rate=pred_dropout_rate,
-<<<<<<< HEAD
                         mlp_type=self.tr_mlp_type,
                         use_xsa=self.cf.get("use_xsa", False),
-=======
->>>>>>> origin/develop
                         attention_kwargs=attention_kwargs,
                     )
                 )
@@ -1257,11 +1184,8 @@ class TargetPredictionEngine(nn.Module):
                         with_adanorm=True,
                         with_mlp=True,
                         dropout_rate=pred_dropout_rate,
-<<<<<<< HEAD
                         mlp_type=self.tr_mlp_type,
                         use_xsa=self.cf.get("use_xsa", False),
-=======
->>>>>>> origin/develop
                         attention_kwargs=attention_kwargs,
                     )
                 )
