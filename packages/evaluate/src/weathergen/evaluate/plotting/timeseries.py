@@ -87,11 +87,7 @@ class Timeseries:
         ax.plot(valid_times, da_tars_ts.values, label=stream, linestyle="--")
         fig.suptitle(
             f"Timeseries Average - {region.capitalize()}",
-<<<<<<< HEAD
-            fontsize=13,
-=======
             fontsize="x-large",
->>>>>>> origin/develop
             fontweight="bold",
         )
         ax.set_ylabel(channel)

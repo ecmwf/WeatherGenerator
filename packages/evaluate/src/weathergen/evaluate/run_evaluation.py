@@ -331,10 +331,6 @@ def evaluate_from_config(cfg: dict, mlflow_client: MlflowClient | None) -> None:
     private_paths = cfg.get("private_paths")
     summary_dir = Path(cfg.evaluation.get("summary_dir", _DEFAULT_PLOT_DIR))
     metrics = cfg.evaluation.metrics
-<<<<<<< HEAD
-    regions = cfg.evaluation.get("regions", ["global"])
-    plot_score_maps = cfg.evaluation.get("plot_score_maps", False)
-=======
 
     # backward-compatibility with old way of specifying plotting options (bools) instead of lists:
     # TODO: remove this in a few weeks once all users moved to the new style.
@@ -343,7 +339,6 @@ def evaluate_from_config(cfg: dict, mlflow_client: MlflowClient | None) -> None:
 
     plot_score_options = get_plot_score_options(cfg.evaluation)
 
->>>>>>> origin/develop
     global_plotting_opts = cfg.get("global_plotting_options", {})
     default_streams = cfg.get("default_streams", {})
     max_workers = cfg.get("max_workers")  # global hard cap for parallel workers
@@ -362,6 +357,9 @@ def evaluate_from_config(cfg: dict, mlflow_client: MlflowClient | None) -> None:
             run["max_workers"] = max_workers
 
         for stream in run.get("streams", {}):
+            regions = cfg.evaluation.get(
+                "regions", run.get("streams", {}).get(stream, {}).get("regions", ["global"])
+            )
             tasks.append(
                 {
                     "run_id": run_id,

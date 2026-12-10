@@ -133,12 +133,6 @@ def hpy_cell_splits(coords: torch.tensor, hl: int):
     thetas, phis = theta_phi_to_standard_coords(coords)
     hpy_idxs = ang2pix(2**hl, thetas, phis, nest=True)
 
-<<<<<<< HEAD
-=======
-    # One lexicographic sort yields the cell grouping and the by-theta order within every cell
-    # at once. Sorting stably by cell and then stably by theta per cell gives the same
-    # permutation, since lexsort is stable and applies the last key as the primary one.
->>>>>>> origin/develop
     thetas_np = thetas.numpy() if isinstance(thetas, torch.Tensor) else np.asarray(thetas)
     idxs_ord = np.lexsort((thetas_np, hpy_idxs))
     counts = np.bincount(hpy_idxs, minlength=12 * 4**hl)
@@ -166,33 +160,16 @@ def hpy_splits(
         idxs_ord_lens: per cell, the length of each token
     """
 
-<<<<<<< HEAD
-=======
-    # data points per healpix cell, already ordered by theta within each cell
-    # (if token_size is exceeded the cell is split based on latitude)
->>>>>>> origin/develop
     # TODO: split by hierarchically traversing healpix scheme
     idxs_ord_flat, counts = hpy_cell_splits(coords, hl)
 
     num_cells = len(counts)
     if len(idxs_ord_flat) == 0:
-<<<<<<< HEAD
         return [[] for _ in range(num_cells)], [[] for _ in range(num_cells)]
 
     offset = (1 if pad_tokens else 0) + offset_step
 
     tokens_per_cell = -(-counts // token_size)
-=======
-        empty = [[] for _ in range(num_cells)]
-        return empty, [[] for _ in range(num_cells)]
-
-    # pad to token size *and* offset by +1 to account for the index 0 that is added for the padding
-    offset = (1 if pad_tokens else 0) + offset_step
-
-    tokens_per_cell = -(-counts // token_size)
-    # padding the tail of a cell to a whole number of tokens leaves gaps between cells, which
-    # stay zero and so index the padding row that the caller prepends to the data
->>>>>>> origin/develop
     slots_per_cell = tokens_per_cell * token_size if pad_tokens else counts
 
     # Scatter the sorted indices into one flat buffer instead of concatenating and splitting

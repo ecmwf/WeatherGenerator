@@ -40,10 +40,7 @@ from __future__ import annotations
 import logging
 
 import numpy as np
-<<<<<<< HEAD
-=======
 from scipy.interpolate import griddata
->>>>>>> origin/develop
 
 _logger = logging.getLogger(__name__)
 
@@ -333,11 +330,7 @@ def detect_grid_type(
     str | None
         ``"octahedral"``, ``"regular"``, or ``None`` if detection fails.
     """
-<<<<<<< HEAD
-    unique_lats = np.unique(lats)
-=======
     unique_lats = np.flip(np.sort(np.unique(lats)))
->>>>>>> origin/develop
     nlat = len(unique_lats)
 
     # Check global extent
@@ -353,14 +346,11 @@ def detect_grid_type(
         )
         return None
 
-<<<<<<< HEAD
-=======
     # Check N320 grid
     if nlat == 640 and len(lats) == 542080:
         _logger.debug("Detected N320.")
         return "reduced"
 
->>>>>>> origin/develop
     # Check octahedral reduced Gaussian
     expected_oct = sum(_octahedral_lons_per_lat(nlat))
     if n_points == expected_oct:
@@ -383,10 +373,6 @@ def detect_grid_type(
         f"Grid detection: {n_points} points with {nlat} latitudes does not match "
         f"octahedral ({expected_oct}) or regular ({expected_reg}) grids. "
         f"The dataset may be regional or use an unsupported grid type."
-<<<<<<< HEAD
-        "PSD via SHT skipped."
-=======
->>>>>>> origin/develop
     )
     return None
 
@@ -398,15 +384,9 @@ def detect_grid_type(
 
 def sht_psd(
     data: np.typing.NDArray,
-<<<<<<< HEAD
-    nlat: int,
-    truncation: int | None = None,
-    grid_type: str = "octahedral",
-=======
     lats: np.typing.NDArray,
     grid_type: str,
     truncation: int | None = None,
->>>>>>> origin/develop
 ) -> tuple[np.typing.NDArray, np.typing.NDArray]:
     """Compute PSD via Spherical Harmonic Transform.
 
@@ -435,30 +415,15 @@ def sht_psd(
         data = data[np.newaxis, :]
     n_samples, n_points = data.shape
 
-<<<<<<< HEAD
-=======
     unique_lats = np.flip(np.sort(np.unique(lats)))
     nlat = len(unique_lats)
 
->>>>>>> origin/develop
     # Build the SHT for the appropriate grid
     if grid_type == "octahedral":
         lons_per_lat = _octahedral_lons_per_lat(nlat)
     elif grid_type == "regular":
         lons_per_lat = _regular_lons_per_lat(nlat)
     elif grid_type == "reduced":
-<<<<<<< HEAD
-        try:
-            from anemoi.transform.grids.named import lookup
-        except ImportError:
-            raise ImportError(
-                "anemoi.transform is required for grid_type='reduced'. "
-                "Install: pip install anemoi-transform"
-            ) from None
-        lats = lookup("N320")["latitudes"]
-        unique_lats = sorted(set(lats))
-=======
->>>>>>> origin/develop
         lons_per_lat = [int((lats == lat).sum()) for lat in unique_lats]
     else:
         raise ValueError(f"Unknown grid_type: {grid_type!r}")
@@ -557,10 +522,7 @@ def fft_psd(
     lats: np.typing.NDArray,
     lons: np.typing.NDArray,
     lat_range: tuple[float, float] = (-60.0, 60.0),
-<<<<<<< HEAD
-=======
     regrid_resolution: float = 1.0,
->>>>>>> origin/develop
 ) -> tuple[np.typing.NDArray, np.typing.NDArray]:
     """Compute PSD using 1-D zonal FFT along the longitude dimension.
 
@@ -581,11 +543,8 @@ def fft_psd(
         Longitude values (per-point), length ``n_points``.
     lat_range : tuple[float, float]
         Latitude bounds to restrict the computation to.
-<<<<<<< HEAD
-=======
     regrid_resolution : float
         Grid spacing in degrees for the regular target grid.
->>>>>>> origin/develop
 
     Returns
     -------
@@ -594,14 +553,6 @@ def fft_psd(
     psd : np.typing.NDArray
         Power spectral density averaged over samples and latitude rows,
         shape ``(nfreq,)``.
-<<<<<<< HEAD
-
-    Raises
-    ------
-    ValueError
-        If the input grid is not a regular lat-lon grid.
-=======
->>>>>>> origin/develop
     """
 
     # Ensure 2-D: (n_samples, n_points)
@@ -610,26 +561,6 @@ def fft_psd(
 
     n_samples, n_points = data.shape
 
-<<<<<<< HEAD
-    # Verify the grid is regular
-    unique_lats = np.unique(lats)
-    unique_lons = np.unique(lons)
-    nlat, nlon = len(unique_lats), len(unique_lons)
-
-    if nlat * nlon != n_points:
-        raise ValueError(
-            f"FFT PSD requires a regular lat-lon grid, but got {n_points} points "
-            f"with {nlat} unique latitudes and {nlon} unique longitudes "
-            f"(expected {nlat}×{nlon} = {nlat * nlon}). "
-            f"Use psd_method='sht' for non-regular grids."
-        )
-
-    # Reshape to (n_samples, nlat, nlon) — points are assumed ordered lat-major
-    data_3d = data.reshape(n_samples, nlat, nlon)
-
-    # Apply latitude mask
-    lat_axis = unique_lats
-=======
     # Determine if the grid is regular or unstructured
     unique_lats = np.unique(lats)
     unique_lons = np.unique(lons)
@@ -659,7 +590,6 @@ def fft_psd(
             data_3d[s] = griddata(points, data[s], (grid_lat, grid_lon), method="nearest")
 
     # Apply latitude mask
->>>>>>> origin/develop
     lat_mask = (lat_axis >= lat_range[0]) & (lat_axis <= lat_range[1])
     data_3d = data_3d[:, lat_mask, :]
     nlon_sub = data_3d.shape[2]
@@ -670,11 +600,7 @@ def fft_psd(
         psds.append(_cubepsd(data_3d[s]))
     psd_result = np.mean(psds, axis=0)
 
-<<<<<<< HEAD
-    spacing = 360.0 / nlon_sub if nlon_sub > 0 else 1.0
-=======
     spacing = 360.0 / nlon_sub if nlon_sub > 0 else regrid_resolution
->>>>>>> origin/develop
     frequencies = _calcposfreq(nlon_sub, spacing_deg=spacing)
     return frequencies, psd_result
 
@@ -691,10 +617,7 @@ def compute_psd_for_field(
     lats: np.typing.NDArray | None = None,
     lons: np.typing.NDArray | None = None,
     lat_range: tuple[float, float] = (-60.0, 60.0),
-<<<<<<< HEAD
-=======
     regrid_resolution: float = 1.0,
->>>>>>> origin/develop
     sht_truncation: int | None = None,
     grid_type: str = "octahedral",
 ) -> tuple[np.typing.NDArray, np.typing.NDArray]:
@@ -712,11 +635,8 @@ def compute_psd_for_field(
         Latitude / longitude coordinate arrays (required for fft method).
     lat_range : tuple[float, float]
         Latitude bounds for the fft method.
-<<<<<<< HEAD
-=======
     regrid_resolution : float
         Grid spacing in degrees for the fft method.
->>>>>>> origin/develop
     sht_truncation : int | None
         Spectral truncation for SHT.
     grid_type : str
@@ -734,15 +654,9 @@ def compute_psd_for_field(
             raise ValueError("nlat is required for method='sht'")
         return sht_psd(
             data=data,
-<<<<<<< HEAD
-            nlat=nlat,
-            truncation=sht_truncation,
-            grid_type=grid_type,
-=======
             lats=lats,
             grid_type=grid_type,
             truncation=sht_truncation,
->>>>>>> origin/develop
         )
     elif method == "fft":
         if lats is None or lons is None:
@@ -752,10 +666,7 @@ def compute_psd_for_field(
             lats=lats,
             lons=lons,
             lat_range=lat_range,
-<<<<<<< HEAD
-=======
             regrid_resolution=regrid_resolution,
->>>>>>> origin/develop
         )
     else:
         raise ValueError(f"Unknown PSD method: {method!r}. Use 'sht' or 'fft'.")
@@ -769,10 +680,7 @@ def compute_psd_score(
     nlat: int | None,
     n_points: int,
     psd_method: str = "sht",
-<<<<<<< HEAD
-=======
     psd_regrid_resolution: float = 1.0,
->>>>>>> origin/develop
     psd_sht_truncation: int | None = None,
     lat_range: tuple[float, float] = (-60.0, 60.0),
     grid_type: str | None = None,
@@ -795,11 +703,8 @@ def compute_psd_score(
         Original number of spatial points (before NaN masking).
     psd_method : str
         ``"sht"`` or ``"fft"``.
-<<<<<<< HEAD
-=======
     psd_regrid_resolution : float
         Grid spacing for fft method.
->>>>>>> origin/develop
     psd_sht_truncation : int | None
         Spectral truncation for SHT.
     lat_range : tuple[float, float]
@@ -835,8 +740,6 @@ def compute_psd_score(
         if grid_type is None:
             grid_type = detect_grid_type(lats_valid, lons_valid, gt.shape[-1])
 
-<<<<<<< HEAD
-=======
         if grid_type is None:
             _logger.warning(
                 "Grid type detection for SHT failed. Try to specify manually."
@@ -844,7 +747,6 @@ def compute_psd_score(
             )
             return np.nan, {}
 
->>>>>>> origin/develop
         if grid_type == "octahedral":
             expected_pts = sum(_octahedral_lons_per_lat(nlat_valid))
         elif grid_type == "regular":
@@ -869,10 +771,7 @@ def compute_psd_score(
             lats=lats_valid,
             lons=lons_valid,
             lat_range=lat_range,
-<<<<<<< HEAD
-=======
             regrid_resolution=psd_regrid_resolution,
->>>>>>> origin/develop
             sht_truncation=psd_sht_truncation,
             grid_type=grid_type,
         )
@@ -883,10 +782,7 @@ def compute_psd_score(
             lats=lats_valid,
             lons=lons_valid,
             lat_range=lat_range,
-<<<<<<< HEAD
-=======
             regrid_resolution=psd_regrid_resolution,
->>>>>>> origin/develop
             sht_truncation=psd_sht_truncation,
             grid_type=grid_type,
         )

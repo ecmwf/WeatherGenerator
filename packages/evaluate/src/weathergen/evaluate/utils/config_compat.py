@@ -1,41 +1,24 @@
-<<<<<<< HEAD
-"""Normalise legacy boolean plot flags to list-based ``data_plots``/``score_plots`` config.
-
-Detects old-style booleans, converts to lists, and emits DeprecationWarning.
-=======
 """Parse the plot options of the evaluation config.
 
 * ``evaluation.score_plots``: list of score visualisations.  Legacy boolean flags are
   converted with a DeprecationWarning.
 * ``<stream>.plotting.data_plots``: list of data visualisations, each produced as images
   and/or videos (see :func:`parse_data_plots`).
->>>>>>> origin/develop
 """
 
 from __future__ import annotations
 
 import logging
 import warnings
-<<<<<<< HEAD
-=======
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from omegaconf import DictConfig, ListConfig
->>>>>>> origin/develop
 
 _logger = logging.getLogger(__name__)
 
 # ── Supported values ─────────────────────────────────────────────────────────
 
-<<<<<<< HEAD
-SUPPORTED_DATA_PLOTS = frozenset(
-    {"maps", "bias", "target", "histograms", "animations", "timeseries"}
-)
-SUPPORTED_SCORE_PLOTS = frozenset(
-    {
-        "lead_time",
-=======
 MAP_KINDS = ("predictions", "target", "bias")
 PLOT_FORMATS = ("image", "video")
 # data_plots histogram entries -> histogram kinds they produce
@@ -48,33 +31,10 @@ SUPPORTED_DATA_PLOTS = ("maps", *HISTOGRAM_ENTRIES, "timeseries")
 SUPPORTED_SCORE_PLOTS = frozenset(
     {
         "metric_plots",  # standard plot of each metric (line, Q-Q or PSD plot)
->>>>>>> origin/develop
         "ratio",
         "heatmap",
         "scorecard",
         "bar",
-<<<<<<< HEAD
-        "qq",
-        "rank_histogram",
-        "score_map",
-        "score_animation",
-        "timeseries",
-    }
-)
-
-# ── Old boolean key → new list entry ─────────────────────────────────────────
-
-_DATA_PLOT_BOOL_MAP = {
-    "plot_maps": "maps",
-    "plot_bias": "bias",
-    "plot_target": "target",
-    "plot_histograms": "histograms",
-    "plot_animations": "animations",
-    "plot_timeseries": "timeseries",
-}
-_SCORE_PLOT_BOOL_MAP = {
-    "summary_plots": "lead_time",
-=======
         "score_map",
         "score_animation",
         "init_hour",  # score vs initialisation hour of the day
@@ -107,42 +67,20 @@ _LEGACY_DATA_PLOT_KEYS = (
 
 _SCORE_PLOT_BOOL_MAP = {
     "summary_plots": "metric_plots",
->>>>>>> origin/develop
     "ratio_plots": "ratio",
     "heat_maps": "heatmap",
     "score_cards": "scorecard",
     "bar_plots": "bar",
     "plot_score_maps": "score_map",
     "plot_score_animations": "score_animation",
-<<<<<<< HEAD
-    "plot_score_init_timeseries": "timeseries",
-=======
     "plot_score_init_timeseries": "init_hour",
     "plot_score_init_time_series": "init_hour",  # key read before the list-based config
->>>>>>> origin/develop
 }
 
 
 # ── Public API ───────────────────────────────────────────────────────────────
 
 
-<<<<<<< HEAD
-def parse_data_plots(plotting_cfg: dict | None) -> list[str]:
-    """Convert per-stream plotting config to a validated ``data_plots`` list."""
-    if not plotting_cfg:
-        return []
-    if "data_plots" in plotting_cfg:
-        result = list(plotting_cfg["data_plots"])
-        _validate(result, SUPPORTED_DATA_PLOTS, "data_plots")
-        return result
-    return _convert_bools(
-        plotting_cfg,
-        _DATA_PLOT_BOOL_MAP,
-        "data_plots",
-        SUPPORTED_DATA_PLOTS,
-        histograms_special=True,
-    )
-=======
 @dataclass
 class DataPlotSpec:
     """Data plots requested for one stream, each with its output formats.
@@ -232,7 +170,6 @@ def parse_data_plots(plotting_cfg: Mapping | None) -> DataPlotSpec:
                 f"Supported: {list(SUPPORTED_DATA_PLOTS)}, e.g.:\n{_DATA_PLOTS_EXAMPLE}"
             )
     return spec
->>>>>>> origin/develop
 
 
 def parse_score_plots(eval_cfg: dict | None) -> list[str]:
@@ -240,35 +177,13 @@ def parse_score_plots(eval_cfg: dict | None) -> list[str]:
     if not eval_cfg:
         return []
     if "score_plots" in eval_cfg:
-<<<<<<< HEAD
-        result = list(eval_cfg["score_plots"])
-=======
         result = _replace_deprecated_score_plots(list(eval_cfg["score_plots"]))
->>>>>>> origin/develop
         _validate(result, SUPPORTED_SCORE_PLOTS, "score_plots")
         return result
     return _convert_bools(eval_cfg, _SCORE_PLOT_BOOL_MAP, "score_plots", SUPPORTED_SCORE_PLOTS)
 
 
 def parse_plot_config(cfg: dict) -> dict:
-<<<<<<< HEAD
-    """Normalise full config in-place: resolve ``score_plots`` + per-stream ``data_plots``."""
-    eval_cfg = cfg.get("evaluation") or {}
-    _set_key(eval_cfg, "score_plots", parse_score_plots(eval_cfg))
-
-    for stream_cfg in (cfg.get("default_streams") or {}).values():
-        if isinstance(stream_cfg, dict) and stream_cfg.get("plotting") is not None:
-            _set_key(stream_cfg["plotting"], "data_plots", parse_data_plots(stream_cfg["plotting"]))
-
-    for run_cfg in (cfg.get("run_ids") or {}).values():
-        if not isinstance(run_cfg, dict):
-            continue
-        for stream_cfg in (run_cfg.get("streams") or {}).values():
-            if isinstance(stream_cfg, dict) and stream_cfg.get("plotting") is not None:
-                _set_key(
-                    stream_cfg["plotting"], "data_plots", parse_data_plots(stream_cfg["plotting"])
-                )
-=======
     """Resolve ``score_plots`` in place and validate every stream's ``data_plots``.
 
     ``data_plots`` is validated up front so that config errors surface before any data is
@@ -285,7 +200,6 @@ def parse_plot_config(cfg: dict) -> dict:
     for stream_cfg in stream_cfgs:
         if isinstance(stream_cfg, dict | DictConfig) and stream_cfg.get("plotting") is not None:
             parse_data_plots(stream_cfg["plotting"])
->>>>>>> origin/develop
     return cfg
 
 
@@ -295,20 +209,13 @@ def get_plot_score_options(eval_cfg: dict) -> dict[str, bool]:
     return {
         "plot_score_maps": "score_map" in sp,
         "plot_score_animations": "score_animation" in sp,
-<<<<<<< HEAD
-        "plot_score_init_time_series": "timeseries" in sp,
-=======
         "plot_score_init_hour": "init_hour" in sp,
->>>>>>> origin/develop
     }
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
 
-<<<<<<< HEAD
-def _convert_bools(cfg, bool_map, field_name, supported, *, histograms_special=False):
-=======
 def _split_entry(entry) -> tuple[str, object]:
     """Return ``(name, options)`` of a ``data_plots`` entry; options is None for a plain name."""
     if isinstance(entry, str):
@@ -338,7 +245,6 @@ def _parse_formats(formats, where: str) -> frozenset[str]:
 
 
 def _convert_bools(cfg, bool_map, field_name, supported):
->>>>>>> origin/develop
     """Convert old-style boolean flags to a list, emitting a deprecation warning."""
     result, found = [], False
     for old_key, new_entry in bool_map.items():
@@ -346,14 +252,7 @@ def _convert_bools(cfg, bool_map, field_name, supported):
         if value is None:
             continue
         found = True
-<<<<<<< HEAD
-        if histograms_special and old_key == "plot_histograms":
-            if value is True or value in ("per-sample", "across-samples"):
-                result.append(new_entry)
-        elif value:
-=======
         if value:
->>>>>>> origin/develop
             result.append(new_entry)
     if found:
         warnings.warn(
@@ -364,8 +263,6 @@ def _convert_bools(cfg, bool_map, field_name, supported):
     return result
 
 
-<<<<<<< HEAD
-=======
 def _replace_deprecated_score_plots(values: list[str]) -> list[str]:
     """Map renamed ``score_plots`` values to their replacement, with a deprecation warning."""
     result = []
@@ -382,7 +279,6 @@ def _replace_deprecated_score_plots(values: list[str]) -> list[str]:
     return result
 
 
->>>>>>> origin/develop
 def _validate(values, supported, field_name):
     unknown = set(values) - supported
     if unknown:

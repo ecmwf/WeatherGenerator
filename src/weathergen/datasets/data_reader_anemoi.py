@@ -48,16 +48,6 @@ def _take_var_axis(arr: NDArray[np.float32], var_idx: list[int] | NDArray) -> ND
     return np.ascontiguousarray(selected.transpose(0, 2, 1)).reshape(n_time * n_grid, n_sel)
 
 
-<<<<<<< HEAD
-def _repeat_latlon(
-    latitudes: NDArray[np.float32], longitudes: NDArray[np.float32], n_times: int
-) -> NDArray[np.float32]:
-    """Repeat (lat, lon) once per timestep. Same values as concatenate + vstack."""
-    latlon = np.column_stack((latitudes, longitudes))
-    if n_times == 1:
-        return latlon
-    return np.tile(latlon, (n_times, 1))
-=======
 def _strip_zarr_suffix(value: Any) -> Any:
     """Recursively strip a trailing .zarr/.zip suffix from dataset name strings.
 
@@ -74,7 +64,6 @@ def _strip_zarr_suffix(value: Any) -> Any:
     if isinstance(value, str) and value.endswith((".zarr", ".zip")) and not Path(value).exists():
         return value.rsplit(".", 1)[0]
     return value
->>>>>>> origin/develop
 
 
 class DataReaderAnemoi(DataReaderTimestep):
@@ -169,15 +158,9 @@ class DataReaderAnemoi(DataReaderTimestep):
             self.len = len(ds)
 
         # caches lats and lons
-<<<<<<< HEAD
         self.latitudes = _clip_lat(ds.latitudes)
         self.longitudes = _clip_lon(ds.longitudes)
-        self._latlon = np.column_stack((self.latitudes, self.longitudes))
-=======
-        latitudes = _clip_lat(ds.latitudes)
-        longitudes = _clip_lon(ds.longitudes)
-        self.latlon = np.column_stack((latitudes, longitudes))
->>>>>>> origin/develop
+        self.latlon = np.column_stack((self.latitudes, self.longitudes))
 
         # select/filter requested source channels
         if stream_info.get(str(stage) + "_source_channels") is None:
@@ -274,27 +257,16 @@ class DataReaderAnemoi(DataReaderTimestep):
         # subsetting is pushed to the ctor via frequency argument; this also ensures that no sub-
         # sampling is required here
         try:
-<<<<<<< HEAD
-            # (time, var, ensemble, grid) → (time, var, grid). Already float32 on disk.
-            cube = np.asarray(self.ds[didx_start:didx_end][:, :, 0], dtype=np.float32)
-=======
             data = np.asarray(self.ds[didx_start:didx_end][:, :, self.ens_member], dtype=np.float32)
->>>>>>> origin/develop
         except MissingDateError as e:
             _logger.debug(f"Date not present in anemoi dataset: {str(e)}. Skipping.")
             return ReaderData.empty(
                 num_data_fields=len(channels_idx), num_geo_fields=len(self.geoinfo_idx)
             )
 
-<<<<<<< HEAD
-        geoinfos = _take_var_axis(cube, self.geoinfo_idx)
-        data = _take_var_axis(cube, channels_idx)
-        coords = np.tile(self._latlon, (len(t_idxs), 1))
-=======
         geoinfos = _take_var_axis(data, self.geoinfo_idx)
         data = _take_var_axis(data, channels_idx)
         coords = np.tile(self.latlon, (len(t_idxs), 1))
->>>>>>> origin/develop
 
         # date time matching #data points of data
         # Assuming a fixed frequency for the dataset
