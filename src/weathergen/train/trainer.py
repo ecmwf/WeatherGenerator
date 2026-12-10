@@ -877,7 +877,7 @@ class Trainer(TrainerBase):
                                 batch,
                                 preds,
                                 targets_and_auxs,
-                                chunked
+                                chunked,
                             )
                             # Dedicated inference writers (see EXTRA_INFERENCE_WRITERS)
                             if self.cf.stage == "inference":

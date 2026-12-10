@@ -596,8 +596,7 @@ class ForecastEngineBase(torch.nn.Module):
         return tokens.sum(axis=1), meta_info
 
     def decode_spec(self, training: bool, training_mode: list[str]) -> "DecodeSpec":
-        """Instructions for Model.forward on how to decode a forecast step.
-        """
+        """Instructions for Model.forward on how to decode a forecast step."""
         return DecodeSpec(
             decode_physical="masking" in training_mode,
             decode_latent="student_teacher" in training_mode,
@@ -663,7 +662,6 @@ def merge_ensemble_physical(output, step: int) -> None:
 
 class IdentityEngine(ForecastEngineBase):
     """Identity engine that passes tokens through unchanged."""
-
 
     def __init__(self):
         super().__init__()
