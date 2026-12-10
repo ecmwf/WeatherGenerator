@@ -292,7 +292,10 @@ class WeatherGenReader(Reader):
 
             for score_version in data_dict["scores"]:
                 if score_version["attrs"] == parameters:
+                    curves = score_version.pop("curves", None)
                     score = xr.DataArray.from_dict(score_version)
+                    if curves is not None:
+                        score.attrs["curves"] = xr.Dataset.from_dict(curves)
                     break
         return score
 
