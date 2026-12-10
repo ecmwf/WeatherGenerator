@@ -72,6 +72,11 @@ def init_model_and_shard(
     with_fsdp,
     overrides={},
 ):
+    """Create the model, shard it and load weights.
+
+    Weights come from ``run_id_contd`` when continuing a run (or for inference), and/or from
+    the enabled entries of ``load_chkpt`` (see CheckpointSources).
+    """
     model_creation_device = "meta" if with_ddp and with_fsdp else "cuda"
     with torch.device(model_creation_device):
         model = get_model(cf, training_mode, dataset, overrides)
@@ -190,14 +195,24 @@ def init_model_and_shard(
 
     # complete initalization and load model if inference/continuing a run
     loaded_from_run_id = None
+    chkpt_sources = CheckpointSources(cf)
+    base = chkpt_sources.enabled.get("base", None)
+    disabled = [name for name in chkpt_sources.entries if name not in chkpt_sources.enabled]
+    if disabled and is_root():
+        logger.info(f"load_chkpt: not loading disabled entries {disabled}.")
+    if run_id_contd is not None and base is not None:
+        raise ValueError(
+            f"load_chkpt.base cannot be combined with loading run {run_id_contd}: it would replace "
+            "all of that run's weights. Use the encoder/decoder/forecast_engine parts instead."
+        )
+
     if run_id_contd is not None:
         if is_root():
             logger.info(f"Continuing run with id={run_id_contd} at mini_epoch {mini_epoch_contd}.")
         model = load_model(cf, model, device, run_id_contd, with_ddp, with_fsdp, mini_epoch_contd)
         loaded_from_run_id = run_id_contd
-    elif cf.get("load_chkpt", {}).get("run_id", None):
-        run_id = cf.load_chkpt.run_id
-        mini_epoch = cf.load_chkpt.get("mini_epoch", -1)
+    elif base is not None:
+        run_id, mini_epoch = base["run_id"], base["mini_epoch"]
         if is_root():
             logger.info(f"Loading checkpoint from id={run_id} at mini_epoch {mini_epoch}.")
         model = load_model(cf, model, device, run_id, with_ddp, with_fsdp, mini_epoch)
@@ -226,39 +241,23 @@ def init_model_and_shard(
     if is_root():
         log_trainable_summary(model)
 
-    # Optionally overlay the encoder from a separate checkpoint. This runs after the primary
-    # load so it takes precedence for encoder weights regardless of whether this is a fresh
-    # load or a continuation.
-    encoder_run_id = cf.get("load_encoder_chkpt", {}).get("run_id", None)
-    if encoder_run_id:
-        model = load_part_from_checkpoint(
-            cf,
-            model,
-            device,
-            encoder_run_id,
-            with_ddp,
-            with_fsdp,
-            cf.load_encoder_chkpt.get("mini_epoch", -1),
-            prefixes=_ENCODER_PREFIXES,
-            part="encoder",
-            cfg_key="load_encoder_chkpt",
-        )
-
-    # Optionally overlay the physical decoder from a separate checkpoint -- as above.
-    decoder_run_id = cf.get("load_decoder_chkpt", {}).get("run_id", None)
-    if decoder_run_id:
-        model = load_part_from_checkpoint(
-            cf,
-            model,
-            device,
-            decoder_run_id,
-            with_ddp,
-            with_fsdp,
-            cf.load_decoder_chkpt.get("mini_epoch", -1),
-            prefixes=_DECODER_PREFIXES,
-            part="decoder",
-            cfg_key="load_decoder_chkpt",
-        )
+    # Overlay individual model parts from separate checkpoints.
+    # This runs after the base load so it takes precedence for these weights.
+    for part, prefixes in CheckpointSources.PART_PREFIXES.items():
+        entry = chkpt_sources.enabled.get(part, None)
+        if entry is not None:
+            model = load_part_from_checkpoint(
+                cf,
+                model,
+                device,
+                entry["run_id"],
+                with_ddp,
+                with_fsdp,
+                entry["mini_epoch"],
+                prefixes=prefixes,
+                part=part,
+                cfg_key=f"load_chkpt.{part}",
+            )
 
     # model params
     model_params = ModelParams(cf).create(cf)
@@ -375,11 +374,61 @@ def load_model(cf, model, device, run_id: str, with_ddp: bool, with_fsdp: bool, 
     return model
 
 
-# top-level module prefixes that make up the physical decoder
-_DECODER_PREFIXES = ("embed_target_coords", "target_token_engines", "pred_heads")
+class CheckpointSources:
+    """The ``load_chkpt`` config block: where to load model weights from at the start of a run.
 
-# top-level module prefix that makes up the encoder (stream embedders + ae_* engines + queries)
-_ENCODER_PREFIXES = ("encoder",)
+    ``base`` loads the full model; the parts ``encoder``, ``decoder`` and ``forecast_engine`` then
+    overlay just their weights, so a model can be combined from different runs::
+
+        load_chkpt:
+          base: {run_id: abcd1234, mini_epoch: -1}  # mini_epoch -1 (default): latest
+          encoder: {run_id: efgh5678, enabled: True}
+
+    An entry is only loaded if ``enabled`` (default True), as for other config entries (e.g.
+    losses). For runs started from an existing run (``train_continue``, ``inference``),
+    ``load_merge_configs`` sets ``enabled: False`` for all inherited entries. To re-enable an
+    entry, a job has to explicitly add ``enabled: True`` to its entry config.
+    """
+
+    # the parts, in loading order, with the top-level model modules they consist of
+    PART_PREFIXES = {
+        # stream embedders + ae_* engines + queries
+        "encoder": ("encoder",),
+        # physical decoder
+        "decoder": ("embed_target_coords", "target_token_engines", "pred_heads"),
+        # forecast engine
+        "forecast_engine": ("forecast_engine",),
+    }
+    NAMES = ("base", *PART_PREFIXES)
+
+    def __init__(self, cf):
+        cfg = cf.get("load_chkpt", None) or {}
+
+        # TODO: remove the legacy flat layout `load_chkpt: {run_id, mini_epoch, enabled}`
+        flat_keys = ("run_id", "mini_epoch", "enabled")
+
+        # catch misspelled names (e.g. `decoders`), which would otherwise silently be ignored
+        unknown = [k for k in cfg if k not in (*self.NAMES, *flat_keys)]
+        if unknown:
+            raise ValueError(f"Unknown load_chkpt keys {unknown}; expected {list(self.NAMES)}.")
+        if cfg.get("run_id", None) is not None:
+            if cfg.get("base", None):
+                raise ValueError("load_chkpt: give either `base` or `run_id`, not both.")
+            cfg = {**cfg, "base": cfg}
+
+        # the set entries by name, each as {run_id, mini_epoch, enabled} with defaults filled in
+        self.entries = {}
+        for name in self.NAMES:
+            entry = cfg.get(name, None) or {}
+            if entry.get("run_id", None) is not None:
+                mini_epoch = entry.get("mini_epoch", None)
+                self.entries[name] = {
+                    "run_id": entry["run_id"],
+                    "mini_epoch": -1 if mini_epoch is None else mini_epoch,
+                    "enabled": bool(entry.get("enabled", True)),
+                }
+        # the entries to load
+        self.enabled = {name: entry for name, entry in self.entries.items() if entry["enabled"]}
 
 
 def load_part_from_checkpoint(
@@ -394,6 +443,7 @@ def load_part_from_checkpoint(
     prefixes: tuple[str, ...],
     part: str,
     cfg_key: str,
+    strict_missing: bool = False,
 ):
     """Overlay one named part of a model (``prefixes``) from another run's checkpoint.
 
@@ -406,6 +456,8 @@ def load_part_from_checkpoint(
     Args:
         run_id : run_id of the model providing the ``part`` weights
         mini_epoch : The mini_epoch to load. Default (-1) is the latest mini_epoch
+        strict_missing : if True, raise instead of warn if the checkpoint lacks some of the 
+            parameters of the ``part``. Use it for frozen parts, where these would stay random.
     """
     if is_root():
         logger.info(f"Loading {part} weights from id={run_id} at mini_epoch {mini_epoch}.")
@@ -434,6 +486,21 @@ def load_part_from_checkpoint(
     model_sd = model.state_dict()
     num_matched = len(part_params)
     part_params = _align_module_prefix(part_params, model_sd)
+
+    # Part parameters not in the checkpoint keep their random initialisation: fine for trainable
+    # parts (e.g. a stream added in fine-tuning), an error with strict_missing.
+    missing = [
+        k for k in model_sd if _strip_module_prefix(k).startswith(prefixes) and k not in part_params
+    ]
+    if missing:
+        msg = (
+            f"{cfg_key}: {len(missing)} {part} parameters of the model are not in checkpoint "
+            f"{filename} (run_id={run_id}) and keep their initialisation, e.g. {missing[:3]}."
+        )
+        if strict_missing:
+            raise RuntimeError(msg)
+        if is_root():
+            logger.warning(msg)
 
     is_model_sharded = with_ddp and with_fsdp
     if is_model_sharded:
@@ -481,7 +548,7 @@ def load_part_from_checkpoint(
         f"Loaded {len(loaded)}/{num_matched} {part} tensors from checkpoint {filename} "
         f"(run_id={run_id})."
     )
-    # ukeys = keys absent in the model; missing keys are intentionally not reported here
+    # ukeys = checkpoint keys absent in the model (missing ones are reported above)
     if len(ukeys) > 0:
         logger.warning(f"{part.capitalize()} keys from checkpoint not present in model: {ukeys}")
 
