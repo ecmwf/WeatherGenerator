@@ -262,11 +262,11 @@ class WeatherGenMergeReader(Reader):
         stream_dict = self.eval_cfg.streams.get(stream, {})
         return stream_dict
 
-    def get_samples(self) -> set[int]:
+    def get_samples(self, up_to: int | None = None) -> set[int]:
         """Get the set of sample indices from the Zarr file."""
         samples = []
         for reader in self.readers:
-            samples.append(reader.get_samples())
+            samples.append(reader.get_samples(up_to))
         return set.intersection(*map(set, samples))
 
     def get_forecast_steps(self) -> set[int]:

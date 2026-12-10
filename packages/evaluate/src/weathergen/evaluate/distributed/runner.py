@@ -242,16 +242,27 @@ def master(cfg: dict, mlflow_client: MlflowClient | None, comm) -> None:
 
 
 def worker(comm) -> None:
-    """Call the tasks the master sends until it says stop."""
+    """Call the tasks the master sends until it says stop.
+
+    The readers the tasks build are kept by run id and handed to the next task of the run
+    (``get_reader``): the metadata of a run is read once per worker, not once per task.
+    """
     comm.send(socket.gethostname(), 0, Tag.READY)
+    readers: dict = {}
     while True:
         msg, _, tag = comm.recv()
         if tag == Tag.STOP:
+            for reader in readers.values():
+                reader.close()
             return
         i, j, fn, kwargs, description = msg
         _logger.info(f"Starting: {description}")
         try:
-            output, error = fn(**kwargs), None
+            # a task of a run (it names its run_id) shares the worker's readers
+            output, error = (
+                fn(**kwargs, readers=readers) if "run_id" in kwargs else fn(**kwargs),
+                None,
+            )
         except Exception:  # noqa: BLE001 - reported to the master, which decides
             output, error = None, traceback.format_exc()
         _logger.info(f"{'Failed' if error else 'Done'}: {description}")

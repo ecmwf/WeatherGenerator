@@ -116,6 +116,8 @@ def build_scoring_chunk_tasks(
         The tasks, forecast-step-major so that consecutive tasks read the same files, and
         per task the forecast steps it is responsible for.  With ``froct`` / ``troct`` a task
         is scored with the first step of the next window too; ``merge_results`` drops it.
+        That step is loaded and scored by two tasks: with windows of one forecast step every
+        step but the first is loaded twice, so these metrics want windows of several steps.
     """
     metrics = {m: p for by_metric in metrics_to_compute.values() for m, p in by_metric.items()}
     next_step = any(m in ("froct", "troct") for m in metrics)

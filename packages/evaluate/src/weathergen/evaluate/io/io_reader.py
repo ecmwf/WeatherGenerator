@@ -153,8 +153,12 @@ class Reader(ABC):
         return self.eval_cfg.streams.get(stream, {})
 
     @abstractmethod
-    def get_samples(self) -> set[int]:
-        """Placeholder implementation of sample getter. Override in subclass."""
+    def get_samples(self, up_to: int | None = None) -> set[int]:
+        """The samples of the run.  Override in subclass.
+
+        *up_to*: the caller needs the samples up to this index only; a reader whose sample
+        index is expensive to build may stop there and leave out the samples beyond it.
+        """
         pass
 
     @abstractmethod
@@ -278,7 +282,10 @@ class Reader(ABC):
         # Extract actual reader data (from source)
         reader_data = {
             "fstep": set(int(f) for f in self.get_forecast_steps()),
-            "sample": set(int(s) for s in self.get_samples()),
+            "sample": set(
+                int(s)
+                for s in self.get_samples(max(requested["sample"]) if requested["sample"] else None)
+            ),
             "channel": set(self.get_channels(stream)),
             "ensemble": set(self.get_ensemble(stream)),
         }

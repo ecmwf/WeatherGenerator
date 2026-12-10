@@ -264,13 +264,20 @@ def build_io_state(
     rank: str = "",
     sample_labels: list[int] | None = None,
     target_source: AnemoiTargetSource | None = None,
+    coords_meta: tuple | None = None,
 ) -> IOState:
-    """Resolve all I/O parameters that are shared between the two impl paths."""
+    """Resolve all I/O parameters that are shared between the two impl paths.
+
+    *coords_meta* is ``_read_coords_and_meta`` of this rank file and stream when the caller
+    has it already (the reader caches it across its ``get_data`` calls); read here otherwise.
+    """
     zarr_path = str(fname_zarr)
     is_zip = zarr_path.endswith(".zip")
 
     # ---- Read coordinates and channel names from zarr (once) ----
-    coords, zarr_channels, _ = _read_coords_and_meta(zarr_path, stream, fsteps[0], is_zip)
+    if coords_meta is None:
+        coords_meta = _read_coords_and_meta(zarr_path, stream, fsteps[0], is_zip)
+    coords, zarr_channels, _ = coords_meta
     read_channels: list[str] = zarr_channels if zarr_channels else all_channels
     channel_idxs: list[int] | None = None if zarr_channels else list(range(len(all_channels)))
     offset = stream_cfg.get("offset")

@@ -11,6 +11,7 @@
 
 # Standard library
 import argparse
+import functools
 import logging
 import sys
 from collections import defaultdict
@@ -167,9 +168,21 @@ def get_reader(
     private_paths: dict[str, str],
     region: str | None = None,
     metric: dict[str, object] | None = None,
+    readers: dict | None = None,
 ):
+    """The reader of *run*.
+
+    *readers* are the zarr readers built so far in this process, by run id (``run_chunked``
+    keeps one dict for all its chunk tasks, an MPI worker one for the tasks it is sent): a
+    reader of the same run already there is the template of the new one, which then reads
+    nothing from the rank files (``WeatherGenZarrReader``), and the first reader of a run
+    is kept for the next ones.  *run* may be a chunk's copy of the run config.
+    """
     if reader_type in ("zarr", "anemoi-target"):
-        reader = WeatherGenZarrReader(run, run_id, private_paths)
+        template = None if readers is None else readers.get(run_id)
+        reader = WeatherGenZarrReader(run, run_id, private_paths, template=template)
+        if readers is not None:
+            readers.setdefault(run_id, reader)
     elif reader_type == "csv":
         reader = CsvReader(run, run_id, private_paths)
     elif reader_type == "json":
@@ -196,6 +209,7 @@ def _process_stream(
     plot_score_options: dict[str, object],
     chunk: bool = False,
     collect_colour_ranges: bool = False,
+    readers: dict | None = None,
 ) -> tuple[str, str, dict[str, dict[str, MetricResult]], dict[int, dict], dict[str, xr.Dataset]]:
     """
     Worker function for a single stream of a single run, or for one chunk of it.
@@ -236,9 +250,12 @@ def _process_stream(
         Return the colour ranges of the data loaded for scoring, for the ones the config
         does not fix: set by ``_run_stream_in_chunks`` on the scoring chunks of a stream
         that is also plotted (the chunk's own run config no longer has the plotting block).
+    readers:
+        The readers of this process by run id (``get_reader``): set by whoever runs the
+        chunk tasks, so that the tasks of a run share one reader's metadata.
     """
     type_ = run.get("type", "zarr")
-    reader = get_reader(type_, run, run_id, private_paths, regions, metrics)
+    reader = get_reader(type_, run, run_id, private_paths, regions, metrics, readers)
 
     stream_dict = reader.get_stream(stream)
     if not stream_dict:
@@ -449,33 +466,53 @@ def run_chunked(
     """``evaluate_from_config`` with every (run, stream) cut into chunks (``distributed``).
 
     *sample_size* and *fstep_size* are the chunk windows (``parse_distributed_config``).
-    The chunk tasks run one after the other in this process; an MPI run (``distributed.runner``)
-    hands the same tasks to its workers.
+    The chunk tasks run one after the other in this process, sharing one reader per run
+    (``get_reader``); an MPI run (``distributed.runner``) hands the same tasks to its
+    workers.
     """
+    readers: dict = {}
     stream_results = [
-        _run_stream_in_chunks(task, sample_size, fstep_size) for task in build_stream_tasks(cfg)
+        _run_stream_in_chunks(
+            task, sample_size, fstep_size, functools.partial(run_tasks, readers=readers), readers
+        )
+        for task in build_stream_tasks(cfg)
     ]
     finalise(cfg, *accumulate_stream_results(stream_results), mlflow_client)
+    for reader in readers.values():
+        reader.close()
 
 
-def run_tasks(tasks: list[tuple]) -> list:
-    """Call the *tasks* in this process, one after the other; their return values."""
+def run_tasks(tasks: list[tuple], readers: dict | None = None) -> list:
+    """Call the *tasks* in this process, one after the other; their return values.
+
+    A task of a run (its kwargs name a ``run_id``) is given *readers*, the readers of this
+    process by run id (``get_reader``), when there are any.
+    """
     outputs = []
     for fn, kwargs, description in tasks:
         _logger.info(description)
+        if readers is not None and "run_id" in kwargs:
+            kwargs = kwargs | {"readers": readers}
         outputs.append(fn(**kwargs))
     return outputs
 
 
 def _run_stream_in_chunks(
-    task: dict, sample_size: int | None, fstep_size: int | None, run_tasks=run_tasks
+    task: dict,
+    sample_size: int | None,
+    fstep_size: int | None,
+    run_tasks=run_tasks,
+    readers: dict | None = None,
 ) -> tuple[str, str, dict[str, dict[str, MetricResult]], dict, dict[str, xr.Dataset]]:
     """``_process_stream`` of one (run, stream), as batches of chunk tasks.
 
     A task is ``(function, kwargs, description)``, the description being its log line for
     whoever runs it.  The tasks of a batch are independent of each other and *run_tasks*
     runs them and returns their return values in order: in this process by default, on the
-    workers of an MPI run (``distributed.runner``).
+    workers of an MPI run (``distributed.runner``).  *readers* are the readers of this
+    process by run id (``get_reader``): the reader built here is the template of the ones
+    the tasks build when they run in this process; on the MPI master, whose tasks run
+    elsewhere, there are none.
 
     Scoring chunk tasks first (their results merged, the missing scores written), then the
     plotting chunk tasks with the colour ranges of the whole (run, stream) (their data
@@ -494,7 +531,9 @@ def _run_stream_in_chunks(
     whole = f"RUN {run_id} - {stream}: the whole stream in one task (nothing to chunk)"
     if type_ not in ("zarr", "anemoi-target"):
         return run_tasks([(_process_stream, task, whole)])[0]
-    reader = get_reader(type_, run, run_id, task["private_paths"], task["regions"], task["metrics"])
+    reader = get_reader(
+        type_, run, run_id, task["private_paths"], task["regions"], task["metrics"], readers
+    )
     stream_cfg = reader.get_stream(stream)
     if not stream_cfg:
         return run_tasks([(_process_stream, task, whole)])[0]
@@ -568,7 +607,7 @@ def _run_stream_in_chunks(
                 [
                     (
                         chunk_colour_ranges,
-                        {"task": task, "samples": s, "fsteps": f} | data,
+                        {"task": task, "run_id": run_id, "samples": s, "fsteps": f} | data,
                         f"RUN {run_id} - {stream}: colour ranges of samples {s}, steps {f}",
                     )
                     for f in windows(available.fsteps, fstep_size)
@@ -628,7 +667,13 @@ def _run_stream_in_chunks(
 
 
 def chunk_colour_ranges(
-    task: dict, samples: list[int], fsteps: list[int], channels: list[str], ensemble: list[str]
+    task: dict,
+    run_id: str,
+    samples: list[int],
+    fsteps: list[int],
+    channels: list[str],
+    ensemble: list[str],
+    readers: dict | None = None,
 ) -> dict[str, dict]:
     """``data_colour_ranges`` of one chunk of the *task*'s (run, stream), loaded here.
 
@@ -636,7 +681,7 @@ def chunk_colour_ranges(
     ``get_reader``, which moves out of this module with the rank-sample map of the tasks
     (plan §4.1, in the next PR), and this function with it.
     """
-    run_id, run, stream = task["run_id"], task["run"], task["stream"]
+    run, stream = task["run"], task["stream"]
     reader = get_reader(
         run.get("type", "zarr"),
         run,
@@ -644,6 +689,7 @@ def chunk_colour_ranges(
         task["private_paths"],
         task["regions"],
         task["metrics"],
+        readers,
     )
     data = reader.get_data(
         stream, fsteps=fsteps, samples=samples, channels=channels, ensemble=ensemble
@@ -663,15 +709,19 @@ def finish_stream(
     computed: dict[str, dict[str, MetricResult]] | None = None,
     score_ranges: dict | None = None,
     animations: bool = True,
+    readers: dict | None = None,
 ) -> None:
     """Score maps of *computed* (a window of the stream's forecast steps, drawn with the
     colour ranges *score_ranges* of the whole stream) and / or the videos of one (run,
     stream), once all its frames are on disk.
 
-    What a serial ``_process_stream`` call does at its end; here with a reader of its own,
-    so that it can run wherever the chunk tasks ran.
+    What a serial ``_process_stream`` call does at its end; here with a reader of its own
+    (from *readers*, the readers of this process by run id, when given), so that it can run
+    wherever the chunk tasks ran.
     """
-    reader = get_reader(run.get("type", "zarr"), run, run_id, private_paths, regions, metrics)
+    reader = get_reader(
+        run.get("type", "zarr"), run, run_id, private_paths, regions, metrics, readers
+    )
     if plot_score_options.get("plot_score_maps", False) and computed:
         plot_score_maps(
             reader,

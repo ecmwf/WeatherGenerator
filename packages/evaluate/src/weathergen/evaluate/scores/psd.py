@@ -37,6 +37,7 @@ Provides two PSD computation paths:
 
 from __future__ import annotations
 
+import functools
 import logging
 
 import numpy as np
@@ -382,6 +383,23 @@ def detect_grid_type(
 # ---------------------------------------------------------------------------
 
 
+@functools.lru_cache(maxsize=16)
+def _spherical_harmonic_transform(
+    lons_per_lat: tuple[int, ...], truncation: int
+) -> SphericalHarmonicTransform:
+    """``SphericalHarmonicTransform(lons_per_lat, truncation)``, built once per process for
+    each grid and truncation.
+
+    The Legendre polynomials of the constructor are the costly part of a PSD and depend on
+    nothing but these two arguments; ``sht_psd`` is called once per field (target and
+    prediction of every channel and forecast step), which rebuilt them every time.  The
+    transform is read-only after construction, so the threads scoring the forecast steps
+    share one; every process (MPI rank, loky worker) fills its own cache on first use, the
+    weights are never sent between processes.
+    """
+    return SphericalHarmonicTransform(lons_per_lat=list(lons_per_lat), truncation=truncation)
+
+
 def sht_psd(
     data: np.typing.NDArray,
     lats: np.typing.NDArray,
@@ -429,7 +447,7 @@ def sht_psd(
         raise ValueError(f"Unknown grid_type: {grid_type!r}")
 
     trunc = truncation or nlat // 2 - 1
-    sht = SphericalHarmonicTransform(lons_per_lat=lons_per_lat, truncation=trunc)
+    sht = _spherical_harmonic_transform(tuple(lons_per_lat), trunc)
 
     assert n_points == sht.n_grid_points, (
         f"Input points={n_points} != expected grid points={sht.n_grid_points} "

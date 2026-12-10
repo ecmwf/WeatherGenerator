@@ -86,7 +86,7 @@ class CsvReader(Reader):
         self.epoch = [0]
         self.ensemble = [0]
 
-    def get_samples(self) -> set[int]:
+    def get_samples(self, up_to: int | None = None) -> set[int]:
         """
         Get set of samples for the retrieved scores (initialisation times).
 
