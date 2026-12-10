@@ -1,5 +1,4 @@
 import omegaconf
-import torch
 
 from weathergen.common.config import Config, merge_configs
 from weathergen.model.ema import EMAModel
@@ -60,13 +59,18 @@ def get_target_aux_calculator(
                     "DiffusionLatentTargetEncoder requires target_encoder_run_id, "
                     "load_chkpt.encoder or load_chkpt.base: the encoder providing the targets."
                 )
-        with torch.device(device):
-            model = get_model(
-                cf,
-                "student",
-                dataset,
-                target_and_aux_calc_params.get("model_param_overrides", {}),
-            )
+        # Built model on CPU; only the encoder is used, so drop all other modules before
+        # load_part_from_checkpoint moves the model to `device`.
+        model = get_model(
+            cf,
+            "student",
+            dataset,
+            target_and_aux_calc_params.get("model_param_overrides", {}),
+        )
+        encoder_modules = CheckpointSources.PART_PREFIXES["encoder"]
+        for name, _ in list(model.named_children()):
+            if name not in encoder_modules:
+                setattr(model, name, None)
         model = load_part_from_checkpoint(
             cf,
             model,
@@ -80,19 +84,6 @@ def get_target_aux_calculator(
             cfg_key=cfg_key,
             strict_missing=True,  # frozen: missing parameters would stay random
         )
-        # Free components not needed by DiffusionLatentTargetEncoder (only uses the encoder)
-        for attr in (
-            "forecast_engine",
-            "pred_heads",
-            "target_token_engines",
-            "embed_target_coords",
-            "latent_heads",
-            "latent_pre_norm",
-        ):
-            if hasattr(model, attr) and getattr(model, attr) is not None:
-                delattr(model, attr)
-                setattr(model, attr, None)
-        torch.cuda.empty_cache()
 
         target_aux = DiffusionLatentTargetEncoder(cf, model, is_model_sharded=False)
 
