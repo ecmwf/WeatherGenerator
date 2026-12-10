@@ -369,10 +369,9 @@ class StreamData:
         """
 
         # cat over forecast steps
-        is_empty = torch.cat(self.target_coords_lens).sum() == 0
-        if self.stage == TRAIN:
-            is_empty = is_empty and torch.cat(self.target_tokens).sum() == 0
-        return is_empty
+        target_coords_empty = torch.cat(self.target_coords_lens).sum() == 0
+        target_tokens_empty = torch.cat(self.target_tokens).sum() == 0
+        return target_coords_empty and target_tokens_empty
 
     def source_empty(self) -> bool:
         """
