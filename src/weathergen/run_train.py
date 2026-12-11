@@ -23,6 +23,7 @@ import weathergen.common.config as config
 import weathergen.utils.cli as cli
 from weathergen.common.logger import init_loggers
 from weathergen.train.trainer import Trainer
+from weathergen.train.utils import get_multiprocessing_method
 
 logger = logging.getLogger(__name__)
 
@@ -78,22 +79,6 @@ def _fix_argl(argl):  # TODO remove this fix after grace period
     return argl
 
 
-def _get_multiprocessing_method(cf: config.Config) -> str:
-    """
-    Start method of the data loader workers, general.multiprocessing_method. Datasets read from
-    data_url need "spawn": the HTTP sessions opened in the main process cannot be used in forked
-    workers.
-    """
-    mp_method = cf.general.get("multiprocessing_method", "fork")
-    if cf.get("data_url") is not None and mp_method == "fork":
-        msg = (
-            "Datasets read from data_url need general.multiprocessing_method 'spawn', not 'fork'. "
-            "Pass --options general.multiprocessing_method=spawn."
-        )
-        raise ValueError(msg)
-    return mp_method
-
-
 def run_inference(args):
     """
     Inference function for WeatherGenerator model.
@@ -115,7 +100,7 @@ def run_inference(args):
     cf.data_loading.rng_seed = 42
     cf.stage = args.stage
 
-    mp_method = _get_multiprocessing_method(cf)
+    mp_method = get_multiprocessing_method(cf)
     devices = Trainer.init_torch(multiprocessing_method=mp_method)
     cf = Trainer.init_ddp(cf)
 
@@ -155,7 +140,7 @@ def run_continue(args):
     cf = config.set_run_id(cf, args.run_id, args.reuse_run_id)
     cf.stage = args.stage
 
-    mp_method = _get_multiprocessing_method(cf)
+    mp_method = get_multiprocessing_method(cf)
     devices = Trainer.init_torch(multiprocessing_method=mp_method)
     cf = Trainer.init_ddp(cf)
 
@@ -189,7 +174,7 @@ def run_train(args):
     cf = config.set_run_id(cf, args.run_id, False)
     cf.data_loading.rng_seed = int(time.time())
     cf.stage = args.stage
-    mp_method = _get_multiprocessing_method(cf)
+    mp_method = get_multiprocessing_method(cf)
     devices = Trainer.init_torch(multiprocessing_method=mp_method)
     cf = Trainer.init_ddp(cf)
 
