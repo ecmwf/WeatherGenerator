@@ -1,0 +1,103 @@
+# (C) Copyright 2025 WeatherGenerator contributors.
+#
+# This software is licensed under the terms of the Apache Licence Version 2.0
+# which can be obtained at http://www.apache.org/licenses/LICENSE-2.0.
+#
+# In applying this licence, ECMWF does not waive the privileges and immunities
+# granted to it by virtue of its status as an intergovernmental organisation
+# nor does it submit to any jurisdiction.
+
+# Learning rate and optimizer settings of the four training stages of sdnbfpve, for lr_schedule.py.
+# Copied from the configs saved with the runs (models/<run_id>/model_<run_id>.json), with two
+# deliberate changes: parallel_scaling_policy "const" is now called "constant", and
+# cycle_momentum is False, i.e. the configured (DDP-scaled) AdamW beta1 is used instead of the 0.85
+# that OneCycleLR imposed on the original runs.
+#
+# lr_steps is computed as in Trainer: samples per rank (samples_per_mini_epoch // world_size,
+# rounded down to a multiple of batch_size * num_workers) * num_mini_epochs / batch_size, with
+# batch_size 1 per GPU. world_size_original sets the batch size that scales the AdamW betas; it
+# is inherited from stage 1 when continuing a run, so it is 8 in all stages.
+
+wduc34ev:  # stage 1: temporal JEPA pre-training, 8 GPUs, 12 workers: (8192 // 8 // 12) * 12 * 96
+  world_size: 8
+  world_size_original: 8
+  lr_steps: 97920
+  learning_rate_scheduling:
+    lr_start: 1e-6
+    lr_max: 1e-4
+    lr_final_decay: 1e-6
+    lr_final: 0.0
+    num_steps_warmup: 512
+    num_steps_cooldown: 1024
+    policy_warmup: "cosine"
+    policy_decay: "constant"
+    policy_cooldown: "linear"
+    parallel_scaling_policy: "sqrt"
+    cycle_momentum: False
+  optimizer:
+    grad_clip: 0.25
+    weight_decay: 0.05
+    adamw: {beta1: 0.9875, beta2: 0.994, eps: 2e-8}
+
+rrvj7vjv:  # stage 2: 2-step forecasting, 8 GPUs, 12 workers: (8192 // 8 // 12) * 12 * 24
+  world_size: 8
+  world_size_original: 8
+  lr_steps: 24480
+  learning_rate_scheduling:
+    lr_start: 1e-6
+    lr_max: 8e-5
+    lr_final_decay: 2e-6
+    lr_final: 0.0
+    num_steps_warmup: 256
+    num_steps_cooldown: 512
+    policy_warmup: "cosine"
+    policy_decay: "constant"
+    policy_cooldown: "linear"
+    parallel_scaling_policy: "sqrt"
+    cycle_momentum: False
+  optimizer:
+    grad_clip: 1.0
+    weight_decay: 0.1
+    adamw: {beta1: 0.9875, beta2: 0.994, eps: 1e-8}
+
+nhv6tkln:  # stage 3: 8-step rollout, 32 GPUs, 8 workers: (8192 // 32 // 8) * 8 * 8
+  world_size: 32
+  world_size_original: 8
+  lr_steps: 2048
+  learning_rate_scheduling:
+    lr_start: 1e-6
+    lr_max: 1e-4
+    lr_final_decay: 2e-6
+    lr_final: 0.0
+    num_steps_warmup: 256
+    num_steps_cooldown: 512
+    policy_warmup: "cosine"
+    policy_decay: "cosine"
+    policy_cooldown: "linear"
+    parallel_scaling_policy: "constant"
+    cycle_momentum: False
+  optimizer:
+    grad_clip: 1.0
+    weight_decay: 0.1
+    adamw: {beta1: 0.9953125, beta2: 0.996875, eps: 1e-8}
+
+sdnbfpve:  # stage 4: operational-analysis fine-tuning, 32 GPUs, 8 workers: (8192 // 32 // 8) * 8 * 4
+  world_size: 32
+  world_size_original: 8
+  lr_steps: 1024
+  learning_rate_scheduling:
+    lr_start: 1e-6
+    lr_max: 3e-5
+    lr_final_decay: 2e-6
+    lr_final: 0.0
+    num_steps_warmup: 64
+    num_steps_cooldown: 128
+    policy_warmup: "cosine"
+    policy_decay: "cosine"
+    policy_cooldown: "linear"
+    parallel_scaling_policy: "constant"
+    cycle_momentum: False
+  optimizer:
+    grad_clip: 1.0
+    weight_decay: 0.1
+    adamw: {beta1: 0.9953125, beta2: 0.996875, eps: 1e-8}

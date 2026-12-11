@@ -1,13 +1,23 @@
-# Numerics test: physical forecasting (mirrors config/config_forecasting.yml at tiny scale)
+# Numerics test: physical forecasting, all weights trainable. Mirrors stage 2 (rrvj7vjv) of sdnbfpve
+# at tiny scale, see config/repro_sdnbfpve/stage2_forecast_2step.yml of develop-ssl-diffusion-v1:
+# architecture as in jepa_temporal, input-only (forcing) ERA5_in, NPP ATMS and synop streams and a
+# target-only (diagnostic) ERA5 stream with channel weights, loss term named "forecast" as in
+# sdnbfpve.
 
-ae_local_num_blocks: 0
+ae_aggregation_num_blocks: 1
+ae_global_trailing_layer_norm: True
+num_register_tokens: 4
+qk_norm_type: "RMSNorm"
+with_step_conditioning: True
 fe_layer_norm_after_blocks: [0]
+
+streams_directory: "streams/sdnbfpve_forecast/"
 
 training_config:
   training_mode: ["masking"]
 
   losses : {
-    "physical": {
+    "forecast": {
         type: LossPhysical,
         loss_fcts: { "mse": { }, },
         },
