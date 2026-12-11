@@ -11,11 +11,14 @@
 
 """
 Forward/backward numerics regression harness for the training techniques
-(forecasting, diffusion, spatial JEPA, temporal JEPA), see issue #2948.
+(forecasting, forecasting with a frozen encoder, masked autoencoding, diffusion, spatial JEPA,
+temporal JEPA), see issue #2948. jepa_temporal, forecasting and forecasting_frozen mirror the
+training stages of the sdnbfpve model.
 
 One training step (forward, target computation, loss, backward) of a tiny model is run on a
-single, fixed ERA5 batch. On the baseline code version the `generate` command stores a golden
-reference per technique:
+single, fixed batch of ERA5 and observation data (NPP ATMS radiances and synop, the set of the
+standard multi-stream integration test). On the baseline code version the `generate` command
+stores a golden reference per technique:
 
     <ref_dir>/<technique>/inputs.pt   config, batch, trainable student weights, target encoder
     <ref_dir>/<technique>/results.pt  state computed by the code (model params, buffers, EMA
@@ -24,15 +27,22 @@ reference per technique:
     <ref_dir>/<technique>/meta.json   commit, library versions, sizes
 
 The `compare` command (and numerics_test.py) re-runs the step with the current code from the
-stored config, batch and weights, and compares every tensor with bf16 tolerances.
-The reference files are large and must not be committed.
+stored config, batch and weights, and compares every tensor with bf16 tolerances. It also draws
+the batch again with the current code and compares it with the stored one ("batch" group), which
+covers the data pipeline (reading, masking, tokenisation, normalisation, teacher_time_offset);
+the step itself runs on the stored batch, so that data and model changes are reported separately.
+The reference files are large and must not be committed. lr_schedule.py covers the learning rate
+and optimizer momentum schedules.
 
 Not covered, by design or for size (extend the configs or the harness to cover them):
-- The data pipeline (masking, tokenisation, normalisation, teacher_time_offset): the batch is
-  drawn once and stored, so the test isolates the model and loss code from data changes.
-- Reductions over samples, streams and ensemble members: one sample, one stream (ERA5) and
-  ensemble size 1. Several config values are identical (all level weights, the number of heads
-  and the block factors of the engines), so wiring bugs between them can pass.
+- Data loading with workers, shuffling, and the readers of streams the configs do not use.
+- Reductions over samples and ensemble members: one sample and ensemble size 1. Of the
+  observation streams of sdnbfpve only synop is used (NPP ATMS stands in for its satellite
+  streams). Several config values are identical (the number of heads and the block factors of
+  the engines), so wiring bugs between them can pass.
+- Weight initialisation: all student weights that are inputs of the step (the trainable ones and
+  those frozen by freeze_modules) are re-drawn, so changes to the initialisation code are not
+  detected (see NumericsStep.reinit_params).
 - Trainer.train: NumericsStep.run copies its forward/backward part, see there. Moving that part
   into a Trainer method that both call would cover changes to trainer.py as well.
 - EMA updates, optimizer steps and any step other than the first (istep 0).
@@ -89,6 +99,8 @@ WEATHERGEN_HOME = NUMERICS_DIR.parent.parent
 
 TECHNIQUES = [
     "forecasting",
+    "forecasting_frozen",
+    "autoencoding",
     "diffusion",
     "diffusion_forecast_cond",
     "jepa_spatial",
@@ -129,7 +141,7 @@ HOOKED_MODULES = [
 ]
 
 # order of the result groups in reports, in execution order to see where a deviation starts
-GROUPS = ["state", "activations", "outputs", "losses", "grads"]
+GROUPS = ["batch", "state", "activations", "outputs", "losses", "grads"]
 
 SIZE_LIMIT_BYTES = 1 << 30
 
@@ -269,12 +281,38 @@ class NumericsStep:
         torch.save(next(iter(self.trainer.dataset)), buffer)
         return buffer.getvalue()
 
+    def frozen_param_names(self) -> set[str]:
+        """
+        Student parameters frozen by cf.freeze_modules, matched as in init_model_and_shard (blocks
+        whose name fully matches the pattern, and q_cells / q_aux if the pattern names them).
+        In training they come from a checkpoint, so they are inputs of the step like the trainable
+        ones; otherwise a change to the initialisation code (e.g. a zero-initialised adaLN
+        projection) would fail every tensor behind them. Raises if the code left one trainable.
+        """
+        model = self.trainer.model
+        pattern = self.cf.freeze_modules
+        frozen_ids = set()
+        if pattern:
+            apply_fct_to_blocks(
+                model, pattern, lambda block: frozen_ids.update(id(p) for p in block.parameters())
+            )
+            for name in ("q_cells", "q_aux"):
+                p = getattr(model.encoder, name, None)
+                if name in pattern and p is not None:
+                    frozen_ids.add(id(p))
+        params = {n: p for n, p in model.named_parameters() if id(p) in frozen_ids}
+        not_frozen = sorted(n for n, p in params.items() if p.requires_grad)
+        if not_frozen:
+            raise ValueError(f"freeze_modules matches parameters that are trainable: {not_frozen}")
+        return set(params)
+
     def reinit_params(self) -> list[str]:
         """
-        Re-draw all trainable student parameters from a seeded normal(0, REINIT_STD), and the
-        weights of normalisation layers from 1 + normal(0, REINIT_STD), since zero-initialised
-        parameters (e.g. adaLN gates) would make the gradients behind them vanish. Frozen
-        parameters (positional encodings) are kept and EMA teachers are reset to the student.
+        Re-draw all trainable student parameters and those frozen by freeze_modules from a seeded
+        normal(0, REINIT_STD), and the weights of normalisation layers from
+        1 + normal(0, REINIT_STD), since zero-initialised parameters (e.g. adaLN gates) would make
+        the gradients behind them vanish. Other non-trainable parameters (positional encodings) are
+        kept and EMA teachers are reset to the student.
         Returns the names of the re-drawn normalisation weights.
         """
         norm_weights = {
@@ -282,11 +320,12 @@ class NumericsStep:
             for name, module in self.trainer.model.named_modules()
             if isinstance(module, NORMS)
         }
+        frozen = self.frozen_param_names()
         generator = torch.Generator().manual_seed(SEED)
         redrawn = []
         with torch.no_grad():
             for name, p in self.trainer.model.named_parameters():
-                if p.requires_grad:
+                if p.requires_grad or name in frozen:
                     sample = REINIT_STD * torch.randn(p.shape, generator=generator)
                     p.copy_(1.0 + sample if name in norm_weights else sample)
                     redrawn.append(name)
@@ -314,17 +353,19 @@ class NumericsStep:
 
     def state_dicts(self) -> dict[str, dict[str, torch.Tensor]]:
         """
-        The weights that are inputs of the step: the trainable student parameters (re-drawn
-        for the reference) and the frozen diffusion target encoders, which stand in for
-        weights loaded from a checkpoint. Everything else the code computes itself (positional
-        encodings, neighbour indices, buffers, EMA teachers) and is compared in `computed_state`.
+        The weights that are inputs of the step: the trainable student parameters and those frozen
+        by freeze_modules (both re-drawn for the reference), and the frozen diffusion target
+        encoders, which stand in for weights loaded from a checkpoint. Everything else the code
+        computes itself (positional encodings, neighbour indices, buffers, EMA teachers) and is
+        compared in `computed_state`.
         """
+        frozen = self.frozen_param_names()
+        params = list(self.trainer.model.named_parameters())
         state_dicts = {
-            "model": {
-                name: p.detach().cpu().clone()
-                for name, p in self.trainer.model.named_parameters()
-                if p.requires_grad
-            }
+            "model": {name: p.detach().cpu().clone() for name, p in params if p.requires_grad},
+            "model_frozen": {
+                name: p.detach().cpu().clone() for name, p in params if name in frozen
+            },
         }
         for name, module in self.modules().items():
             if name.endswith(".encoder"):
@@ -334,41 +375,54 @@ class NumericsStep:
         return state_dicts
 
     def load_state_dicts(self, state_dicts: dict[str, dict[str, torch.Tensor]]) -> None:
+        # references from before frozen parameters were stored have none
+        state_dicts = {"model_frozen": {}, **state_dicts}
         modules = self.modules()
-        loaded = {"model"} | {name for name in modules if name.endswith(".encoder")}
+        student = {"model", "model_frozen"}
+        loaded = student | {name for name in modules if name.endswith(".encoder")}
         if loaded != set(state_dicts):
             raise ValueError(
                 f"Loaded modules differ from the reference: current={sorted(loaded)}, "
                 f"reference={sorted(state_dicts)}"
             )
-        # renamed, missing or new trainable parameters must fail the test
-        params = {n: p for n, p in self.trainer.model.named_parameters() if p.requires_grad}
-        if set(params) != set(state_dicts["model"]):
-            raise ValueError(
-                "Trainable parameters differ from the reference: "
-                f"new={sorted(set(params) - set(state_dicts['model']))}, "
-                f"missing={sorted(set(state_dicts['model']) - set(params))}"
-            )
+        # renamed, missing or new trainable or frozen parameters must fail the test, e.g. a renamed
+        # module that a freeze_modules pattern no longer matches
+        frozen = self.frozen_param_names()
+        all_params = dict(self.trainer.model.named_parameters())
+        groups = {
+            "model": {n: p for n, p in all_params.items() if p.requires_grad},
+            "model_frozen": {n: p for n, p in all_params.items() if n in frozen},
+        }
+        for group, params in groups.items():
+            if set(params) != set(state_dicts[group]):
+                raise ValueError(
+                    f"Parameters of {group} differ from the reference: "
+                    f"new={sorted(set(params) - set(state_dicts[group]))}, "
+                    f"missing={sorted(set(state_dicts[group]) - set(params))}"
+                )
         with torch.no_grad():
-            for name, p in params.items():
-                p.copy_(state_dicts["model"][name])
-        for name in loaded - {"model"}:
+            for group, params in groups.items():
+                for name, p in params.items():
+                    p.copy_(state_dicts[group][name])
+        for name in loaded - student:
             modules[name].load_state_dict(state_dicts[name], strict=True)
         self.reset_teachers()
 
     def computed_state(self) -> dict[str, torch.Tensor]:
         """Weights and buffers computed by the code rather than loaded from the reference."""
         state = {}
+        frozen = self.frozen_param_names()
         for name, module in self.modules().items():
             if name.endswith(".encoder"):
                 continue
-            trainable = (
-                {n for n, p in module.named_parameters() if p.requires_grad}
+            # the student weights that are inputs (see state_dicts)
+            inputs = (
+                {n for n, p in module.named_parameters() if p.requires_grad} | frozen
                 if name == "model"
                 else set()
             )
             for k, v in module.state_dict().items():
-                if k not in trainable:
+                if k not in inputs:
                     state[f"{name}.{k}"] = v
         return state
 
@@ -574,19 +628,33 @@ def generate(
         "num_params": num_params,
         "num_tensors": {group: len(tensors) for group, tensors in results.items()},
         "reinit": {"std": REINIT_STD, "norm_weights_around_one": norm_weights},
+        # what freeze_modules matched, to check the frozen techniques against their intent
+        "student_params": {
+            group: sorted(state_dicts[group]) for group in ("model", "model_frozen")
+        },
     }
     with open(out_dir / "meta.json", "w") as f:
         json.dump(meta, f, indent=2)
     return meta
 
 
+def _batch_tensors(batch_bytes: bytes) -> dict[str, torch.Tensor]:
+    return _flatten(torch.load(io.BytesIO(batch_bytes), weights_only=False), "batch")
+
+
 def rerun(technique: str, ref_dir: Path) -> dict[str, dict[str, torch.Tensor]]:
-    """Run the step on the current code from the reference config, batch and weights."""
+    """
+    Run the step on the current code from the reference config, batch and weights. The batch is
+    also drawn again with the current code (first, as in `generate`) and returned as the "batch"
+    group, to compare it with the stored one; the step runs on the stored batch, so that changes
+    to the data pipeline and to the model are reported separately.
+    """
     inputs = torch.load(ref_dir / technique / "inputs.pt", weights_only=False)
     with _isolated_shared_dir(), _deterministic_kernels(inputs["deterministic"]):
         step = NumericsStep(OmegaConf.create(inputs["config"]), technique)
+        batch = _batch_tensors(step.draw_batch())
         step.load_state_dicts(inputs["state_dicts"])
-        return step.run(inputs["batch"])
+        return {"batch": batch, **step.run(inputs["batch"])}
 
 
 @dataclasses.dataclass
@@ -709,7 +777,9 @@ def format_mismatches(technique: str, mismatches: list[Mismatch], max_lines: int
 
 
 def compare(technique: str, ref_dir: Path, report_path: Path | None = None) -> list[Mismatch]:
+    inputs = torch.load(ref_dir / technique / "inputs.pt", weights_only=False)
     expected = torch.load(ref_dir / technique / "results.pt", weights_only=False)
+    expected = {"batch": _batch_tensors(inputs["batch"]), **expected}
     actual = rerun(technique, ref_dir)
     mismatches, stats = compare_results(actual, expected)
     # sort by group, and activations in recorded (execution) order (the sort is stable)

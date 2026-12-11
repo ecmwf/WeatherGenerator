@@ -1,0 +1,41 @@
+# Numerics test: multi-step rollout with a frozen encoder. Mirrors stage 3 (nhv6tkln) of sdnbfpve at
+# tiny scale, see config/repro_sdnbfpve/stage3_rollout_8step.yml of develop-ssl-diffusion-v1, and
+# stands in for stage 4 (sdnbfpve) too, which differs in the freeze pattern and the input data.
+# freeze_modules is the exact pattern of nhv6tkln and the stream names are those of sdnbfpve, so that
+# a renamed module that the pattern no longer matches (or newly matches) changes the set of trainable
+# parameters, which fails the test. The rollout has 4 steps (8 in sdnbfpve) to keep the reference
+# small; the noise imputed into the latent state (fe_impute_latent_noise_std) is seeded.
+
+ae_aggregation_num_blocks: 1
+ae_global_trailing_layer_norm: True
+num_register_tokens: 4
+qk_norm_type: "RMSNorm"
+with_step_conditioning: True
+fe_layer_norm_after_blocks: [0]
+fe_impute_latent_noise_std: 1e-5
+
+freeze_modules: ".*global.*|.*local.*|.*adapter.*|.*q_cells.*|.*latent.*|.*ERA5.*|.*encoder.*"
+
+streams_directory: "streams/sdnbfpve_forecast/"
+
+training_config:
+  training_mode: ["masking"]
+
+  losses : {
+    "forecast": {
+        type: LossPhysical,
+        loss_fcts: { "mse": { }, },
+        },
+    }
+
+  model_input: {
+    "forecasting" : {
+      masking_strategy: "forecast",
+      },
+    }
+
+  forecast :
+      time_step: 06:00:00
+      offset: 1
+      num_steps: 4
+      policy: "fixed"
