@@ -150,6 +150,22 @@ def get_batch_size_from_config(config: Config) -> int:
     return num_samples
 
 
+def get_multiprocessing_method(cf: Config) -> str:
+    """
+    Start method of the data loader workers, general.multiprocessing_method. Datasets read from
+    data_url need "spawn": the HTTP sessions opened in the main process cannot be used in forked
+    workers.
+    """
+    mp_method = cf.general.get("multiprocessing_method", "fork")
+    if cf.get("data_url") is not None and mp_method == "fork":
+        msg = (
+            "Datasets read from data_url need general.multiprocessing_method 'spawn', not 'fork'. "
+            "Pass --options general.multiprocessing_method=spawn."
+        )
+        raise ValueError(msg)
+    return mp_method
+
+
 def get_target_idxs_from_cfg(cfg, loss_name) -> list[int] | None:
     """
     Extract target idxs from training/validation/test config

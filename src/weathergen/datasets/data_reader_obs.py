@@ -49,7 +49,7 @@ def _columns_from_block(
 
 class DataReaderObs(DataReaderBase):
     def __init__(
-        self, tw_handler: TimeWindowHandler, filename: Path, stream_info: dict, stage: Stage
+        self, tw_handler: TimeWindowHandler, filename: Path | str, stream_info: dict, stage: Stage
     ) -> None:
         super().__init__(tw_handler, stream_info)
 

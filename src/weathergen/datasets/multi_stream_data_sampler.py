@@ -31,6 +31,7 @@ from weathergen.datasets.stream_data import StreamData, spoof
 from weathergen.datasets.tokenizer_masking import TokenizerMasking
 from weathergen.datasets.utils import (
     get_tokens_lens,
+    resolve_data_path,
 )
 from weathergen.readers_extra.registry import get_extra_reader
 from weathergen.train.utils import Stage, get_batch_size_from_config
@@ -254,24 +255,14 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
                         raise ValueError(msg)
 
             for fname in stream_info["filenames"]:
-                fname = pathlib.Path(fname)
-                # dont check if file exists since zarr stores might be directories
-                if fname.exists():
-                    # check if fname is a valid path to allow for simple overwriting
-                    filename = fname
-                else:
+                filename = resolve_data_path(fname, cf.data_paths, cf.get("data_url"))
+                if filename is None:
                     filenames = [pathlib.Path(path) / fname for path in cf.data_paths]
-
-                    if not any(filename.exists() for filename in filenames):  # see above
-                        msg = (
-                            f"Did not find input data for {stream_info['type']} "
-                            f"stream '{stream_name}': {filenames}."
-                        )
-                        raise FileNotFoundError(msg)
-
-                    # The same dataset can exist on different locations in the filesystem,
-                    # so we need to choose here.
-                    filename = filenames[0]
+                    msg = (
+                        f"Did not find input data for {stream_info['type']} "
+                        f"stream '{stream_name}': {filenames}."
+                    )
+                    raise FileNotFoundError(msg)
 
                 ds_type = stream_info["type"]
                 if is_root():
@@ -279,7 +270,11 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
                         f"Opening dataset with type: {ds_type}"
                         + f" from stream config {stream_name}.",
                     )
-                ds = dataset(filename=filename, **kwargs)
+                try:
+                    ds = dataset(filename=filename, **kwargs)
+                except Exception as e:
+                    e.add_note(f"Opening the dataset of stream '{stream_name}' at {filename}.")
+                    raise
 
                 streams_datasets[stream_info["name"]].readers += [ds]
 

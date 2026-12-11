@@ -61,7 +61,7 @@ class DataReaderAnemoi(DataReaderTimestep):
     def __init__(
         self,
         tw_handler: TimeWindowHandler,
-        filename: Path,
+        filename: Path | str,
         stream_info: dict,
         stage: Stage,
     ) -> None:

@@ -7,6 +7,7 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
+import pathlib
 
 import astropy_healpix as hp
 import numpy as np
@@ -223,3 +224,29 @@ def get_tokens_lens(
     )
 
     return source_tokens_lens
+
+
+def resolve_data_path(
+    fname: str | pathlib.Path, data_paths, data_url: str | None = None
+) -> pathlib.Path | str | None:
+    """
+    Location of the dataset fname of a stream.
+
+    The first of these is used:
+        - fname itself, if it is an existing path (to set a dataset location directly)
+        - fname in the first entry of data_paths that has it
+        - fname under data_url, the base URL of datasets read over HTTP(S), if set. Remote
+          datasets are not checked for existence; opening a missing one fails.
+
+    Returns None if the dataset is in none of these.
+    """
+    fname = pathlib.Path(fname)
+    if fname.exists():
+        return fname
+    for data_path in data_paths:
+        filename = pathlib.Path(data_path) / fname
+        if filename.exists():
+            return filename
+    if data_url is not None:
+        return f"{data_url.rstrip('/')}/{fname.as_posix()}"
+    return None

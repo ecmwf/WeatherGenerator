@@ -23,6 +23,7 @@ import weathergen.common.config as config
 import weathergen.utils.cli as cli
 from weathergen.common.logger import init_loggers
 from weathergen.train.trainer import Trainer
+from weathergen.train.utils import get_multiprocessing_method
 
 logger = logging.getLogger(__name__)
 
@@ -99,7 +100,8 @@ def run_inference(args):
     cf.data_loading.rng_seed = 42
     cf.stage = args.stage
 
-    devices = Trainer.init_torch()
+    mp_method = get_multiprocessing_method(cf)
+    devices = Trainer.init_torch(multiprocessing_method=mp_method)
     cf = Trainer.init_ddp(cf)
 
     init_loggers(cf.general.run_id)
@@ -138,7 +140,7 @@ def run_continue(args):
     cf = config.set_run_id(cf, args.run_id, args.reuse_run_id)
     cf.stage = args.stage
 
-    mp_method = cf.general.get("multiprocessing_method", "fork")
+    mp_method = get_multiprocessing_method(cf)
     devices = Trainer.init_torch(multiprocessing_method=mp_method)
     cf = Trainer.init_ddp(cf)
 
@@ -172,7 +174,7 @@ def run_train(args):
     cf = config.set_run_id(cf, args.run_id, False)
     cf.data_loading.rng_seed = int(time.time())
     cf.stage = args.stage
-    mp_method = cf.general.get("multiprocessing_method", "fork")
+    mp_method = get_multiprocessing_method(cf)
     devices = Trainer.init_torch(multiprocessing_method=mp_method)
     cf = Trainer.init_ddp(cf)
 
