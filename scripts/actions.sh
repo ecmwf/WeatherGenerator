@@ -40,6 +40,13 @@ case "$1" in
       uv sync --all-packages --extra gpu --refresh --reinstall --link-mode=copy
     )
     ;;
+  download)
+    (
+      cd "$SCRIPT_DIR" || exit 1
+      shift
+      ./scripts/download_experiment.py "$@"
+    )
+    ;;
   lint)
     (
       cd "$SCRIPT_DIR" || exit 1

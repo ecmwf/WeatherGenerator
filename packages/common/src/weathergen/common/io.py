@@ -131,7 +131,7 @@ class IOReaderData:
         """
         Clear data but retain correct shapes
         """
-        self.coords = np.zeros((0, 2))
+        self.coords = np.zeros((0, 2), dtype=np.float32)
         self.geoinfos = np.zeros((0, self.geoinfos.shape[-1]), dtype=np.float32)
         self.data = np.zeros((0, self.data.shape[-1]), dtype=np.float32)
         self.datetimes = np.array([], dtype="datetime64[ns]")
