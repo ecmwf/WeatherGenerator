@@ -35,6 +35,7 @@ any of `data_paths` are read from `data_url`, the base URL of the catalog's data
       --options \
       data_url=https://esm-data.fz-juelich.de/datasets/v1 \
       general.multiprocessing_method=spawn \
+      data_loading.num_workers=1 \
       'streams.METOP_ABC_IASI.filenames=[observations-ea-ofb-0001-2007-2021-metop-a-iasi-radiances-v1.zarr,observations-ea-ofb-0001-2019-2023-metop-c-iasi-radiances-v1.zarr]' \
       test_config.samples_per_mini_epoch=1 \
       test_config.start_date=2023-03-01T00:00 \
@@ -47,6 +48,8 @@ any of `data_paths` are read from `data_url`, the base URL of the catalog's data
 The options:
 - `general.multiprocessing_method=spawn`: the HTTP sessions of datasets opened in the main
   process cannot be used in forked data loader workers. Spawned workers open their own.
+- `data_loading.num_workers=1`: the samples are split over the data loader workers, so with
+  more workers than samples none is loaded.
 - `streams.METOP_ABC_IASI.filenames`: the Metop-B IASI dataset of run `mz7oyrr5` is not in the
   catalog, so it is left out. Choose dates covered by the other IASI datasets (Metop-A until
   2021, Metop-C from 2019-12 to 2023-05), else the IASI input is missing.
