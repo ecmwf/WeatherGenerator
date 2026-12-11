@@ -73,6 +73,7 @@ def kernel_crps(
     weights_channels: torch.Tensor | None,
     weights_points: torch.Tensor | None,
     fair=True,
+    beta: float | torch.Tensor = 1.0,
 ):
     """
     Compute kernel CRPS
@@ -82,6 +83,11 @@ def kernel_crps(
     pred : shape ( ens_dim , num_data_points , num_channels)
     weights_channels : shape = (num_channels,)
     weights_points : shape = (num_data_points)
+    beta : scale of the spread (repulsion) term, E|X-y| - beta/2 E|X-X'|, a scalar or one value
+        per channel, shape = (num_channels,). beta = 1 is the CRPS; beta > 1 is not a proper score
+        and inflates the ensemble spread by kappa = beta / sqrt(2 - beta^2) (Gaussian members), so
+        beta = sqrt(2 / (1 + SSR^2)) calibrates an ensemble with spread-skill ratio SSR
+        (weathergen-research crps-underdispersion note v7). See crps_beta.py.
 
     Returns:
     loss: scalar - overall weighted CRPS
@@ -110,7 +116,10 @@ def kernel_crps(
     for i in range(ens_size):
         ens_var += torch.sum(ens_n * abs(preds[..., i].unsqueeze(-1) - preds[..., i + 1 :]), dim=-1)
 
-    kcrps_locs_chs = mae + ens_var
+    if torch.is_tensor(beta):
+        # [C] -> [1, C, 1] to match ens_var [1, C, num_data_points]
+        beta = beta.to(device=ens_var.device, dtype=ens_var.dtype).reshape(1, -1, 1)
+    kcrps_locs_chs = mae + beta * ens_var
 
     # apply point weighting
     if weights_points is not None:

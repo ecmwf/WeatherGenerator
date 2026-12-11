@@ -10,6 +10,7 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
+import functools
 import logging
 from collections import defaultdict
 
@@ -18,6 +19,7 @@ import torch
 from omegaconf import DictConfig
 
 import weathergen.train.loss_modules.loss_functions as loss_fns
+from weathergen.train.loss_modules.crps_beta import get_crps_beta
 from weathergen.train.loss_modules.lead_balance import get_lead_balance
 from weathergen.train.loss_modules.loss_module_base import LossModuleBase, LossValues
 from weathergen.train.utils import TRAIN, VAL, Stage
@@ -59,9 +61,15 @@ class LossPhysical(LossModuleBase):
         self.name = "LossPhysical"
 
         # dynamically load loss functions based on configuration and stage
+        # loss_extra_args (optional) are passed to the loss function as keyword arguments, in
+        # training only: validation inherits the training losses and reports the unmodified loss
+        # (e.g. the proper CRPS when training with a spread-scaled one, kernel_crps beta != 1)
         self.loss_fcts = [
             [
-                getattr(loss_fns, name),
+                functools.partial(
+                    getattr(loss_fns, name),
+                    **(params.get("loss_extra_args", {}) if self.stage == TRAIN else {}),
+                ),
                 params.get("weight", 1.0),
                 name,
             ]
@@ -72,6 +80,16 @@ class LossPhysical(LossModuleBase):
         self.lead_balance = (
             get_lead_balance(self.mode_cfg.get("forecast", {})) if self.stage == TRAIN else None
         )
+
+        # kernel CRPS spread scale per channel and output step (validation: proper CRPS)
+        self.crps_beta = (
+            get_crps_beta(self.mode_cfg.get("forecast", {})) if self.stage == TRAIN else None
+        )
+        if self.crps_beta is not None:
+            assert "kernel_crps" in loss_fcts, "forecast.crps_beta requires the kernel_crps loss."
+            assert "beta" not in loss_fcts["kernel_crps"].get("loss_extra_args", {}), (
+                "Set kernel_crps beta either in loss_extra_args or in forecast.crps_beta, not both."
+            )
 
     def _get_weights(self, stream_info):
         """
@@ -140,6 +158,7 @@ class LossPhysical(LossModuleBase):
         substep_masks: list[torch.Tensor],
         weights_channels: torch.Tensor,
         weights_locations: list[torch.Tensor],
+        **loss_fct_kwargs,
     ):
         """
         Compute loss for given loss function
@@ -157,7 +176,11 @@ class LossPhysical(LossModuleBase):
             )
 
             loss, loss_chs = loss_fct(
-                target[mask_t], pred[:, mask_t], weights_channels, weights_locations[i_t]
+                target[mask_t],
+                pred[:, mask_t],
+                weights_channels,
+                weights_locations[i_t],
+                **loss_fct_kwargs,
             )
 
             # accumulate loss
@@ -264,6 +287,17 @@ class LossPhysical(LossModuleBase):
                         else weights_channels * weights_lead
                     )
 
+                # kernel CRPS beta of the channels at this output step
+                kcrps_kwargs = (
+                    {
+                        "beta": self.crps_beta.values(
+                            stream_name, list(target_channels), timestep_idx, self.device
+                        )
+                    }
+                    if self.crps_beta is not None
+                    else {}
+                )
+
                 # loss_timestep: loss for given timestep
                 loss_timestep = torch.tensor(0.0, device=self.device, requires_grad=True)
                 ctr_batch = 0
@@ -330,6 +364,7 @@ class LossPhysical(LossModuleBase):
                             substep_masks,
                             weights_channels_step,
                             weights_locations,
+                            **(kcrps_kwargs if loss_fct_name == "kernel_crps" else {}),
                         )
 
                         for ch_n, v in zip(target_channels, loss_lfct_chs, strict=True):
