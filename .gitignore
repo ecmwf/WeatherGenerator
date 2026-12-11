@@ -231,3 +231,7 @@ reports
 
 # default config file for plot_train
 config/runs_plot_train.yml
+
+# Outputs and datasets of the public setup, see private_config.yaml and INSTALL.md
+shared_working_dir/
+datasets/*.zarr

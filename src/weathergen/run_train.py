@@ -50,6 +50,8 @@ def main(argl: list[str]):
 
     parser = cli.get_main_parser()
     args = parser.parse_args(argl)
+    if args.private_config is not None:
+        os.environ["WEATHERGEN_PRIVATE_CONF"] = str(args.private_config)
     match args.stage:
         case cli.Stage.train:
             run_train(args)

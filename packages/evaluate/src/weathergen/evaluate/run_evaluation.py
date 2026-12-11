@@ -53,7 +53,6 @@ from weathergen.metrics.mlflow_utils import (
 _DEFAULT_PLOT_DIR = _REPO_ROOT / "plots"
 
 _logger = logging.getLogger(__name__)
-_platform_env = get_platform_env()
 
 
 #################################################################
@@ -118,7 +117,7 @@ def evaluate_from_args(argl: list[str]) -> None:
         config = Path(_REPO_ROOT / "config" / "evaluate" / "eval_config.yml")
     mlflow_client: MlflowClient | None = None
     if args.push_metrics:
-        hpc_conf = _platform_env.get_hpc_config()
+        hpc_conf = get_platform_env().get_hpc_config()
         assert hpc_conf is not None
         private_home = Path(hpc_conf)
         private_cf = OmegaConf.load(private_home)
