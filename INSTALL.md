@@ -58,17 +58,41 @@ Build one month (January 2020) of the public
 [ERA5 O96 anemoi dataset](https://www.ecmwf.int/en/about/media-centre/aifs-blog/2025/introducing-anemoi-training-ready-version-era5)
 into `datasets/`. This downloads about 1.1 GB.
 
+```bash
+uvx --python 3.12 --from "anemoi-datasets[create]>=0.5.50,<0.6" --with aiohttp --with requests \
+  anemoi-datasets create datasets/download_configs/era5-o96-2020-01-6h-v8.yaml \
+  datasets/aifs-ea-an-oper-0001-mars-o96-1979-2024-1h-v3-with-era51.zarr
 ```
-uvx --python 3.12 --from "anemoi-datasets[create]>=0.5.50,<0.6" --with aiohttp --with requests anemoi-datasets create datasets/download_configs/era5-o96-2020-01-6h-v8.yaml datasets/era5-o96-2020-01-6h-v8.zarr
-```
+
+The output gets the filename that the default ERA5 stream config,
+[config/streams/era5_1deg/era5.yml](config/streams/era5_1deg/era5.yml), reads, so the default
+configuration finds it. It contains only the January 2020 data described above, not the
+period and time step that the filename suggests.
 
 ## Train
 
-`config/config_era5_test.yml` points the default configuration at this dataset:
+Train on 2020-01-01 to 2020-01-24 and validate on 2020-01-25 to 2020-01-31:
 
+```bash
+uv run train --options \
+  embed_orientation=channels \
+  train_logging.checkpoint=40 \
+  training_config.start_date=2020-01-01T00:00 \
+  training_config.end_date=2020-01-24T00:00 \
+  validation_config.start_date=2020-01-25T00:00 \
+  validation_config.end_date=2020-01-31T00:00 \
+  test_config.output.num_samples=4
 ```
-uv run train --config config/config_era5_test.yml
-```
+
+The options:
+- `embed_orientation=channels`: needed by the stream embedding, but not set in
+  `config/default_config.yml`.
+- `train_logging.checkpoint=40`: writes the `<run-id>_latest` checkpoint, which
+  `inference --from-run-id` loads, every 40 batches. A mini-epoch on this dataset is shorter
+  than the default of 250 batches, so the default would never write it.
+- `training_config` and `validation_config`: dates within the downloaded month.
+- `test_config.output.num_samples=4`: the number of forecast samples that inference writes.
+  It is saved with the run and used by the inference command below.
 
 The run id is printed at the start of training. Checkpoints are written to
 `shared_working_dir/models/<run-id>/`, logs to `shared_working_dir/logs/<run-id>/` and
@@ -80,12 +104,11 @@ validation output to `shared_working_dir/results/<run-id>/`.
 uv run inference --from-run-id <run-id>
 ```
 
-This uses the latest checkpoint and the validation period of the training run, and writes
-four forecast samples (`test_config.output.num_samples` in `config/config_era5_test.yml`).
-The output is written to `shared_working_dir/results/<new-run-id>/`.
+This uses the `<run-id>_latest` checkpoint and the validation period of the training run, and
+writes four forecast samples. The output is written to
+`shared_working_dir/results/<new-run-id>/`.
 
-`config/config_era5_test.yml` saves a `<run-id>_latest` checkpoint every 40 batches. If a run
-has no `_latest` checkpoint, choose one of the per-epoch checkpoints:
+If a run has no `_latest` checkpoint, choose one of the per-epoch checkpoints:
 
 ```
 uv run inference --from-run-id <run-id> --mini-epoch <n>

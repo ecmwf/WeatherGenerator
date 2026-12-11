@@ -98,25 +98,6 @@ def test_wrong_private_repo_env_var_raises(public_setup, monkeypatch, tmp_path):
         paths.get_platform_env_script()
 
 
-def test_url_and_home_entries_in_data_paths(public_setup, monkeypatch, tmp_path):
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    public_setup.parent.mkdir(parents=True)
-    public_setup.write_text(
-        "path_shared_working_dir: work\n"
-        "data_paths: [https://example.org/data, s3://bucket/data, '~/data', datasets]\n"
-    )
-
-    private_cf = config._load_private_conf()
-
-    repo_root = public_setup.parent.resolve()
-    assert list(private_cf.data_paths) == [
-        "https://example.org/data",
-        "s3://bucket/data",
-        str(tmp_path / "home" / "data"),
-        str(repo_root / "datasets"),
-    ]
-
-
 def test_private_conf_without_shared_working_dir(public_setup):
     public_setup.parent.mkdir(parents=True)
     public_setup.write_text("data_paths: [datasets]\n")

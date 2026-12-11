@@ -542,18 +542,6 @@ def _load_overwrite_conf(overwrite: Path | dict | DictConfig) -> DictConfig:
     return overwrite_config
 
 
-def _resolve_path(path: str, base_dir: Path) -> str:
-    """
-    Return path as a string, made absolute against base_dir if it is relative.
-
-    Entries with a URL scheme ("://") are returned unchanged and "~" is expanded first.
-    """
-    path = str(path)
-    if "://" in path:
-        return path
-    return str(base_dir / Path(path).expanduser())
-
-
 def _load_private_conf(private_home: Path | None = None) -> DictConfig:
     """
     Return the private configuration:
@@ -618,10 +606,8 @@ def _load_private_conf(private_home: Path | None = None) -> DictConfig:
     private_cf = _check_datasets(private_cf)  # TODO: remove temp backward compatibility fix
     base_dir = private_home.resolve().parent
     if private_cf.get("path_shared_working_dir") is not None:
-        private_cf.path_shared_working_dir = _resolve_path(
-            private_cf.path_shared_working_dir, base_dir
-        )
-    private_cf.data_paths = [_resolve_path(path, base_dir) for path in private_cf.data_paths]
+        private_cf.path_shared_working_dir = str(base_dir / private_cf.path_shared_working_dir)
+    private_cf.data_paths = [str(base_dir / path) for path in private_cf.data_paths]
 
     assert isinstance(private_cf, DictConfig)
     return private_cf
