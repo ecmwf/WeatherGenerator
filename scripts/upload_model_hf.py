@@ -13,13 +13,14 @@ Upload the model config and checkpoint of a run to a Hugging Face model reposito
 
 The files are taken from the model directory of the run (get_path_model, as for inference)
 and uploaded with their names to the <run_id>/ folder of the repository, e.g.
-<run_id>/model_<run_id>_latest.json and <run_id>/<run_id>_latest.chkpt. The repository is
-created if it does not exist, private unless --no-private is given. The files are downloaded
-again with:
+<run_id>/model_<run_id>_latest.json and <run_id>/<run_id>_latest.chkpt. The files are
+downloaded again with:
     ./scripts/actions.sh download --source hf --run-id <run_id>
 
-Uploading needs a Hugging Face token with write access to the repository:
+Uploading needs an existing repository and a Hugging Face token with write access to it:
     uvx --from huggingface_hub hf auth login
+Without a token, or without access to the repository, the upload fails with the error of
+huggingface_hub. The script never creates a repository.
 
 Example:
     ./scripts/upload_model_hf.py --run-id mz7oyrr5 --dry-run
@@ -77,12 +78,6 @@ def main() -> None:
     parser.add_argument(
         "--model-dir", type=Path, help="Directory with the model files; defaults to the run's."
     )
-    parser.add_argument(
-        "--private",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Visibility of the repository if it is created; existing ones are unchanged.",
-    )
     parser.add_argument("--dry-run", action="store_true", help="Only list the files to upload.")
     args = parser.parse_args()
 
@@ -95,7 +90,6 @@ def main() -> None:
 
     api = HfApi()
     logger.info("Logged in to Hugging Face as %s", api.whoami()["name"])
-    api.create_repo(args.repo_id, repo_type="model", private=args.private, exist_ok=True)
     commit = api.create_commit(
         repo_id=args.repo_id,
         repo_type="model",

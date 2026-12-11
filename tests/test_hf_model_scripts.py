@@ -151,23 +151,33 @@ def test_upload_missing_latest_lists_local_checkpoints(monkeypatch, tmp_path):
     assert len(script.get_model_files(model_dir, RUN_ID, 2)) == 2
 
 
-@pytest.mark.parametrize(
-    ("extra", "private"), [([], True), (["--private"], True), (["--no-private"], False)]
-)
-def test_upload_creates_repo_before_commit(monkeypatch, tmp_path, extra, private):
+def test_upload_commits_both_files_without_creating_repo(monkeypatch, tmp_path):
     hub, api = _hub({})
     script = _load(monkeypatch, "upload_model_hf", hub)
     model_dir = _local_model_dir(tmp_path, "latest")
-    order = mock.Mock()
-    order.attach_mock(api.create_repo, "create_repo")
-    order.attach_mock(api.create_commit, "create_commit")
     argv = ["x", "--run-id", RUN_ID, "--repo-id", REPO_ID, "--model-dir", str(model_dir)]
-    monkeypatch.setattr(sys, "argv", [*argv, *extra])
+    monkeypatch.setattr(sys, "argv", argv)
     script.main()
-    api.create_repo.assert_called_once_with(
-        REPO_ID, repo_type="model", private=private, exist_ok=True
-    )
-    assert [c[0] for c in order.mock_calls[:2]] == ["create_repo", "create_commit"]
+    api.create_repo.assert_not_called()
+    api.create_commit.assert_called_once()
+    kwargs = api.create_commit.call_args.kwargs
+    assert kwargs["repo_id"] == REPO_ID
+    assert sorted(op.path_in_repo for op in kwargs["operations"]) == [
+        f"{RUN_ID}/{RUN_ID}_latest.chkpt",
+        f"{RUN_ID}/model_{RUN_ID}_latest.json",
+    ]
+
+
+def test_upload_without_token_fails_before_commit(monkeypatch, tmp_path):
+    hub, api = _hub({})
+    api.whoami.side_effect = OSError("no token found")
+    script = _load(monkeypatch, "upload_model_hf", hub)
+    model_dir = _local_model_dir(tmp_path, "latest")
+    argv = ["x", "--run-id", RUN_ID, "--model-dir", str(model_dir)]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(OSError, match="no token"):
+        script.main()
+    api.create_commit.assert_not_called()
 
 
 def test_upload_dry_run_does_not_touch_hub(monkeypatch, tmp_path):
@@ -177,5 +187,5 @@ def test_upload_dry_run_does_not_touch_hub(monkeypatch, tmp_path):
     argv = ["x", "--run-id", RUN_ID, "--model-dir", str(model_dir), "--dry-run"]
     monkeypatch.setattr(sys, "argv", argv)
     script.main()
-    api.create_repo.assert_not_called()
+    api.whoami.assert_not_called()
     api.create_commit.assert_not_called()

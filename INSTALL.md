@@ -60,5 +60,6 @@ Check which files will be uploaded, then upload them:
 
 The files are taken from the model directory of the run, where inference looks for them.
 `--model-dir` uploads from another directory, and `--mini-epoch <n>` uploads the checkpoint of
-mini-epoch `n` instead of the latest one, which short runs do not have. A missing repository is
-created as a private one, `--no-private` makes it public.
+mini-epoch `n` instead of the latest one, which short runs do not have. The script does not
+create repositories: without a token or write access, or for a repository that does not exist,
+the upload fails with an error.
