@@ -30,14 +30,6 @@ shadow the installed one: make sure `~/.local/bin` comes first in your `PATH`.
 
 Run all following commands from the repository root.
 
-On macOS, `anemoi-datasets create` may fail with `CERTIFICATE_VERIFY_FAILED` for
-`data.ecmwf.int`, because the system certificate store lacks the HARICA root certificate. Use
-the certifi bundle for the download command below:
-
-```
-export SSL_CERT_FILE=$(uvx --from certifi python -c "import certifi; print(certifi.where())")
-```
-
 ## Private config
 
 Paths that differ per machine are set in a private config. By default, WeatherGenerator uses
