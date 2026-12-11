@@ -76,23 +76,16 @@ Train on 2020-01-01 to 2020-01-24 and validate on 2020-01-25 to 2020-01-31:
 ```bash
 uv run train --options \
   embed_orientation=channels \
-  train_logging.checkpoint=40 \
   training_config.start_date=2020-01-01T00:00 \
   training_config.end_date=2020-01-24T00:00 \
   validation_config.start_date=2020-01-25T00:00 \
-  validation_config.end_date=2020-01-31T00:00 \
-  test_config.output.num_samples=4
+  validation_config.end_date=2020-01-31T00:00
 ```
 
 The options:
 - `embed_orientation=channels`: needed by the stream embedding, but not set in
   `config/default_config.yml`.
-- `train_logging.checkpoint=40`: writes the `<run-id>_latest` checkpoint, which
-  `inference --from-run-id` loads, every 40 batches. A mini-epoch on this dataset is shorter
-  than the default of 250 batches, so the default would never write it.
 - `training_config` and `validation_config`: dates within the downloaded month.
-- `test_config.output.num_samples=4`: the number of forecast samples that inference writes.
-  It is saved with the run and used by the inference command below.
 
 The run id is printed at the start of training. Checkpoints are written to
 `shared_working_dir/models/<run-id>/`, logs to `shared_working_dir/logs/<run-id>/` and
@@ -100,16 +93,15 @@ validation output to `shared_working_dir/results/<run-id>/`.
 
 ## Inference
 
-```
-uv run inference --from-run-id <run-id>
+```bash
+uv run inference --from-run-id <run-id> --mini-epoch 32 \
+  --options test_config.output.num_samples=4
 ```
 
-This uses the `<run-id>_latest` checkpoint and the validation period of the training run, and
-writes four forecast samples. The output is written to
-`shared_working_dir/results/<new-run-id>/`.
-
-If a run has no `_latest` checkpoint, choose one of the per-epoch checkpoints:
-
-```
-uv run inference --from-run-id <run-id> --mini-epoch <n>
-```
+This runs the model on the validation period of the training run and writes the output to
+`shared_working_dir/results/<new-run-id>/`:
+- `--mini-epoch 32`: the checkpoint written at the end of training, after the default 32
+  mini-epochs. Without it, inference looks for a `<run-id>_latest` checkpoint, which is only
+  written every 250 batches; a mini-epoch on this dataset is shorter.
+- `test_config.output.num_samples=4`: writes four forecast samples. The default of 0 computes
+  the losses but writes no forecasts.
