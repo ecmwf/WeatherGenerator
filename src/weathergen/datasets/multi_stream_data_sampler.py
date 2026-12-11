@@ -24,7 +24,6 @@ from weathergen.datasets.data_reader_base import (
     DataReaderBase,
     TimeWindowHandler,
     TIndex,
-    is_remote_path,
 )
 from weathergen.datasets.data_reader_obs import DataReaderObs
 from weathergen.datasets.masking import Masker
@@ -32,6 +31,7 @@ from weathergen.datasets.stream_data import StreamData, spoof
 from weathergen.datasets.tokenizer_masking import TokenizerMasking
 from weathergen.datasets.utils import (
     get_tokens_lens,
+    resolve_data_path,
 )
 from weathergen.readers_extra.registry import get_extra_reader
 from weathergen.train.utils import Stage, get_batch_size_from_config
@@ -85,46 +85,6 @@ def collect_datasources(stream_datasets: list, idx: int, type: str, rng) -> IORe
         rdatas += [rdata]
 
     return IOReaderData.combine(rdatas)
-
-
-def _join_data_path(data_path, fname) -> str | pathlib.Path:
-    """Join a data path, which can be a URL, with a filename."""
-    if is_remote_path(data_path):
-        return f"{str(data_path).rstrip('/')}/{fname}"
-    return pathlib.Path(data_path) / fname
-
-
-def _resolve_data_path(fname, data_paths) -> str | pathlib.Path | None:
-    """
-    Location of the dataset fname: fname itself if it is a URL or an existing path (which allows
-    overwriting a dataset location with a plain path), else the first entry of data_paths that
-    has it. The existence of remote datasets is not checked here, so a URL in data_paths is used
-    if no earlier local path has the dataset.
-    """
-    if is_remote_path(fname):
-        return str(fname)
-    fname = pathlib.Path(fname)
-    if fname.exists():
-        return fname
-    for data_path in data_paths:
-        filename = _join_data_path(data_path, fname)
-        if is_remote_path(filename) or filename.exists():
-            return filename
-    return None
-
-
-def _open_reader(dataset, filename, stream_name, kwargs) -> DataReaderBase:
-    """
-    Create the reader of a dataset. Failures to open a remote dataset (e.g. a 404 or a network
-    error) are re-raised with the stream name and the URL, which the underlying errors lack.
-    """
-    try:
-        return dataset(filename=filename, **kwargs)
-    except Exception as e:
-        if not is_remote_path(filename):
-            raise
-        msg = f"Could not open the remote dataset of stream '{stream_name}' at {filename}: {e!r}"
-        raise RuntimeError(msg) from e
 
 
 @dataclasses.dataclass
@@ -295,9 +255,9 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
                         raise ValueError(msg)
 
             for fname in stream_info["filenames"]:
-                filename = _resolve_data_path(fname, cf.data_paths)
+                filename = resolve_data_path(fname, cf.data_paths, cf.get("data_url"))
                 if filename is None:
-                    filenames = [_join_data_path(path, fname) for path in cf.data_paths]
+                    filenames = [pathlib.Path(path) / fname for path in cf.data_paths]
                     msg = (
                         f"Did not find input data for {stream_info['type']} "
                         f"stream '{stream_name}': {filenames}."
@@ -310,7 +270,11 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
                         f"Opening dataset with type: {ds_type}"
                         + f" from stream config {stream_name}.",
                     )
-                ds = _open_reader(dataset, filename, stream_name, kwargs)
+                try:
+                    ds = dataset(filename=filename, **kwargs)
+                except Exception as e:
+                    e.add_note(f"Opening the dataset of stream '{stream_name}' at {filename}.")
+                    raise
 
                 streams_datasets[stream_info["name"]].readers += [ds]
 

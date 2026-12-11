@@ -33,37 +33,7 @@ The type for indexing into datasets. It is a multiple of hours.
 type TIndex = np.int64
 
 
-logger = logging.getLogger(__name__)
-
 _DT_ZERO = np.datetime64("1850-01-01T00:00")
-
-
-def is_remote_path(path) -> bool:
-    """Whether path is a URL (e.g. https://) rather than a local file system path."""
-    return "://" in str(path)
-
-
-def select_multiprocessing_method(configured: str | None, data_paths) -> str:
-    """
-    Start method of the data loader workers. HTTP sessions of remote datasets opened in the main
-    process cannot be used in forked workers, so if any of data_paths is a URL and no method is
-    configured, "spawn" is used. Configuring "fork" together with a URL is an error. Without URLs
-    the default is "fork".
-    """
-    has_remote = any(is_remote_path(path) for path in data_paths or [])
-    if configured is None:
-        if has_remote:
-            logger.info("data_paths contains a URL: using multiprocessing_method 'spawn'.")
-            return "spawn"
-        return "fork"
-    if has_remote and configured == "fork":
-        msg = (
-            "general.multiprocessing_method is 'fork', which does not work with data_paths that "
-            "contain a URL: HTTP sessions cannot be shared with forked data loader workers. Set "
-            "general.multiprocessing_method to 'spawn' (e.g. with config/config_stac_catalog.yml)."
-        )
-        raise ValueError(msg)
-    return configured
 
 
 @dataclass
