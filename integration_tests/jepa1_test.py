@@ -16,6 +16,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from weathergen.common.config import _get_shared_wg_path
 from weathergen.run_train import main
 from weathergen.utils.metrics import get_train_metrics_path
 
@@ -38,8 +39,8 @@ WEATHERGEN_HOME = Path(__file__).parent.parent
 @pytest.fixture()
 def setup(test_run_id):
     logger.info(f"setup fixture with {test_run_id}")
-    shutil.rmtree(WEATHERGEN_HOME / "results" / test_run_id, ignore_errors=True)
-    shutil.rmtree(WEATHERGEN_HOME / "models" / test_run_id, ignore_errors=True)
+    shutil.rmtree(_get_shared_wg_path() / "results" / test_run_id, ignore_errors=True)
+    shutil.rmtree(_get_shared_wg_path() / "models" / test_run_id, ignore_errors=True)
     yield
     logger.info("end fixture")
 
@@ -51,7 +52,7 @@ def test_train(setup, test_run_id):
     main(
         [
             "train",
-            f"--config={WEATHERGEN_HOME}/integration_tests/jepa1.yaml",
+            f"--base-config={WEATHERGEN_HOME}/integration_tests/jepa1.yaml",
             "--run-id",
             test_run_id,
         ]
@@ -63,9 +64,14 @@ def test_train(setup, test_run_id):
 
 
 
+def metrics_path(run_id):
+    """Path of the training metrics file, in the shared results directory of the run."""
+    return get_train_metrics_path(_get_shared_wg_path() / "results" / run_id, run_id)
+
+
 def load_metrics(run_id):
     """Helper function to load metrics"""
-    file_path = get_train_metrics_path(base_path=WEATHERGEN_HOME / "results", run_id=run_id)
+    file_path = metrics_path(run_id)
     if not os.path.exists(file_path):
         raise FileNotFoundError(f"Metrics file not found for run_id: {run_id}")
     with open(file_path) as f:
@@ -75,7 +81,7 @@ def load_metrics(run_id):
 
 def assert_missing_metrics_file(run_id):
     """Test that a missing metrics file raises FileNotFoundError."""
-    file_path = get_train_metrics_path(base_path=WEATHERGEN_HOME / "results", run_id=run_id)
+    file_path = metrics_path(run_id)
     assert os.path.exists(file_path), f"Metrics file does not exist for run_id: {run_id}"
     metrics = load_metrics(run_id)
     logger.info(f"Loaded metrics for run_id: {run_id}: {metrics}")

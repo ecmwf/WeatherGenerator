@@ -1,54 +1,241 @@
+# (C) Copyright 2025 WeatherGenerator contributors.
+#
+# This software is licensed under the terms of the Apache Licence Version 2.0
+# which can be obtained at http://www.apache.org/licenses/LICENSE-2.0.
+#
+# In applying this licence, ECMWF does not waive the privileges and immunities
+# granted to it by virtue of its status as an intergovernmental organisation
+# nor does it submit to any jurisdiction.
+
+embed_unembed_mode: "block"
+embed_dropout_rate: 0.1
+
+ae_local_dim_embed: 512 #1024
+ae_local_num_blocks: 2
+ae_local_num_heads: 16
+ae_local_dropout_rate: 0.1
+ae_local_with_qk_lnorm: True
+
+ae_local_num_queries: 1
+ae_local_queries_per_cell: False
+ae_adapter_num_heads: 16
+ae_adapter_embed: 128
+ae_adapter_with_qk_lnorm: True
+ae_adapter_with_residual: True
+ae_adapter_dropout_rate: 0.1
+
+ae_global_dim_embed: 512 #1024 #2048
+ae_global_num_blocks: 2
+ae_global_num_heads: 32
+ae_global_dropout_rate: 0.1
+ae_global_with_qk_lnorm: True
+# TODO: switching to < 1 triggers triton-related issues.
+# See https://github.com/ecmwf/WeatherGenerator/issues/1050
+ae_global_att_dense_rate: 1.0
+ae_global_block_factor: 64
+ae_global_mlp_hidden_factor: 2
+ae_global_trailing_layer_norm: False
+
+ae_aggregation_num_blocks: 2
+ae_aggregation_num_heads: 32
+ae_aggregation_dropout_rate: 0.1
+ae_aggregation_with_qk_lnorm: True
+ae_aggregation_att_dense_rate: 1.0
+ae_aggregation_block_factor: 64
+ae_aggregation_mlp_hidden_factor: 2
+
+decoder_type: PerceiverIOCoordConditioning #  Main options PerceiverIOCoordConditioning or Linear
+pred_adapter_kv: False
+pred_self_attention: True
+pred_dyadic_dims: False
+pred_mlp_adaln: True
+num_class_tokens: 1
+num_register_tokens: 7
+
+# number of steps offset applied to first target window; if set to zero and forecast_steps=0 then
+# one is training an auto-encoder
+fe_num_blocks: 2
+fe_num_heads: 16
+fe_dropout_rate: 0.1
+fe_with_qk_lnorm: True
+fe_layer_norm_after_blocks: []  # Index starts at 0. Thus, [3] adds a LayerNorm after the fourth layer
+fe_impute_latent_noise_std: 0.0  # 1e-4
+# currently fixed to 1.0 (due to limitations with flex_attention and triton)
+forecast_att_dense_rate: 1.0
+
+healpix_level: 4
+
+# Use 2D RoPE instead of traditional global positional encoding
+rope_2D: False
+
+with_mixed_precision: True
+with_flash_attention: True
+compile_model: False
+compile_decoder: False
+with_fsdp: False  # EMATeacher does not support FSDP
+ddp_find_unused_parameters: False
+attention_dtype: bf16
+mixed_precision_dtype: bf16
+mlp_norm_eps: 1e-5
+norm_eps: 1e-4
+
+latent_noise_kl_weight: 0.0 # 1e-5
+latent_noise_gamma: 2.0
+latent_noise_saturate_encodings: 5
+latent_noise_use_additive_noise: False
+latent_noise_deterministic_latents: True
+
+freeze_modules: ""
+load_chkpt: {}
+
+norm_type: "LayerNorm"
+qk_norm_type: null  # if null, defaults to norm_type
+
+# type of zarr_store
+zarr_store: "zip" # "zarr" for LocalStore, "zip" for ZipStore
+
+
+
+################
+
 streams_directory: "./integration_tests/streams/"
-run_path: "./results"
 model_path: "./models"
-loss_fcts: [["mse", 1.0]]
-loss_fcts_val: [["mse", 1.0]]
-num_mini_epochs: 1
-samples_per_mini_epoch: 100
-samples_per_validation: 5
-lr_steps: 4
-lr_steps_warmup: 2
-lr_steps_cooldown: 2
-loader_num_workers: 8
+results_path: "./results"
 
-sslpred_num_blocks: 12
-sslpred_num_heads: 12
-sslpred_dropout_rate: 0.1
-sslpred_with_qk_lnorm: True 
-sslpred_intermediate_dim: 384
+general:
 
-train_log:
-  log_interval: 1
-### Example validation and training config for student-teacher with JEPA
-validation_config:
-  losses:
-    # null
-    LossPhysical: {'weight': 0.0}
-    LossLatentSSLStudentTeacher: { 
-      "weight": 1.0,
-      "JEPA": {'weight': 5, "loss_extra_args": {}, "out_dim": 2048} }
-### Student-teacher configuration (only used when training_mode == "student_teacher")
+  # mutable parameters
+  istep: 0
+  rank: ???
+  world_size: ???
+
+  multiprocessing_method: "fork"
+
+  desc: ""
+  run_id: ???
+  run_history: []
+
+train_logging:
+  terminal: 10
+  metrics: 1
+  checkpoint: 250
+  log_grad_norms: False
+
+# parameters for data loading
+data_loading :
+
+  num_workers: 2
+  rng_seed: ???
+  repeat_data_in_mini_epoch : False
+  memory_pinning: True
+
+# config for training
 training_config:
-  # null
-  # when this is "masking", we are basically only using the model_input subconfig
-  training_mode: "student_teacher"  # "masking", "student_teacher", "forecast"
-  target_and_aux_calc: "EMATeacher"
-  losses :  
-    LossPhysical: {weight: 0.0}
-    LossLatentSSLStudentTeacher: { 
-      "weight": 1.0,
-      "JEPA": {'weight': 5, "loss_extra_args": {}, "out_dim": 2048} }
-  model_input:
-    - masking_strategy: "random" # "random", "healpix". Masking strategy to use for model input for masking, and local (student) views when doing student-teacher
-      num_samples: 1  # if student-teacher, the number of local (student) views to generate
-      masking_strategy_config : { diffusion_rn : False, rate : 0.4 }
-      # relationship: "independent" #, "subset", "disjoint". Relationship of student views to teacher view.
-      relationship: "subset"  # "independent", "subset", "disjoint". Relationship of student views to teacher view.
-      loss : jepa
-      rate_sampling: False  # randomly sample the rate per batch
 
-  target_input:
-    - masking_strategy: "healpix"  # Strategy for teacher (global) view: "random", "healpix"
-      masking_strategy_config : { diffusion_rn : False, rate : 0.4, hl_mask: 0 }
-      num_samples: 1 # number of teacher views to generate
-      rate_sampling: False  # randomly sample the rate per batch
+  training_mode: ["student_teacher"]
+
+  num_mini_epochs: 1
+  samples_per_mini_epoch: 100
+  shuffle: True
+
+  start_date: 2014-01-01T00:00
+  end_date: 2020-12-31T00:00
+
+  time_window_step: 06:00:00
+  time_window_len: 06:00:00
+
+  window_offset_prediction : 0
+
+  learning_rate_scheduling :
+    lr_start: 1e-6
+    lr_max: 0.00005
+    lr_final_decay: 1e-6
+    lr_final: 0.0
+    num_steps_warmup: 2
+    num_steps_cooldown: 2
+    policy_warmup: "cosine"
+    policy_decay: "constant"
+    policy_cooldown: "linear"
+    parallel_scaling_policy: "sqrt"
+
+  optimizer:
+    grad_clip: 1.0
+    weight_decay: 0.1
+    log_grad_norms: False
+    adamw :
+      # parameters are scaled by number of DDP workers
+      beta1 : 0.975
+      beta2 : 0.9875
+      eps : 2e-08
+
+  losses : {
+    "student-teacher": {
+        enabled: True,
+        type: LossLatentSSLStudentTeacher,
+        weight: 1.0,
+        loss_fcts : {
+          # out_dim must equal ae_global_dim_embed: the EMA teacher uses an identity head
+          "JEPA": {
+            'weight': 5, "loss_extra_args": {}, "out_dim": 512, "head": transformer,
+            "num_blocks": 12, "num_heads": 12, "with_qk_lnorm": True, "intermediate_dim": 384,
+            "dropout_rate": 0.1,
+            target_source_correspondence: {0 : {0 : "subset"} },
+          },
+        },
+        target_and_aux_calc: { "EMATeacher" :
+          { ema_ramp_up_ratio : 0.09,
+            ema_halflife_in_thousands: 1e-3,
+            model_param_overrides : {
+              training_config: { losses: { student-teacher:{ loss_fcts :{JEPA: {head: identity} }}}}
+            },
+          }
+        }
+    }
+  }
+
+  # local (student) view
+  model_input: {
+    "student" : {
+      masking_strategy: "random",
+      num_samples: 1,
+      num_steps_input: 1,
+      masking_strategy_config : { diffusion_rn : False, rate : 0.4, rate_sampling: False },
+    },
+  }
+
+  # global (teacher) view
+  target_input: {
+    "teacher" : {
+      masking_strategy: "healpix",
+      num_samples: 1,
+      masking_strategy_config : { rate : 0.4, hl_mask: 0, rate_sampling: False },
+    },
+  }
+
+  forecast :
+    time_step: 00:00:00
+    num_steps: 0
+    policy: null
+
+
+# validation config; full validation config is merge of training and validation config
+validation_config:
+
+  samples_per_mini_epoch: 5
+  shuffle: False
+
+  start_date: 2021-10-10T00:00
+  end_date: 2022-10-11T00:00
+
+  validate_with_ema:
+    enabled : False
+    ema_ramp_up_ratio: 0.09
+    ema_halflife_in_thousands: 1e-3
+
+  output : {
+    num_samples: 0,
+    normalized_samples: False,
+    streams: null,
+  }
+
+  validate_before_training: False
