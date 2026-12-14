@@ -493,8 +493,9 @@ class Trainer(TrainerBase):
                 logger.info(
                     f"Mini_epoch {mini_epoch} of {self.training_cfg.num_mini_epochs}: save_model."
                 )
-            self.save_model(-1)
             is_last_mini_epoch = mini_epoch == self.training_cfg.num_mini_epochs - 1
+            if is_last_mini_epoch:
+                self.save_model(-1)
             if is_last_mini_epoch or (mini_epoch + 1) % keep_checkpoint_every_n_mini_epochs == 0:
                 self.save_model(mini_epoch)
 
