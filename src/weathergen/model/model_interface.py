@@ -19,7 +19,7 @@ from torch.distributed.fsdp import (
 )
 from torch.distributed.tensor import distribute_tensor
 
-from weathergen.common.config import Config, get_path_model, merge_configs
+from weathergen.common.config import Config, checkpoint_name, get_path_model, merge_configs
 from weathergen.model.attention import (
     MultiCrossAttentionHeadVarlen,
     MultiCrossAttentionHeadVarlenSlicedQ,
@@ -186,9 +186,7 @@ def load_model(cf, model, device, run_id: str, mini_epoch=-1):
     """
 
     path_run = get_path_model(cf, run_id=run_id)
-    mini_epoch_id = (
-        f"chkpt{mini_epoch:05d}" if mini_epoch != -1 and mini_epoch is not None else "latest"
-    )
+    mini_epoch_id = checkpoint_name(-1 if mini_epoch is None else mini_epoch)
     filename = f"{run_id}_{mini_epoch_id}.chkpt"
 
     params = torch.load(

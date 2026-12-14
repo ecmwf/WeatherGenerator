@@ -13,6 +13,7 @@ import copy
 import logging
 import time
 from math import sqrt
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -830,7 +831,7 @@ class Trainer(TrainerBase):
                 [
                     self.cf.general.run_id,
                     "_",
-                    "latest" if mini_epoch == -1 else f"chkpt{mini_epoch:05d}",
+                    config.checkpoint_name(mini_epoch),
                     ("_" + name) if name is not None else "",
                 ]
             )
@@ -839,6 +840,8 @@ class Trainer(TrainerBase):
             file_tmp = base_path / (filename + "_tmp.chkpt")
             # save temp file (slow)
             torch.save(model_state_dict, file_tmp)
+            if mini_epoch == -1:
+                self._shift_rolling_checkpoints(base_path)
             # move file (which is changing the link in the file system and very fast)
             file_tmp.replace(file_out)
             if is_root():
@@ -846,6 +849,28 @@ class Trainer(TrainerBase):
 
             # save config
             config.save(self.cf, mini_epoch)
+
+    def _shift_rolling_checkpoints(self, base_path: Path):
+        """
+        Move each rolling checkpoint and its config one place back before `_latest` is replaced.
+
+        `_latest` becomes `_latest_1`, `_latest_1` becomes `_latest_2`, and so on, so that
+        train_logging.keep_latest_n_checkpoints of them remain and the oldest is overwritten.
+        `--mini-epoch -2` loads `_latest_1`, `-3` loads `_latest_2`.
+        """
+        run_id = self.cf.general.run_id
+        keep_latest_n_checkpoints = self.train_logging.get("keep_latest_n_checkpoints", 1)
+
+        def files(mini_epoch: int) -> tuple[Path, Path]:
+            return (
+                base_path / f"{run_id}_{config.checkpoint_name(mini_epoch)}.chkpt",
+                base_path / config.model_config_file_name(run_id, mini_epoch),
+            )
+
+        for older in range(-keep_latest_n_checkpoints, -1):
+            for newer_file, older_file in zip(files(older + 1), files(older), strict=True):
+                if newer_file.exists():
+                    newer_file.replace(older_file)
 
     def _log(self, stage: Stage):
         """

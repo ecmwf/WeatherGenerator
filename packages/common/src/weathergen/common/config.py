@@ -201,7 +201,7 @@ def save(config: Config, mini_epoch: int | None):
     dirname = get_path_model(config)
     dirname.mkdir(exist_ok=True, parents=True)
 
-    fname = _get_model_config_file_write_name(get_run_id_from_config(config), mini_epoch)
+    fname = model_config_file_name(get_run_id_from_config(config), mini_epoch)
 
     json_str = json.dumps(OmegaConf.to_container(_strip_interpolation(config)))
     with (dirname / fname).open("w") as f:
@@ -239,8 +239,8 @@ def load_run_config(
         else:
             path = Path(model_path) / run_id
 
-        config_path_with_epoch = path / _get_model_config_file_read_name(run_id, mini_epoch)
-        config_path_without_epoch = path / _get_model_config_file_read_name(run_id, None)
+        config_path_with_epoch = path / model_config_file_name(run_id, mini_epoch)
+        config_path_without_epoch = path / model_config_file_name(run_id, None)
 
         if config_path_with_epoch.exists():
             fname = config_path_with_epoch
@@ -267,27 +267,23 @@ def load_run_config(
     return _apply_fixes(config)
 
 
-def _get_model_config_file_write_name(run_id: str, mini_epoch: int | None):
-    """Generate the filename for writing a model config file."""
-    if mini_epoch is None:
-        mini_epoch_str = ""
-    elif mini_epoch == -1:
-        mini_epoch_str = "_latest"
-    else:
-        mini_epoch_str = f"_chkpt{mini_epoch:05d}"
+def checkpoint_name(mini_epoch: int) -> str:
+    """
+    Name of a checkpoint in its file names, from the mini_epoch argument used to load it.
 
-    return f"model_{run_id}{mini_epoch_str}.json"
+    mini_epoch >= 0 is the kept checkpoint `chkpt<mini_epoch>`, -1 the rolling checkpoint
+    `latest`, and -2, -3, ... the older rolling checkpoints `latest_1`, `latest_2`, ...
+    """
+    if mini_epoch >= 0:
+        return f"chkpt{mini_epoch:05d}"
+    if mini_epoch == -1:
+        return "latest"
+    return f"latest_{-mini_epoch - 1}"
 
 
-def _get_model_config_file_read_name(run_id: str, mini_epoch: int | None):
-    """Generate the filename for reading a model config file."""
-    if mini_epoch is None:
-        mini_epoch_str = ""
-    elif mini_epoch == -1:
-        mini_epoch_str = "_latest"
-    else:
-        mini_epoch_str = f"_chkpt{mini_epoch:05d}"
-
+def model_config_file_name(run_id: str, mini_epoch: int | None) -> str:
+    """File name of the config saved with a checkpoint, or with the run if mini_epoch is None."""
+    mini_epoch_str = "" if mini_epoch is None else f"_{checkpoint_name(mini_epoch)}"
     return f"model_{run_id}{mini_epoch_str}.json"
 
 
