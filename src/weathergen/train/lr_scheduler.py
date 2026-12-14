@@ -18,6 +18,52 @@ from weathergen.utils.distributed import is_root
 
 logger = logging.getLogger(__name__)
 
+WARMUP_POLICIES = ("linear", "cosine")
+DECAY_POLICIES = ("linear", "exponential", "cosine", "sqrt", "constant")
+COOLDOWN_POLICIES = ("linear",)
+PARALLEL_SCALING_POLICIES = ("const", "sqrt", "linear")
+
+
+def schedule_problems(lr_cfg, lr_steps: int, lr_steps_origin: str = "") -> list[str]:
+    """
+    List why LearningRateScheduler cannot run lr_cfg for lr_steps optimizer steps.
+
+    The scheduler raises if this list is not empty. The trainer's up-front config checks call it
+    with an estimate of lr_steps, so that a schedule that does not fit fails before data loading
+    and model construction. lr_steps_origin, if given, is appended to the message about the step
+    budget to explain where lr_steps comes from. An empty list means the schedule can run.
+    """
+    problems = []
+    n_warmup = lr_cfg.num_steps_warmup
+    n_cooldown = lr_cfg.num_steps_cooldown
+    if n_warmup < 0 or n_cooldown < 0:
+        problems.append(
+            f"num_steps_warmup ({n_warmup}) and num_steps_cooldown ({n_cooldown})"
+            " must not be negative."
+        )
+    if n_warmup + n_cooldown > lr_steps:
+        problems.append(
+            f"num_steps_warmup ({n_warmup}) + num_steps_cooldown ({n_cooldown}) is more than"
+            f" the {lr_steps} optimizer steps of the run{lr_steps_origin}. Lower them or train"
+            " for more steps."
+        )
+    if n_warmup > 0 and lr_cfg.policy_warmup not in WARMUP_POLICIES:
+        problems.append(f"policy_warmup must be one of {WARMUP_POLICIES}.")
+    if lr_cfg.policy_decay not in DECAY_POLICIES:
+        problems.append(f"policy_decay must be one of {DECAY_POLICIES}.")
+    if lr_cfg.policy_decay == "cosine" and lr_cfg.policy_warmup != "cosine":
+        problems.append("policy_decay 'cosine' requires policy_warmup 'cosine'.")
+    if n_cooldown > 0 and lr_cfg.policy_cooldown not in COOLDOWN_POLICIES:
+        problems.append(f"policy_cooldown must be one of {COOLDOWN_POLICIES}.")
+    if lr_cfg.parallel_scaling_policy not in PARALLEL_SCALING_POLICIES:
+        problems.append(f"parallel_scaling_policy must be one of {PARALLEL_SCALING_POLICIES}.")
+    if lr_cfg.lr_final_decay < lr_cfg.lr_final:
+        problems.append(
+            f"lr_final_decay ({lr_cfg.lr_final_decay}) must not be smaller than"
+            f" lr_final ({lr_cfg.lr_final})."
+        )
+    return problems
+
 
 class LearningRateScheduler:
     def __init__(
@@ -38,25 +84,22 @@ class LearningRateScheduler:
         # TODO: implement cool down mode that continues a run but performs just cooldown
         # from current learning rate, see https://arxiv.org/abs/2106.04560
 
+        problems = schedule_problems(lr_cfg, lr_steps)
+        if problems:
+            raise ValueError("Invalid learning rate schedule: " + " ".join(problems))
+
         self.optimizer = optimizer
         self.batch_size = batch_size
         self.world_size = world_size
 
-        # check validity of parameters and adjust if necessary
         self.lr_steps = lr_steps
         self.n_steps_warmup = lr_cfg.num_steps_warmup
         self.n_steps_cooldown = lr_cfg.num_steps_cooldown
 
         self.n_steps_decay = lr_steps - self.n_steps_warmup - self.n_steps_cooldown
-        assert self.n_steps_decay >= 0, (
-            "Number of decay steps must be non-negative."
-            + "Adjust lr_steps, num_steps_warmup, or num_steps_cooldown accordingly."
-        )
 
         if is_root():
             logger.debug(f"steps_decay={self.n_steps_decay} lr_steps={lr_steps}")
-
-        assert lr_cfg.lr_final_decay >= lr_cfg.lr_final
 
         if lr_cfg.parallel_scaling_policy == "const":
             kappa = 1
@@ -147,9 +190,6 @@ class LearningRateScheduler:
                 else 0.0,
                 total_iters=self.n_steps_cooldown,
             )
-        else:
-            if self.n_steps_cooldown > 0:
-                assert "Unsupported cooldown policy for learning rate scheduler"
 
         # final setup
 
