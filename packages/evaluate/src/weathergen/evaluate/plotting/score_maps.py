@@ -138,17 +138,19 @@ def plot_score_maps(
                 }
             )
 
+    # one task per map: every worker busy whatever the number of steps (a chunk's window)
+    plot_tasks = [t for fstep_task in fstep_tasks for t in _score_map_tasks(**fstep_task)]
     _logger.info(
-        f"RUN {run_id} - {stream}: Plotting {len(fstep_tasks)} score-map tasks "
+        f"RUN {run_id} - {stream}: Plotting {len(plot_tasks)} score maps "
         f"({len(regions)} region(s) × {len(fsteps)} fstep(s)) "
         f"with up to {n_plot_workers} worker(s)."
     )
 
-    calls = [delayed(_plot_score_maps_per_stream)(**t) for t in fstep_tasks]
+    calls = [delayed(_plot_score_map)(**t) for t in plot_tasks]
     dispatch_parallel(calls, n_workers=n_plot_workers, backend="loky", desc=f"Score maps {stream}")
 
 
-def _plot_score_maps_per_stream(
+def _score_map_tasks(
     plotter_cfg: dict,
     score_ranges_dict: dict,
     output_basedir: str,
@@ -159,7 +161,8 @@ def _plot_score_maps_per_stream(
     fstep: int,
     run_id: str = "",
 ) -> None:
-    """Plot 2D score maps for all metrics/channels for one (region, fstep).
+    """The ``_plot_score_map`` calls of one (region, fstep): one per metric, channel and
+    ensemble member, as a list of keyword arguments.
 
     ``spatial_scores[metric]`` are ``DataArray(ipoint, channel[, ens])`` with ``lat``/``lon``
     coordinates on ``ipoint``.
@@ -169,7 +172,7 @@ def _plot_score_maps_per_stream(
         (metric, result) for metric, result in spatial_scores.items() if "ipoint" in result.dims
     ]
     if not valid:
-        return
+        return []
 
     ens_metrics = {metric for metric, result in valid if "ens" in result.dims}
 
@@ -217,8 +220,7 @@ def _plot_score_maps_per_stream(
                     }
                 )
 
-    for t in plot_tasks:
-        _plot_score_map(**t)
+    return plot_tasks
 
 
 def _plot_score_map(

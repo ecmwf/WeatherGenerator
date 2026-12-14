@@ -30,7 +30,7 @@ import xarray as xr
 from joblib import delayed
 
 from weathergen.evaluate.io.data.io_orchestration import dispatch_parallel, get_num_workers
-from weathergen.evaluate.io.io_reader import Reader, ReaderOutput
+from weathergen.evaluate.io.io_reader import DataAvailability, Reader, ReaderOutput
 from weathergen.evaluate.scores.score import VerifiedData, get_score
 from weathergen.evaluate.utils.array_utils import scalar_coord_to_dim
 from weathergen.evaluate.utils.clim_utils import get_climatology, needs_climatology
@@ -198,6 +198,8 @@ def calc_scores_per_stream(
     climatology: dict | None = None,
     *,
     compute_spatial: bool = False,
+    available_data: DataAvailability | None = None,
+    score_fsteps: list[int] | None = None,
 ) -> dict[str, dict[str, MetricResult]]:
     """Calculate scores for a given run and stream using the specified metrics.
 
@@ -220,6 +222,13 @@ def calc_scores_per_stream(
     compute_spatial : bool
         Also compute the sample-aggregated score per point (``MetricResult.spatial``),
         used for score maps.  Gridded streams only.
+    available_data : DataAvailability | None
+        ``reader.check_availability(stream, mode="evaluation")`` when the caller has it
+        (a chunk's window, ``_process_stream``); asked of the reader otherwise.
+    score_fsteps : list[int] | None
+        The forecast steps (sub-step labels) to score; all the loaded ones when None.  A
+        scoring chunk loads the step after its window for ``froct`` / ``troct`` (the next
+        step of its last one) without scoring it.
 
     Returns
     -------
@@ -228,7 +237,8 @@ def calc_scores_per_stream(
     """
     results: dict[str, dict[str, MetricResult]] = {}
 
-    available_data = reader.check_availability(stream, mode="evaluation")
+    if available_data is None:
+        available_data = reader.check_availability(stream, mode="evaluation")
     if not available_data.score_availability:
         _logger.warning(f"RUN {reader.run_id} - {stream}: Skipping scoring.")
         return {}
@@ -251,6 +261,8 @@ def calc_scores_per_stream(
     da_preds = output_data.prediction
     da_tars = output_data.target
     fsteps = sorted(list(da_preds.keys()))
+    if score_fsteps is not None:
+        fsteps = [f for f in fsteps if f in score_fsteps]
 
     if climatology is None and needs_climatology(metrics_dict):
         climatology = get_climatology(reader, da_tars, stream)
@@ -387,7 +399,7 @@ def compute_scores_for_region(
         tars_fs = da_tars[fstep]
         preds_fs = da_preds[fstep]
         if is_gridded_data:
-            preds_next, tars_next = get_next_fstep_data(fstep, da_preds, da_tars, fsteps)
+            preds_next, tars_next = get_next_fstep_data(fstep, da_preds, da_tars, sorted(da_preds))
         else:
             preds_next, tars_next = None, None
         climatology = aligned_clim_data[fstep] if aligned_clim_data else None

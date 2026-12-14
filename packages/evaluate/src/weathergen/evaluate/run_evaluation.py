@@ -173,16 +173,18 @@ def get_reader(
     """The reader of *run*.
 
     *readers* are the zarr readers built so far in this process, by run id (``run_chunked``
-    keeps one dict for all its chunk tasks, an MPI worker one for the tasks it is sent): a
-    reader of the same run already there is the template of the new one, which then reads
-    nothing from the rank files (``WeatherGenZarrReader``), and the first reader of a run
-    is kept for the next ones.  *run* may be a chunk's copy of the run config.
+    keeps one dict for all its chunk tasks, an MPI worker one for the tasks it is sent): the
+    reader of a run is built once and returned to every later call for the run, so what it
+    reads from the rank files (metadata, the rank-sample index, coordinates) is read once.
+    The chunk tasks of a run share it: a chunk is a window given to ``_process_stream``,
+    not a change of the run config.
     """
+    if readers is not None and run_id in readers:
+        return readers[run_id]
     if reader_type in ("zarr", "anemoi-target"):
-        template = None if readers is None else readers.get(run_id)
-        reader = WeatherGenZarrReader(run, run_id, private_paths, template=template)
+        reader = WeatherGenZarrReader(run, run_id, private_paths)
         if readers is not None:
-            readers.setdefault(run_id, reader)
+            readers[run_id] = reader
     elif reader_type == "csv":
         reader = CsvReader(run, run_id, private_paths)
     elif reader_type == "json":
@@ -207,7 +209,7 @@ def _process_stream(
     regions: list[str],
     metrics: dict[str, object],
     plot_score_options: dict[str, object],
-    chunk: bool = False,
+    chunk: dict | None = None,
     collect_colour_ranges: bool = False,
     readers: dict | None = None,
 ) -> tuple[str, str, dict[str, dict[str, MetricResult]], dict[int, dict], dict[str, xr.Dataset]]:
@@ -243,16 +245,19 @@ def _process_stream(
         Dictionary containing all common score calculation options.
     chunk:
         The call is one chunk of samples × forecast steps of the (run, stream)
-        (``distributed.chunking``): the ``metrics`` given are computed for all ``regions``
-        without consulting the JSON score files, nothing is written to them, and the score
-        maps and videos are left to the end of the whole (run, stream).
+        (``distributed.chunking``): ``{"mode": "evaluation" | "plotting", "sample": [...],
+        "forecast_step": [...]}``, the window that replaces the config's for the ``mode``
+        block (``Reader.check_availability``); the other block is not processed.  A scoring
+        chunk computes the ``metrics`` given for all ``regions`` without consulting the JSON
+        score files and writes nothing to them; the score maps and videos are left to the
+        end of the whole (run, stream).
     collect_colour_ranges:
         Return the colour ranges of the data loaded for scoring, for the ones the config
         does not fix: set by ``_run_stream_in_chunks`` on the scoring chunks of a stream
-        that is also plotted (the chunk's own run config no longer has the plotting block).
+        that is also plotted (a scoring chunk draws nothing).
     readers:
         The readers of this process by run id (``get_reader``): set by whoever runs the
-        chunk tasks, so that the tasks of a run share one reader's metadata.
+        chunk tasks, so that the tasks of a run share one reader.
     """
     type_ = run.get("type", "zarr")
     reader = get_reader(type_, run, run_id, private_paths, regions, metrics, readers)
@@ -262,10 +267,12 @@ def _process_stream(
         _logger.info(f"Stream {stream} not found for run {run_id}. Skipping.")
         return run_id, stream, {}, {}, {}
 
-    # Data plots, score maps and init-hour scores need the data: readers that load it only
+    # Data plots, score maps and init-hour scores need the data: readers that load it only;
+    # a chunk is of one mode only
     reads_data = type_ in ("zarr", "anemoi-target")
-    needs_plotting = stream_dict.get("plotting") and reads_data
-    needs_scoring = stream_dict.get("evaluation", False)
+    mode = None if chunk is None else chunk["mode"]
+    needs_plotting = stream_dict.get("plotting") and reads_data and mode in (None, "plotting")
+    needs_scoring = stream_dict.get("evaluation", False) and mode in (None, "evaluation")
 
     do_score_maps = plot_score_options.get("plot_score_maps", False) and reads_data
     plot_score_init_hour = plot_score_options.get("plot_score_init_hour", False) and reads_data
@@ -274,7 +281,7 @@ def _process_stream(
     results: dict[str, dict[str, MetricResult]] = {}
     metrics_to_compute: dict = {}
     recomputable_metrics: dict = {}
-    if needs_scoring and chunk:
+    if needs_scoring and chunk is not None:
         metrics_to_compute = {r: metrics for r in regions}
     elif needs_scoring:
         results, metrics_to_compute, recomputable_metrics = cached_scores_and_metrics_to_compute(
@@ -283,8 +290,9 @@ def _process_stream(
 
     # --- Load data only when necessary ---
     output_data = None
+    available_data = None
     if metrics_to_compute and reads_data:
-        available_data = reader.check_availability(stream, mode="evaluation")
+        available_data = reader.check_availability(stream, mode="evaluation", window=chunk)
         if available_data.score_availability:
             output_data = reader.get_data(
                 stream,
@@ -316,7 +324,13 @@ def _process_stream(
     # Field plots: pass pre-loaded data if available, otherwise plot_data loads its own subset
     statistics = {}
     if needs_plotting:
-        statistics = plot_stream_data(reader, stream, global_plotting_opts, output_data=output_data)
+        statistics = plot_stream_data(
+            reader,
+            stream,
+            global_plotting_opts,
+            output_data=output_data,
+            available_data=reader.check_availability(stream, mode="plotting", window=chunk),
+        )
 
     # Scoring per stream
     computed: dict[str, dict[str, MetricResult]] = {}
@@ -327,6 +341,13 @@ def _process_stream(
             if output_data is not None and needs_climatology(metrics_to_compute)
             else None
         )
+        # A scoring chunk scores the steps it answers for; the step beyond them is loaded
+        # only as the next step of froct / troct.
+        score_fsteps = (
+            None
+            if chunk is None or "responsible" not in chunk
+            else reader.substep_labels(stream, chunk["responsible"])
+        )
         # Per-sample scores plus, for the score maps, the sample-aggregated scores.
         computed = calc_scores_per_stream(
             reader,
@@ -336,16 +357,18 @@ def _process_stream(
             output_data=output_data,
             climatology=climatology,
             compute_spatial=do_score_maps,
+            available_data=available_data,
+            score_fsteps=score_fsteps,
         )
         if plot_score_init_hour and output_data is not None:
             compute_scores_by_init_hour(
-                reader, stream, computed, output_data, metrics_to_compute, climatology
+                reader, stream, computed, output_data, metrics_to_compute, climatology, score_fsteps
             )
         write_missing_scores(reader, stream, computed, recomputable_metrics)
 
     # Score maps and videos need the whole (run, stream): a serial call is the whole, so it
     # draws them here; a chunk is not, so _run_stream_in_chunks draws them after all chunks.
-    if not chunk:
+    if chunk is None:
         if do_score_maps and computed:
             plot_score_maps(reader, stream, computed, global_plotting_options=global_plotting_opts)
         if reads_data:
@@ -510,9 +533,8 @@ def _run_stream_in_chunks(
     whoever runs it.  The tasks of a batch are independent of each other and *run_tasks*
     runs them and returns their return values in order: in this process by default, on the
     workers of an MPI run (``distributed.runner``).  *readers* are the readers of this
-    process by run id (``get_reader``): the reader built here is the template of the ones
-    the tasks build when they run in this process; on the MPI master, whose tasks run
-    elsewhere, there are none.
+    process by run id (``get_reader``): the tasks that run in this process use the reader
+    built here; on the MPI master, whose tasks run elsewhere, there are none.
 
     Scoring chunk tasks first (their results merged, the missing scores written), then the
     plotting chunk tasks with the colour ranges of the whole (run, stream) (their data
@@ -742,17 +764,13 @@ def _chunk_description(
     *responsible* are the forecast steps a scoring chunk answers for; the steps it is scored
     on beyond them are the overlap that ``froct`` / ``troct`` need.
     """
-    stream_cfg = task["run"].streams[task["stream"]]
-    kind, window = (
-        ("scoring", stream_cfg.evaluation)
-        if "evaluation" in stream_cfg
-        else ("plotting", stream_cfg.plotting)
-    )
-    fsteps = list(window.forecast_step)
+    window = task["chunk"]
+    kind = "scoring" if window["mode"] == "evaluation" else "plotting"
+    fsteps = list(window["forecast_step"])
     extra = [f for f in fsteps if responsible is not None and f not in responsible]
     return (
         f"RUN {task['run_id']} - {task['stream']}: {kind} chunk {index + 1}/{count}: "
-        f"samples {list(window.sample)}, forecast steps {[f for f in fsteps if f not in extra]}"
+        f"samples {list(window['sample'])}, forecast steps {[f for f in fsteps if f not in extra]}"
         + (f" (+ step {extra[0]} for froct/troct)" if extra else "")
     )
 

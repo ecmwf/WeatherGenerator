@@ -9,10 +9,12 @@
 
 """Cutting one (run, stream) into chunks of samples × forecast steps.
 
-A chunk task is one ``_process_stream(**task, chunk=True)`` call on a copy of the run config
-whose stream windows are one chunk; ``_process_stream`` itself knows nothing about chunking.
-Scoring chunk tasks cover the stream's ``evaluation`` windows, plotting chunk tasks its
-``plotting`` windows.  The config block::
+A chunk task is one ``_process_stream(**task, chunk=window)`` call with ``window`` one chunk
+of the stream: ``{"mode": "evaluation" | "plotting", "sample": [...], "forecast_step": [...]}``,
+which replaces the ``sample`` / ``forecast_step`` of the config's ``mode`` block
+(``Reader.check_availability``); the run config itself is not touched, so every task of a
+run can use the same reader.  Scoring chunk tasks cover the stream's ``evaluation`` windows,
+plotting chunk tasks its ``plotting`` windows.  The config block::
 
     distributed:
       enabled: false        # auto | true | false
@@ -66,28 +68,6 @@ def windows(values: list, size: int | None) -> list[list]:
     return [values[i : i + size] for i in range(0, len(values), size)]
 
 
-def chunked_run_config(
-    run: dict,
-    stream: str,
-    mode: str,
-    samples: list[int],
-    fsteps: list[int],
-) -> oc.DictConfig:
-    """A copy of the run config in which *stream* covers one chunk, for one *mode*.
-
-    The stream's *mode* block (``evaluation`` or ``plotting``) gets ``sample`` /
-    ``forecast_step`` set to the chunk's lists and the other block is removed, so a
-    ``_process_stream`` call on the copy scores, or plots, exactly this chunk.  *run* is
-    not modified.
-    """
-    cfg = oc.OmegaConf.create(oc.OmegaConf.to_container(run, resolve=True))
-    stream_cfg = cfg.streams[stream]
-    stream_cfg.pop("plotting" if mode == "evaluation" else "evaluation", None)
-    stream_cfg[mode]["sample"] = list(samples)
-    stream_cfg[mode]["forecast_step"] = list(fsteps)
-    return cfg
-
-
 def build_scoring_chunk_tasks(
     task: dict,
     samples: list[int],
@@ -114,10 +94,11 @@ def build_scoring_chunk_tasks(
     -------
     tuple[list[dict], list[list[int]]]
         The tasks, forecast-step-major so that consecutive tasks read the same files, and
-        per task the forecast steps it is responsible for.  With ``froct`` / ``troct`` a task
-        is scored with the first step of the next window too; ``merge_results`` drops it.
-        That step is loaded and scored by two tasks: with windows of one forecast step every
-        step but the first is loaded twice, so these metrics want windows of several steps.
+        per task the forecast steps it is responsible for (also the chunk's
+        ``responsible``).  With ``froct`` / ``troct`` a task loads the first step of the
+        next window too, as the next step of its last one, without scoring it: with windows
+        of one forecast step every step but the first is loaded twice, so these metrics
+        want windows of several steps.
     """
     metrics = {m: p for by_metric in metrics_to_compute.values() for m, p in by_metric.items()}
     next_step = any(m in ("froct", "troct") for m in metrics)
@@ -131,12 +112,14 @@ def build_scoring_chunk_tasks(
             tasks.append(
                 task
                 | {
-                    "run": chunked_run_config(
-                        task["run"], task["stream"], "evaluation", sample_window, scored
-                    ),
                     "regions": list(metrics_to_compute),
                     "metrics": metrics,
-                    "chunk": True,
+                    "chunk": {
+                        "mode": "evaluation",
+                        "sample": list(sample_window),
+                        "forecast_step": list(scored),
+                        "responsible": list(window),
+                    },
                 }
             )
             responsible.append(list(window))
@@ -197,9 +180,12 @@ def build_plotting_chunk_tasks(
     return [
         task
         | {
-            "run": chunked_run_config(task["run"], stream, "plotting", sample_window, fstep_window),
             "global_plotting_opts": global_plotting_opts,
-            "chunk": True,
+            "chunk": {
+                "mode": "plotting",
+                "sample": list(sample_window),
+                "forecast_step": list(fstep_window),
+            },
         }
         for fstep_window in fstep_windows
         for sample_window in sample_windows

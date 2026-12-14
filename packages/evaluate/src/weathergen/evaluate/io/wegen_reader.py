@@ -18,6 +18,7 @@ from pathlib import Path
 import numpy as np
 import omegaconf as oc
 import xarray as xr
+from joblib import delayed
 from numpy.typing import NDArray
 
 # Local application / package
@@ -30,9 +31,11 @@ from weathergen.common.io import zarrio_reader
 from weathergen.evaluate.io.data.dataarray_builders import EnsembleSelect
 from weathergen.evaluate.io.data.io_orchestration import (
     build_io_state,
+    dispatch_parallel,
     get_data_dirstore,
     get_data_zipstore,
     get_num_workers,
+    read_sample_calls,
 )
 from weathergen.evaluate.io.data.io_workers import _read_coords_and_meta
 from weathergen.evaluate.io.data.target_sources import AnemoiTargetSource
@@ -44,15 +47,7 @@ _logger.setLevel(logging.INFO)
 
 
 class WeatherGenReader(Reader):
-    def __init__(
-        self,
-        eval_cfg: dict,
-        run_id: str,
-        private_paths: dict | None = None,
-        template: "WeatherGenReader | None" = None,
-    ):
-        """*template*: a reader of the same run built earlier in this process; what it read
-        from the run (the inference config) is taken over instead of being read again."""
+    def __init__(self, eval_cfg: dict, run_id: str, private_paths: dict | None = None):
         super().__init__(eval_cfg, run_id, private_paths)
 
         # TODO: remove backwards compatibility to "epoch" in Feb. 2026
@@ -60,9 +55,7 @@ class WeatherGenReader(Reader):
         self.rank = eval_cfg.get("rank", "all")
 
         # Load model configuration and set (run-id specific) directories
-        self.inference_cfg = (
-            template.inference_cfg if template is not None else self.get_inference_config()
-        )
+        self.inference_cfg = self.get_inference_config()
 
         if not self.results_base_dir:
             self.results_base_dir = get_path_results(self.inference_cfg)
@@ -419,68 +412,46 @@ class WeatherGenJsonReader(WeatherGenReader):
 
 
 class WeatherGenZarrReader(WeatherGenReader):
-    def __init__(
-        self,
-        eval_cfg: dict,
-        run_id: str,
-        private_paths: dict | None = None,
-        template: "WeatherGenZarrReader | None" = None,
-    ):
+    def __init__(self, eval_cfg: dict, run_id: str, private_paths: dict | None = None):
         """Data reader class for WeatherGenerator model outputs stored in Zarr format.
 
         Supports multi-rank inference outputs where each rank file contains a disjoint
         subset of forecast initializations with overlapping local sample indices.
 
-        With a *template* (a reader of the same run built earlier in this process, e.g. for
-        another chunk: ``run_evaluation.get_reader``) nothing is read from the rank files:
-        the rank file list, the metadata, the rank file kept open for metadata queries and
-        the caches are shared with it (the same objects, so what one reader indexes the
-        others have).  Only ``eval_cfg`` is this reader's own: the chunk tasks of a run
-        differ in their stream windows and nothing else.
+        What is read from the rank files is read once and kept: the chunked run builds one
+        reader per run and process (``run_evaluation.get_reader``) and gives every chunk
+        task of the run the same one, a chunk being a window passed to the task.
         """
-        super().__init__(eval_cfg, run_id, private_paths, template)
+        super().__init__(eval_cfg, run_id, private_paths)
 
-        if template is not None:
-            self.zarr_ext = template.zarr_ext
-            self.rank_files: list[Path] = template.rank_files
-            self._meta_zio = template._meta_zio
-            self._validated_metadata: dict = template._validated_metadata
-            self._cached_ensemble: dict[str, list[str]] = template._cached_ensemble
-            self._cached_is_gridded: dict[str, bool] = template._cached_is_gridded
-            self._cached_substep_times: dict[str, set[str]] = template._cached_substep_times
-            self._rank_sample_map: dict[Path, tuple[list[int], int]] = template._rank_sample_map
-            self._cached_coords_meta: dict[tuple[Path, str], tuple] = template._cached_coords_meta
-            self._target_sources: dict[str, AnemoiTargetSource | None] = template._target_sources
-        else:
-            self.zarr_ext = self.inference_cfg.get("zarr_store", "zarr")
+        self.zarr_ext = self.inference_cfg.get("zarr_store", "zarr")
 
-            # Discover rank files: support rank="all", rank=[0,1,2], or rank=0 (int)
-            self.rank_files = self._discover_rank_files()
+        # Discover rank files: support rank="all", rank=[0,1,2], or rank=0 (int)
+        self.rank_files: list[Path] = self._discover_rank_files()
 
-            # One rank file stays open for the metadata queries (close() releases it)
-            self._meta_zio = self._open_any_rank_for_metadata()
+        # One rank file stays open for the metadata queries (close() releases it)
+        self._meta_zio = self._open_any_rank_for_metadata()
 
-            # Validate metadata consistency across all ranks (fail-fast)
-            self._validated_metadata = self._read_rank_metadata()
+        # Validate metadata consistency across all ranks (fail-fast)
+        self._validated_metadata: dict = self._read_rank_metadata()
 
-            # Metadata caches — populated lazily on first access; _rank_sample_map holds the
-            # rank files indexed so far, in file order (_get_rank_sample_map)
-            self._cached_ensemble = {}
-            self._cached_is_gridded = {}
-            self._cached_substep_times = {}
-            self._rank_sample_map = {}
-            self._cached_coords_meta = {}  # (rank file, stream) -> _read_coords_and_meta
+        # Metadata caches — populated lazily on first access; _rank_sample_map holds the
+        # rank files indexed so far, in file order (_get_rank_sample_map)
+        self._cached_ensemble: dict[str, list[str]] = {}
+        self._cached_is_gridded: dict[str, bool] = {}
+        self._cached_substep_times: dict[str, set[str]] = {}
+        self._rank_sample_map: dict[Path, tuple[list[int], int]] = {}
+        self._cached_coords_meta: dict[tuple[Path, str], tuple] = {}
 
-            # Per-stream anemoi target sources (``type: anemoi-target``), shared by all ranks.
-            self._target_sources = {}
+        # Per-stream anemoi target sources (``type: anemoi-target``), shared by all rank files.
+        self._target_sources: dict[str, AnemoiTargetSource | None] = {}
 
         # Raw I/O worker config (direct zarr access)
         self._max_workers: int | None = eval_cfg.get("max_workers")
         self._num_io_workers: int = get_num_workers(max_workers=self._max_workers)
 
     def close(self) -> None:
-        """Release the rank file kept open for metadata queries (shared with the readers
-        built from this one as template)."""
+        """Release the rank file kept open for metadata queries."""
         self._meta_zio.__exit__(None, None, None)
 
     def _get_target_source(self, stream: str) -> AnemoiTargetSource | None:
@@ -594,8 +565,7 @@ class WeatherGenZarrReader(WeatherGenReader):
         rank0: offset=0, rank1: offset=len(rank0_samples), etc.  Indexing a rank file opens
         it (a zip store parses its whole central directory), so the files are indexed in
         order, in batches on parallel threads, only until the offset passes *up_to_sample*
-        (the largest sample a caller needs); all of them for ``None``.  The map grows in
-        place and is shared with the readers of the same run (template).
+        (the largest sample a caller needs); all of them for ``None``.
         """
         indexed = len(self._rank_sample_map)
         offset = sum(len(local) for local, _ in self._rank_sample_map.values())
@@ -685,8 +655,9 @@ class WeatherGenZarrReader(WeatherGenReader):
     ) -> ReaderOutput:
         """Load prediction and target data via direct zarr array access.
 
-        When multiple rank files are present, loads from each rank sequentially
-        and concatenates along the sample dimension with re-indexed global samples.
+        When multiple rank files are present, their (sample, forecast step) items are read
+        in one pool and the ranks concatenated along the sample dimension with re-indexed
+        global samples.
 
         Parameters
         ----------
@@ -714,20 +685,15 @@ class WeatherGenZarrReader(WeatherGenReader):
 
         all_targets: dict[int, list[xr.DataArray]] = {}
         all_predictions: dict[int, list[xr.DataArray]] = {}
-        ranks_loaded = 0
-
+        loads = []  # per rank file to read: (rank file, its local samples, their global labels)
         for rank_file, (local_samples, global_offset) in rank_sample_map.items():
-            # Check if any of this rank's global samples are requested
             rank_globals = set(range(global_offset, global_offset + len(local_samples)))
             if not rank_globals & requested_globals:
                 continue
-
-            # Map requested global indices back to local indices for this rank
             rank_local_to_load = [
                 local_samples[g - global_offset] for g in sorted(rank_globals & requested_globals)
             ]
             rank_global_labels = sorted(rank_globals & requested_globals)
-
             _logger.info(
                 f"RUN {self.run_id} [rank {rank_file.stem.split('rank')[-1]}]: "
                 f"Loading {len(rank_local_to_load)} samples"
@@ -737,14 +703,28 @@ class WeatherGenZarrReader(WeatherGenReader):
                 f"local indices {rank_local_to_load}, "
                 f"global samples {sorted(rank_globals & requested_globals)}"
             )
+            loads.append((rank_file, rank_local_to_load, rank_global_labels))
 
-            # the coordinates and channel names of the rank file (those of its first item:
-            # the same for every forecast step of a gridded stream, and only used for one)
-            if (rank_file, stream) not in self._cached_coords_meta:
-                self._cached_coords_meta[(rank_file, stream)] = _read_coords_and_meta(
-                    str(rank_file), stream, resolved_fsteps[0], str(rank_file).endswith(".zip")
-                )
-            state = build_io_state(
+        # coordinates and channel names of the rank files not read yet, in parallel (each
+        # read parses the zip's central directory), then kept for the next get_data calls
+        missing = [rf for rf, _, _ in loads if (rf, stream) not in self._cached_coords_meta]
+        coords_calls = [
+            delayed(_read_coords_and_meta)(
+                str(rf), stream, resolved_fsteps[0], str(rf).endswith(".zip")
+            )
+            for rf in missing
+        ]
+        coords_metas = dispatch_parallel(
+            coords_calls,
+            n_workers=self._num_io_workers,
+            backend="loky",
+            desc=f"RUN {self.run_id} - {stream}: coordinates of {len(missing)} rank file(s)",
+        )
+        for rank_file, coords_meta in zip(missing, coords_metas, strict=True):
+            self._cached_coords_meta[(rank_file, stream)] = coords_meta
+
+        states = [
+            build_io_state(
                 self.run_id,
                 rank_file,
                 stream,
@@ -762,16 +742,33 @@ class WeatherGenZarrReader(WeatherGenReader):
                 target_source=self._get_target_source(stream),
                 coords_meta=self._cached_coords_meta[(rank_file, stream)],
             )
-            get_data_fn = get_data_zipstore if state.is_zip else get_data_dirstore
-            result = get_data_fn(state)
+            for rank_file, rank_local_to_load, rank_global_labels in loads
+        ]
 
+        # the (sample, forecast step) items of all zip rank files in one pool: a rank file
+        # alone has few items for the workers
+        zip_calls = [call for state in states if state.is_zip for call in read_sample_calls(state)]
+        zip_results = dispatch_parallel(
+            zip_calls,
+            n_workers=self._num_io_workers,
+            backend="loky",
+            desc=f"RUN {self.run_id} - {stream}: {len(zip_calls)} items of {len(states)} rank(s)",
+            verbose=5,
+        )
+        next_result = 0
+        for state in states:
+            if state.is_zip:
+                n_items = len(state.samples) * len(state.fsteps)
+                result = get_data_zipstore(state, zip_results[next_result : next_result + n_items])
+                next_result += n_items
+            else:
+                result = get_data_dirstore(state)
             for fstep, da in result.target.items():
                 all_targets.setdefault(fstep, []).append(da)
             for fstep, da in result.prediction.items():
                 all_predictions.setdefault(fstep, []).append(da)
-            ranks_loaded += 1
+        ranks_loaded = len(states)
 
-        # Concatenate across ranks along sample dimension and re-index
         global_sample_coords = np.array(sorted(requested_globals))
 
         merged_targets = self._merge_fsteps(all_targets, global_sample_coords)

@@ -40,6 +40,7 @@ def compute_scores_by_init_hour(
     output_data: ReaderOutput,
     metrics_dict: dict,
     climatology: dict | None = None,
+    score_fsteps: list[int] | None = None,
 ) -> None:
     """Fill ``results[region][metric].by_init_hour`` for every region of *results*.
 
@@ -57,6 +58,9 @@ def compute_scores_by_init_hour(
         ``metrics_dict[region][metric] -> parameters``, as passed to ``calc_scores_per_stream``.
     climatology : dict | None
         Climatology aligned to the targets (``get_climatology``), for metrics that need it.
+    score_fsteps : list[int] | None
+        The forecast steps (sub-step labels) to score, as for ``calc_scores_per_stream``;
+        all the loaded ones when None.
 
     Notes
     -----
@@ -68,7 +72,9 @@ def compute_scores_by_init_hour(
         _logger.info(f"RUN {reader.run_id} - {stream}: Skipping scores by init hour.")
         return
 
-    fsteps = sorted(output_data.prediction)
+    fsteps = [
+        f for f in sorted(output_data.prediction) if score_fsteps is None or f in score_fsteps
+    ]
     hours = {
         fs: da.init_times.dt.hour.fillna(-1).astype(int).reset_coords(drop=True)
         for fs, da in output_data.prediction.items()

@@ -209,6 +209,7 @@ class Reader(ABC):
         stream: str,
         available_data: dict | None = None,
         mode: str = "evaluation",
+        window: dict | None = None,
     ) -> DataAvailability:
         """
         Check if requested channels, forecast steps and samples are
@@ -227,6 +228,10 @@ class Reader(ABC):
             Available data loaded from metric file.
         mode : str
             Mode string. Can be 'evaluation' or 'plotting'.
+        window : dict or None
+            ``{"sample": [...], "forecast_step": [...]}`` of one chunk of the stream
+            (``distributed.chunking``): replaces the ``sample`` / ``forecast_step`` of the
+            config's *mode* block, whose other entries still apply.
 
         Returns
         -------
@@ -239,7 +244,7 @@ class Reader(ABC):
         """
 
         # Fill requested info for channels, fsteps, samples, ensemble
-        requested_data = self._get_channels_fsteps_samples(stream, mode)
+        requested_data = self._get_channels_fsteps_samples(stream, mode, window)
 
         if not requested_data.score_availability:
             return requested_data
@@ -360,7 +365,9 @@ class Reader(ABC):
             ensemble=sorted(list(requested["ensemble"])),
         )
 
-    def _get_channels_fsteps_samples(self, stream: str, mode: str) -> DataAvailability:
+    def _get_channels_fsteps_samples(
+        self, stream: str, mode: str, window: dict | None = None
+    ) -> DataAvailability:
         """
         Get channels, fsteps and samples for a given run and stream from the config.
         Replace 'all' with None.
@@ -371,6 +378,8 @@ class Reader(ABC):
             The stream considered.
         mode: str
             if plotting or evaluation mode
+        window: dict or None
+            A chunk's ``sample`` / ``forecast_step`` lists, in place of the config's.
 
         Returns
         -------
@@ -422,6 +431,8 @@ class Reader(ABC):
 
         samples = stream_cfg[mode].get("sample", None)
         fsteps = stream_cfg[mode].get("forecast_step", None)
+        if window is not None:
+            samples, fsteps = list(window["sample"]), list(window["forecast_step"])
         channels = stream_cfg.get("channels", None)
         ensemble = stream_cfg[mode].get("ensemble", None)
 

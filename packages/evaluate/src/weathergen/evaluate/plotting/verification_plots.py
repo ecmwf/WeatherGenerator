@@ -18,11 +18,14 @@ The drawing itself is done by ``LinePlots``, ``BarPlots``, ``ScoreCards`` and
 import logging
 from pathlib import Path
 
+import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
 import xarray as xr
+from joblib import delayed
 from numpy.typing import NDArray
 
+from weathergen.evaluate.io.data.io_orchestration import dispatch_parallel, get_num_workers
 from weathergen.evaluate.plotting.bar_plots import BarPlots
 from weathergen.evaluate.plotting.line_plots import LinePlots
 from weathergen.evaluate.plotting.pdf_merge import merge_pdf_subdirectories
@@ -105,6 +108,9 @@ def plot_scores(cfg: dict, scores_dict: dict, init_hour_scores: dict, summary_di
     # Drawn with raw matplotlib: own directory and dpi default until it goes through LinePlots.
     init_hour_dir = summary_dir / "_".join(runs) / "score_by_init_hour"
     init_hour_dpi = plt_opt.get("dpi_val", 150)
+    # the by-init-hour and PSD figures (one per channel and step) are drawn in a loky pool
+    n_workers = get_num_workers(check_process_headroom=True, max_workers=cfg.get("max_workers"))
+    init_hour_calls = []
 
     # Map each resolved plot option to the subdir(s) it produces, so PDF merging
     # can reuse the same flags without re-deriving them from eval_opt.
@@ -134,7 +140,7 @@ def plot_scores(cfg: dict, scores_dict: dict, init_hour_scores: dict, summary_di
             # psd is a spectrum, so none of the other score plots apply to it.
             if metric == "psd":
                 if do_metric_plots:
-                    psd_plot_metric_region(metric, region, runs, scores_dict, plotter)
+                    psd_plot_metric_region(metric, region, runs, scores_dict, plotter, n_workers)
                 continue
 
             if do_metric_plots:
@@ -153,17 +159,22 @@ def plot_scores(cfg: dict, scores_dict: dict, init_hour_scores: dict, summary_di
             if do_bar:
                 bar_plot_metric_region(metric, region, runs, scores_dict, br_plotter)
             if do_init_hour and region in init_hour_scores.get(metric, {}):
-                init_hour_metric_region(
-                    metric,
-                    region,
-                    runs,
-                    init_hour_scores,
-                    plot_cfg["image_format"],
-                    init_hour_dpi,
-                    init_hour_dir,
+                init_hour_calls.append(
+                    delayed(init_hour_metric_region)(
+                        metric,
+                        region,
+                        runs,
+                        init_hour_scores,
+                        plot_cfg["image_format"],
+                        init_hour_dpi,
+                        init_hour_dir,
+                    )
                 )
 
-    if do_init_hour:
+    if init_hour_calls:
+        dispatch_parallel(
+            init_hour_calls, n_workers=n_workers, backend="loky", desc="Scores by init hour"
+        )
         _logger.info(f"Scores by initialisation hour plots saved to {init_hour_dir}.")
 
     # Merge individual PDFs into combined documents for easier browsing
@@ -615,14 +626,17 @@ def psd_plot_metric_region(
     runs: dict,
     scores_dict: dict,
     plotter: object,
+    n_workers: int = 1,
 ) -> None:
     """Create PSD plots for all streams and channels for a given metric and region.
 
     PSD curves (frequencies, target PSD, prediction PSD) are stored in
-    ``score.attrs`` by ``Scores.calc_psd`` and read back here.
+    ``score.attrs`` by ``Scores.calc_psd`` and read back here.  The figures, one per
+    stream, channel, run and forecast step, are drawn by up to *n_workers* loky workers.
     """
     streams_set = collect_streams(runs)
     channels_set = collect_channels(scores_dict, metric, region, runs)
+    calls = []
 
     for stream in streams_set:
         for ch in channels_set:
@@ -652,13 +666,16 @@ def psd_plot_metric_region(
                         middle=[run_id],
                         suffix=[stream, ch, f"fstep{fstep}"],
                     )
-                    plotter.psd_plot(
-                        psd_datasets,
-                        [label],
-                        tag=name,
-                        variable=ch,
-                        forecast_step=str(fstep),
+                    calls.append(
+                        delayed(plotter.psd_plot)(
+                            psd_datasets,
+                            [label],
+                            tag=name,
+                            variable=ch,
+                            forecast_step=str(fstep),
+                        )
                     )
+    dispatch_parallel(calls, n_workers=n_workers, backend="loky", desc=f"PSD plots {metric}")
     _logger.info(f"PSD plots saved successfully into: {plotter.out_plot_dir_psd}")
 
 
@@ -693,6 +710,7 @@ def init_hour_metric_region(
     out_dir : Path
         Directory to write the figures to.
     """
+    matplotlib.use("Agg")  # a loky worker
     out_dir.mkdir(parents=True, exist_ok=True)
 
     for stream, run_dict in init_hour_scores[metric][region].items():
