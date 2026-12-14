@@ -472,6 +472,9 @@ class Trainer(TrainerBase):
         # training loop
         self.t_training_start = time.time()
 
+        keep_checkpoint_every_n_mini_epochs = self.train_logging.get(
+            "keep_checkpoint_every_n_mini_epochs", 16
+        )
         for mini_epoch in range(mini_epoch_base, self.training_cfg.num_mini_epochs):
             if is_root():
                 logger.info(
@@ -489,10 +492,10 @@ class Trainer(TrainerBase):
                 logger.info(
                     f"Mini_epoch {mini_epoch} of {self.training_cfg.num_mini_epochs}: save_model."
                 )
-            self.save_model(mini_epoch)
-
-        # log final model
-        self.save_model(self.training_cfg.num_mini_epochs)
+            self.save_model(-1)
+            is_last_mini_epoch = mini_epoch == self.training_cfg.num_mini_epochs - 1
+            if is_last_mini_epoch or (mini_epoch + 1) % keep_checkpoint_every_n_mini_epochs == 0:
+                self.save_model(mini_epoch)
 
         # Without this, NCCL's heartbeat monitor keeps polling a TCPStore whose server has
         # already gone away, and the ranks never exit.
@@ -653,7 +656,8 @@ class Trainer(TrainerBase):
                     self._log_collapse_metrics(TRAIN)
 
             # save model checkpoint (with designation _latest)
-            if bidx % self.train_logging.checkpoint == 0 and bidx > 0:
+            checkpoint_every = self.train_logging.get("checkpoint")
+            if checkpoint_every and bidx > 0 and bidx % checkpoint_every == 0:
                 self.save_model(-1)
 
             self.cf.general.istep += 1
