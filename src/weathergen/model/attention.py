@@ -7,10 +7,11 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
+import logging
 from functools import partial
 
 import torch
-from flash_attn import flash_attn_func, flash_attn_varlen_func
+from flash_attn.cute import flash_attn_func, flash_attn_varlen_func
 from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 
 from weathergen.model.norms import AdaLayerNorm, RMSNorm
@@ -21,7 +22,26 @@ Attention blocks used by WeatherGenerator.
 
 Some blocks optionally apply 2D RoPE. When enabled, the caller must provide per-token 2D
 coordinates aligned with the token order (lat, lon in radians).
+
+The flash attention blocks use FlashAttention-4 (`flash_attn.cute`). FA4 has no attention
+dropout, so `dropout_rate` has no effect in those blocks; `warn_no_attention_dropout` logs this
+once per process. The flex attention blocks keep their dropout on the attention output.
 """
+
+logger = logging.getLogger(__name__)
+
+_warned_no_attention_dropout = False
+
+
+def warn_no_attention_dropout(dropout_rate):
+    """Log once that FlashAttention-4 ignores the attention dropout rate."""
+    global _warned_no_attention_dropout
+    if dropout_rate > 0.0 and not _warned_no_attention_dropout:
+        logger.warning(
+            f"dropout_rate={dropout_rate} has no effect in the flash attention blocks: "
+            "FlashAttention-4 has no attention dropout."
+        )
+        _warned_no_attention_dropout = True
 
 
 class MultiSelfAttentionHeadVarlen(torch.nn.Module):
@@ -46,6 +66,7 @@ class MultiSelfAttentionHeadVarlen(torch.nn.Module):
 
         self.num_heads = num_heads
         self.dropout_rate = dropout_rate
+        warn_no_attention_dropout(dropout_rate)
         self.with_flash = with_flash
         self.softcap = softcap
         self.with_residual = with_residual
@@ -103,22 +124,18 @@ class MultiSelfAttentionHeadVarlen(torch.nn.Module):
                 raise ValueError("coords must be provided when with_2d_rope=True")
             qs, ks = rotary_pos_emb_2d(qs, ks, coords, unsqueeze_dim=1)
 
-        # set dropout rate according to training/eval mode as required by flash_attn
-        dropout_rate = self.dropout_rate if self.training else 0.0
-
         cum_x_lens = torch.cumsum(x_lens, 0, dtype=torch.int32)
         max_q, max_kv = max_lens if max_lens is not None else (x_lens.max(), x_lens.max())
         # ordering of tensors (seq, heads, embed) (which differs from torch's flash attention implt)
-        outs = flash_attn_varlen_func(
+        outs, _ = flash_attn_varlen_func(
             qs,
             ks,
             vs,
-            cum_x_lens,
-            cum_x_lens,
-            max_q,
-            max_kv,
+            cu_seqlens_q=cum_x_lens,
+            cu_seqlens_k=cum_x_lens,
+            max_seqlen_q=max_q,
+            max_seqlen_k=max_kv,
             softcap=self.softcap,
-            dropout_p=dropout_rate,
         )
 
         out = self.proj_out(outs.flatten(-2, -1))
@@ -327,6 +344,7 @@ class MultiCrossAttentionHeadVarlen(torch.nn.Module):
 
         self.num_heads = num_heads
         self.dropout_rate = dropout_rate
+        warn_no_attention_dropout(dropout_rate)
         self.with_residual = with_residual
         self.with_flash = with_flash
         self.softcap = softcap
@@ -385,23 +403,19 @@ class MultiCrossAttentionHeadVarlen(torch.nn.Module):
         ks = self.lnorm_k(self.proj_heads_k(x_kv).reshape(s)).to(self.dtype)
         vs = self.proj_heads_v(x_kv).reshape(s)
 
-        # set dropout rate according to training/eval mode as required by flash_attn
-        dropout_rate = self.dropout_rate if self.training else 0.0
-
         if x_kv_lens is not None:
             cum_x_q_lens = torch.cumsum(x_q_lens, 0, dtype=torch.int32)
             cum_x_kv_lens = torch.cumsum(x_kv_lens, 0, dtype=torch.int32)
             max_q, max_kv = max_lens if max_lens is not None else (x_q_lens.max(), x_kv_lens.max())
-            outs = flash_attn_varlen_func(
+            outs, _ = flash_attn_varlen_func(
                 qs,
                 ks,
                 vs,
-                cum_x_q_lens,
-                cum_x_kv_lens,
-                max_q,
-                max_kv,
+                cu_seqlens_q=cum_x_q_lens,
+                cu_seqlens_k=cum_x_kv_lens,
+                max_seqlen_q=max_q,
+                max_seqlen_k=max_kv,
                 softcap=self.softcap,
-                dropout_p=dropout_rate,
             )
         else:
             assert False
@@ -437,6 +451,7 @@ class MultiCrossAttentionHeadVarlenSlicedQ(torch.nn.Module):
         self.num_slices_q = num_slices_q
         self.num_heads = num_heads
         self.dropout_rate = dropout_rate
+        warn_no_attention_dropout(dropout_rate)
         self.with_residual = with_residual
         self.with_flash = with_flash
         self.softcap = softcap
@@ -502,9 +517,6 @@ class MultiCrossAttentionHeadVarlenSlicedQ(torch.nn.Module):
         ks = self.lnorm_k(self.proj_heads_k(x_kv).reshape(s)).to(self.dtype)
         vs = self.proj_heads_v(x_kv).reshape(s)
 
-        # set dropout rate according to training/eval mode as required by flash_attn
-        dropout_rate = self.dropout_rate if self.training else 0.0
-
         cum_x_q_lens = torch.cumsum(x_q_lens, 0, dtype=torch.int32)
         cum_x_kv_lens = torch.cumsum(x_kv_lens, 0, dtype=torch.int32)
         outs = []
@@ -514,13 +526,12 @@ class MultiCrossAttentionHeadVarlenSlicedQ(torch.nn.Module):
                     qs_i,
                     ks,
                     vs,
-                    cum_x_q_lens,
-                    cum_x_kv_lens,
-                    x_q_lens.max(),
-                    x_kv_lens.max(),
+                    cu_seqlens_q=cum_x_q_lens,
+                    cu_seqlens_k=cum_x_kv_lens,
+                    max_seqlen_q=x_q_lens.max(),
+                    max_seqlen_k=x_kv_lens.max(),
                     softcap=self.softcap,
-                    dropout_p=dropout_rate,
-                )
+                )[0]
             ]
 
         outs = self.proj_out(torch.stack(outs).transpose(1, 0).flatten(-2, -1))
@@ -554,6 +565,7 @@ class MultiSelfAttentionHead(torch.nn.Module):
         self.with_flash = with_flash
         self.softcap = softcap
         self.dropout_rate = dropout_rate
+        warn_no_attention_dropout(dropout_rate)
         self.with_residual = with_residual
         self.with_2d_rope = with_2d_rope
 
@@ -610,11 +622,8 @@ class MultiSelfAttentionHead(torch.nn.Module):
                 raise ValueError("coords must be provided when with_2d_rope=True")
             qs, ks = rotary_pos_emb_2d(qs, ks, coords, unsqueeze_dim=2)
 
-        # set dropout rate according to training/eval mode as required by flash_attn
-        dropout_rate = self.dropout_rate if self.training else 0.0
-
         # ordering of tensors (seq, heads, embed) (which differs from torch's flash attention implt)
-        outs = flash_attn_func(qs, ks, vs, softcap=self.softcap, dropout_p=dropout_rate)
+        outs, _ = flash_attn_func(qs, ks, vs, softcap=self.softcap)
 
         out = self.proj_out(outs.flatten(-2, -1))
         if self.with_residual:

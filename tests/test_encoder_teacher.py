@@ -16,8 +16,8 @@ import torch
 import torch.nn as nn
 from omegaconf import OmegaConf
 
-# flash_attn is GPU-only; skip entire module if not available (e.g. macOS)
-pytest.importorskip("flash_attn", reason="flash_attn required (GPU-only)")
+# FlashAttention-4 (flash_attn.cute) is GPU-only; skip the module if it is missing (e.g. macOS)
+pytest.importorskip("flash_attn.cute", reason="flash_attn.cute required (GPU-only)")
 
 from weathergen.model.engines import (  # noqa: E402
     LatentPredictionHeadIdentity,
