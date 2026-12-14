@@ -7,12 +7,9 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
-import warnings
-
-import astropy_healpix as hp
-import numpy as np
 import torch
 
+from weathergen.datasets.target_coords import TargetCoords
 from weathergen.datasets.utils import (
     healpix_verts_rots,
 )
@@ -24,8 +21,6 @@ class Tokenizer:
     """
 
     def __init__(self, healpix_level: int):
-        ref = torch.tensor([1.0, 0.0, 0.0])
-
         self.healpix_level = healpix_level
         self.hl_source = healpix_level
         self.hl_target = healpix_level
@@ -35,6 +30,8 @@ class Tokenizer:
 
         self.size_time_embedding = 6
 
+        # source coords: rotations to the healpix cell points, the center rotation is used
+        # for the local coords of the source points (get_source_coords_local)
         verts00, verts00_rots = healpix_verts_rots(self.hl_source, 0.0, 0.0)
         verts10, verts10_rots = healpix_verts_rots(self.hl_source, 1.0, 0.0)
         verts11, verts11_rots = healpix_verts_rots(self.hl_source, 1.0, 1.0)
@@ -48,63 +45,8 @@ class Tokenizer:
             vertsmm_rots.to(torch.float32),
         ]
 
-        verts00, verts00_rots = healpix_verts_rots(self.hl_target, 0.0, 0.0)
-        verts10, verts10_rots = healpix_verts_rots(self.hl_target, 1.0, 0.0)
-        verts11, verts11_rots = healpix_verts_rots(self.hl_target, 1.0, 1.0)
-        verts01, verts01_rots = healpix_verts_rots(self.hl_target, 0.0, 1.0)
-        vertsmm, vertsmm_rots = healpix_verts_rots(self.hl_target, 0.5, 0.5)
-        self.hpy_verts_rots_target = [
-            verts00_rots.to(torch.float32),
-            verts10_rots.to(torch.float32),
-            verts11_rots.to(torch.float32),
-            verts01_rots.to(torch.float32),
-            vertsmm_rots.to(torch.float32),
-        ]
-
-        transforms = [
-            ([verts10, verts11, verts01, vertsmm], verts00_rots),
-            ([verts00, verts11, verts01, vertsmm], verts10_rots),
-            ([verts00, verts10, verts01, vertsmm], verts11_rots),
-            ([verts00, verts10, verts11, vertsmm], verts01_rots),
-            ([verts00, verts10, verts11, verts01], vertsmm_rots),
-        ]
-
-        self.verts_local = []
-        for _verts, rot in transforms:
-            # Compute local coordinates
-            verts = torch.stack(_verts)
-            # shape: <4, healpix, 3>
-            verts = verts.transpose(0, 1)
-            # Batch multiplication by the 3x3 rotation matrices.
-            # shape: <healpix, 3, 3> @ <healpix, 4, 3> -> <healpix, 4, 3>
-            # Needs to transpose first to <healpix, 3, 4> then transpose back.
-            t1 = torch.bmm(rot, verts.transpose(-1, -2)).transpose(-2, -1)
-            t2 = ref - t1
-            self.verts_local.append(t2)
-
-        self.hpy_verts_local_target = torch.stack(self.verts_local).transpose(0, 1)
-        # compute normalization factors
-        self.hpy_verts_diff_mean = self.hpy_verts_local_target.mean(axis=(0, 1, 2))
-        self.hpy_verts_diff_std = self.hpy_verts_local_target.std(axis=(0, 1, 2))
-
-        self.hpy_verts_local_target = self.hpy_verts_local_target.flatten(2, 3)
-
-        # add local coords wrt to center of neighboring cells
-        # (since the neighbors are used in the prediction)
-        num_healpix_cells = 12 * 4**self.hl_target
-        with warnings.catch_warnings(action="ignore"):
-            temp = hp.neighbours(
-                np.arange(num_healpix_cells), 2**self.hl_target, order="nested"
-            ).transpose()
-        # fix missing nbors with references to self
-        for i, row in enumerate(temp):
-            temp[i][row == -1] = i
-        self.hpy_nctrs_target = (
-            vertsmm[temp.flatten()]
-            .reshape((num_healpix_cells, 8, 3))
-            .transpose(1, 0)
-            .to(torch.float32)
-        )
+        # target coords: geometry, normalization, size and encoding of the target coords
+        self.target_coords = TargetCoords(self.hl_target)
 
     def get_size_time_embedding(self) -> int:
         """
