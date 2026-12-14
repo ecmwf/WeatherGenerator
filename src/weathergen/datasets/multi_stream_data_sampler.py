@@ -294,8 +294,8 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
                         raise FileNotFoundError(msg)
 
                     # The same dataset can exist on different locations in the filesystem,
-                    # so we need to choose here.
-                    filename = filenames[0]
+                    # so we need to choose here: take the first location where it exists.
+                    filename = next(f for f in filenames if f.exists())
 
                 ds_type = stream_info["type"]
                 if is_root():
