@@ -564,8 +564,9 @@ class WeatherGenZarrReader(WeatherGenReader):
         Since all ranks use local indices (0, 1, ...), we assign global offsets:
         rank0: offset=0, rank1: offset=len(rank0_samples), etc.  Indexing a rank file opens
         it (a zip store parses its whole central directory), so the files are indexed in
-        order, in batches on parallel threads, only until the offset passes *up_to_sample*
-        (the largest sample a caller needs); all of them for ``None``.
+        order on parallel threads (as many as the reader's I/O workers), one round of the
+        threads at a time, only until the offset passes *up_to_sample* (the largest sample
+        a caller needs); all of them at once for ``None``.
         """
         indexed = len(self._rank_sample_map)
         offset = sum(len(local) for local, _ in self._rank_sample_map.values())
@@ -574,9 +575,9 @@ class WeatherGenZarrReader(WeatherGenReader):
         ):
             todo = self.rank_files[len(self._rank_sample_map) :]
             if up_to_sample is not None:
-                todo = todo[:32]
+                todo = todo[: self._num_io_workers]
             # Opening a rank file is I/O bound, so open them on parallel threads.
-            with ThreadPoolExecutor(max_workers=min(32, len(todo))) as pool:
+            with ThreadPoolExecutor(max_workers=min(self._num_io_workers, len(todo))) as pool:
                 all_local = list(pool.map(self._local_samples, todo))
             for zarr_file, local in zip(todo, all_local, strict=True):
                 self._rank_sample_map[zarr_file] = (local, offset)
