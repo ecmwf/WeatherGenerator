@@ -215,23 +215,13 @@ class TargetCoords:
         }
 
         ref_points = local_coords_cfg.get("relative_to_reference_point", "all")
-        if ref_points is not False:
-            if ref_points != "all":
-                # use the specified reference points and rotations of healpix cell
-                rots = ref_points
-            else:
-                # use all reference points and rotations of healpix cell
-                rots = list(cell_points_rots.keys())
+        if ref_points == "all":
+            ref_points = list(cell_points_rots.keys())
+        elif ref_points is False:
+            ref_points = []
+        assert all(p in cell_points_rots for p in ref_points), f"Invalid points: {ref_points}"
 
-            for rot in rots:
-                lcoord = ref - locs_to_cell_coords_ctrs(cell_points_rots[rot], tcs)
-
-                # Normalization
-                if local_coords_cfg.get("normalization", True):
-                    lcoord = (lcoord - self.hpy_verts_diff_mean) / self.hpy_verts_diff_std
-
-                local_coords.append(lcoord)
-
+        vls = None
         if local_coords_cfg.get("cell_shape", True) is True:
             # positions of the points of healpix cell wrt each other
             tcs_lens = torch.tensor([tt.shape[0] for tt in tcs], dtype=torch.int32)
@@ -253,7 +243,20 @@ class TargetCoords:
                     vls.reshape(*vls.shape[:2], 4, 3) - self.hpy_verts_diff_mean
                 ) / self.hpy_verts_diff_std
                 vls = vls.flatten(2, 3)
-            local_coords.append(vls.flatten(1, 2))
+
+        # per cell point: position, then cell shape (order for backward compatibility)
+        for i, (point, rots) in enumerate(cell_points_rots.items()):
+            if point in ref_points:
+                lcoord = ref - locs_to_cell_coords_ctrs(rots, tcs)
+
+                # Normalization
+                if local_coords_cfg.get("normalization", True):
+                    lcoord = (lcoord - self.hpy_verts_diff_mean) / self.hpy_verts_diff_std
+
+                local_coords.append(lcoord)
+
+            if vls is not None:
+                local_coords.append(vls[:, i])
 
         if local_coords_cfg.get("relative_to_nbors", True) is True:
             # position of target points wrt centers of neighboring healpix cells
