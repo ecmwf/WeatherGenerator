@@ -657,12 +657,12 @@ class Trainer(TrainerBase):
                 if self.collapse_monitor.should_log(self.cf.general.istep):
                     self._log_collapse_metrics(TRAIN)
 
+            self.cf.general.istep += 1
+
             # save model checkpoint (with designation _latest)
             checkpoint_every = self.train_logging.get("checkpoint")
-            if checkpoint_every and bidx > 0 and bidx % checkpoint_every == 0:
+            if checkpoint_every and self.cf.general.istep % checkpoint_every == 0:
                 self.save_model(-1)
-
-            self.cf.general.istep += 1
 
         self.dataset.advance()
 
@@ -822,9 +822,8 @@ class Trainer(TrainerBase):
             return {}
 
     def save_model(self, mini_epoch: int, name=None):
-        # Saving at mini_epoch == max_mini_epoch means that we are saving the latest checkpoint.
         max_mini_epoch = self.training_cfg.num_mini_epochs
-        assert mini_epoch <= max_mini_epoch, (mini_epoch, max_mini_epoch)
+        assert mini_epoch < max_mini_epoch, (mini_epoch, max_mini_epoch)
         model_state_dict = self._get_full_model_state_dict()
 
         if is_root():
