@@ -855,9 +855,9 @@ class Trainer(TrainerBase):
         """
         Move each rolling checkpoint and its config one place back before `_latest` is replaced.
 
-        `_latest` becomes `_latest_1`, `_latest_1` becomes `_latest_2`, and so on, so that
+        `_latest` becomes `_latest_2`, `_latest_2` becomes `_latest_3`, and so on, so that
         train_logging.keep_latest_n_checkpoints of them remain and the oldest is overwritten.
-        `--mini-epoch -2` loads `_latest_1`, `-3` loads `_latest_2`.
+        `--mini-epoch -2` loads `_latest_2`, `-3` loads `_latest_3`.
         """
         run_id = self.cf.general.run_id
         keep_latest_n_checkpoints = self.train_logging.get("keep_latest_n_checkpoints", 1)

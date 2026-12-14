@@ -272,13 +272,13 @@ def checkpoint_name(mini_epoch: int) -> str:
     Name of a checkpoint in its file names, from the mini_epoch argument used to load it.
 
     mini_epoch >= 0 is the kept checkpoint `chkpt<mini_epoch>`, -1 the rolling checkpoint
-    `latest`, and -2, -3, ... the older rolling checkpoints `latest_1`, `latest_2`, ...
+    `latest`, and -2, -3, ... the older rolling checkpoints `latest_2`, `latest_3`, ...
     """
     if mini_epoch >= 0:
         return f"chkpt{mini_epoch:05d}"
     if mini_epoch == -1:
         return "latest"
-    return f"latest_{-mini_epoch - 1}"
+    return f"latest_{-mini_epoch}"
 
 
 def model_config_file_name(run_id: str, mini_epoch: int | None) -> str:
