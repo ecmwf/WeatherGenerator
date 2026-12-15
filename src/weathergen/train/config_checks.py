@@ -17,9 +17,9 @@ config, so that a launcher can refuse to submit the job and name all options to 
 
 Launchers load this file by its path into their own environment, since the run's environment
 may not exist yet when they submit, so it imports only the standard library and omegaconf.
-The learning rate rules live here for the same reason; LearningRateScheduler applies them too,
-so the launcher and the run cannot disagree. A new check is a function added to
-`TRAINING_CHECKS`, with a test in config_checks_test.py.
+The run itself does not call these checks, so a launcher's option to skip them really launches
+the job. A new check is a function added to `TRAINING_CHECKS`, with a test in
+config_checks_test.py.
 """
 
 from collections.abc import Callable
@@ -41,10 +41,10 @@ def schedule_problems(lr_cfg, lr_steps: int, lr_steps_origin: str = "") -> list[
     """
     List why LearningRateScheduler cannot run lr_cfg for lr_steps optimizer steps.
 
-    The scheduler raises if this list is not empty. `check_lr_schedule` calls it with an
-    estimate of lr_steps, so that a schedule that does not fit fails before the job is
-    submitted. lr_steps_origin, if given, is appended to the message about the step budget to
-    explain where lr_steps comes from. An empty list means the schedule can run.
+    `check_lr_schedule` calls it with an estimate of lr_steps, so that a schedule that does not
+    fit fails before the job is submitted. lr_steps_origin, if given, is appended to the message
+    about the step budget to explain where lr_steps comes from. An empty list means the schedule
+    can run.
     """
     problems = []
     n_warmup = lr_cfg.num_steps_warmup

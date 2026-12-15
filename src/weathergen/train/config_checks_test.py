@@ -10,12 +10,10 @@ import sys
 from pathlib import Path
 
 import pytest
-import torch
 from omegaconf import OmegaConf
 
 from weathergen.train import config_checks
 from weathergen.train.config_checks import training_config_problems
-from weathergen.train.lr_scheduler import LearningRateScheduler
 
 DEFAULT_CONFIG = Path(__file__).parents[3] / "config" / "default_config.yml"
 
@@ -75,13 +73,6 @@ def test_unsupported_cooldown_policy_with_cooldown_steps():
 def test_unsupported_cooldown_policy_without_cooldown_steps():
     lr = {"policy_cooldown": "cosine", "num_steps_cooldown": 0}
     assert problems_of({"training_config": {"learning_rate_scheduling": lr}}) == ""
-
-
-def test_scheduler_rejects_what_the_check_rejects():
-    lr_cfg = OmegaConf.load(DEFAULT_CONFIG).training_config.learning_rate_scheduling
-    optimizer = torch.optim.SGD(torch.nn.Linear(2, 1).parameters(), lr=1e-3)
-    with pytest.raises(ValueError, match="num_steps_warmup"):
-        LearningRateScheduler(optimizer, 1, 1, 0, 64, lr_cfg)
 
 
 def test_loads_by_path_without_torch_or_weathergen():

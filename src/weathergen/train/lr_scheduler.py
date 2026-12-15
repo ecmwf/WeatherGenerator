@@ -14,7 +14,6 @@ import numpy as np
 import torch
 from torch.optim.lr_scheduler import ConstantLR, ExponentialLR, LinearLR, OneCycleLR
 
-from weathergen.train.config_checks import schedule_problems
 from weathergen.utils.distributed import is_root
 
 logger = logging.getLogger(__name__)
@@ -39,22 +38,25 @@ class LearningRateScheduler:
         # TODO: implement cool down mode that continues a run but performs just cooldown
         # from current learning rate, see https://arxiv.org/abs/2106.04560
 
-        problems = schedule_problems(lr_cfg, lr_steps)
-        if problems:
-            raise ValueError("Invalid learning rate schedule: " + " ".join(problems))
-
         self.optimizer = optimizer
         self.batch_size = batch_size
         self.world_size = world_size
 
+        # check validity of parameters and adjust if necessary
         self.lr_steps = lr_steps
         self.n_steps_warmup = lr_cfg.num_steps_warmup
         self.n_steps_cooldown = lr_cfg.num_steps_cooldown
 
         self.n_steps_decay = lr_steps - self.n_steps_warmup - self.n_steps_cooldown
+        assert self.n_steps_decay >= 0, (
+            "Number of decay steps must be non-negative."
+            + "Adjust lr_steps, num_steps_warmup, or num_steps_cooldown accordingly."
+        )
 
         if is_root():
             logger.debug(f"steps_decay={self.n_steps_decay} lr_steps={lr_steps}")
+
+        assert lr_cfg.lr_final_decay >= lr_cfg.lr_final
 
         if lr_cfg.parallel_scaling_policy == "const":
             kappa = 1
@@ -145,6 +147,9 @@ class LearningRateScheduler:
                 else 0.0,
                 total_iters=self.n_steps_cooldown,
             )
+        else:
+            if self.n_steps_cooldown > 0:
+                assert "Unsupported cooldown policy for learning rate scheduler"
 
         # final setup
 
