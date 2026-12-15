@@ -23,12 +23,7 @@ from omegaconf import DictConfig, OmegaConf, open_dict
 from weathergen.common.logger import init_loggers
 from weathergen.common.paths import _REPO_ROOT
 from weathergen.common.platform_env import get_platform_env
-from weathergen.evaluate.distributed.chunking import (
-    build_plotting_chunk_tasks,
-    build_scoring_chunk_tasks,
-    parse_distributed_config,
-    windows,
-)
+from weathergen.evaluate.distributed import chunking
 from weathergen.evaluate.distributed.merge import in_window, merge_results
 from weathergen.evaluate.io.csv_reader import CsvReader
 from weathergen.evaluate.io.merge_reader import WeatherGenMergeReader
@@ -426,7 +421,7 @@ def evaluate_from_config(cfg: dict, mlflow_client: MlflowClient | None) -> None:
     mlflow_client:
         Optional MLFlow client for uploading scores.
     """
-    enabled, sample_size, fstep_size = parse_distributed_config(cfg)
+    enabled, sample_size, fstep_size = chunking.parse_distributed_config(cfg)
     if enabled:
         run_chunked(cfg, sample_size, fstep_size, mlflow_client)
         return
@@ -500,7 +495,7 @@ def _run_stream_in_chunks(
     chunk_ranges: list[dict[int, dict]] = []  # colour ranges per scoring chunk, per step
     if stream_cfg.get("evaluation"):
         available = reader.check_availability(stream, mode="evaluation")
-        if len(windows(available.samples, sample_size)) > 1:
+        if len(chunking.windows(available.samples, sample_size)) > 1:
             # means over the samples: not merged across sample chunks (merge_results)
             for option, name in (
                 ("plot_score_maps", "score maps"),
@@ -516,7 +511,7 @@ def _run_stream_in_chunks(
             reader, stream, task["regions"], task["metrics"], plot_score_options, True
         )
         if metrics_to_compute:
-            tasks, responsible = build_scoring_chunk_tasks(
+            tasks, responsible = chunking.build_scoring_chunk_tasks(
                 task,
                 available.samples,
                 available.fsteps,
@@ -560,18 +555,18 @@ def _run_stream_in_chunks(
             plot_ranges = run_tasks(
                 [
                     (
-                        chunk_colour_ranges,
+                        chunking.chunk_colour_ranges,
                         {"task": task, "samples": s, "fsteps": f} | data,
                         f"RUN {run_id} - {stream}: colour ranges of samples {s}, steps {f}",
                     )
-                    for f in windows(available.fsteps, fstep_size)
-                    for s in windows(available.samples, sample_size)
+                    for f in chunking.windows(available.fsteps, fstep_size)
+                    for s in chunking.windows(available.samples, sample_size)
                 ]
             )
             for channel, by_key in merge_colour_ranges(plot_ranges).items():
                 for key, value in by_key.items():
                     colour_ranges.setdefault(channel, {}).setdefault(key, value)
-        tasks = build_plotting_chunk_tasks(
+        tasks = chunking.build_plotting_chunk_tasks(
             task,
             available.samples,
             available.fsteps,
@@ -617,30 +612,6 @@ def _run_stream_in_chunks(
         )
     run_tasks([(finish_stream, task, f"RUN {run_id} - {stream}: videos of the whole stream")])
     return run_id, stream, results, {}
-
-
-def chunk_colour_ranges(
-    task: dict, samples: list[int], fsteps: list[int], channels: list[str], ensemble: list[str]
-) -> dict[str, dict]:
-    """``data_colour_ranges`` of one chunk of the *task*'s (run, stream), loaded here.
-
-    Belongs in ``plotting.colour_ranges`` with the rest of the family; it is here only for
-    ``get_reader``, which moves out of this module with the rank-sample map of the tasks
-    (plan §4.1, in the next PR), and this function with it.
-    """
-    run_id, run, stream = task["run_id"], task["run"], task["stream"]
-    reader = get_reader(
-        run.get("type", "zarr"),
-        run,
-        run_id,
-        task["private_paths"],
-        task["regions"],
-        task["metrics"],
-    )
-    data = reader.get_data(
-        stream, fsteps=fsteps, samples=samples, channels=channels, ensemble=ensemble
-    )
-    return data_colour_ranges(data.target, data.prediction, channels)
 
 
 def finish_stream(

@@ -65,47 +65,53 @@ def main() -> None:
     init_loggers()
     cfg, push_metrics = config_from_args(sys.argv[1:])
     comm = MpiComm(MPI.COMM_WORLD)
-    # one MLflow client, on the rank that uploads (the master)
-    mlflow_client = setup_mlflow_client() if push_metrics and comm.rank == 0 else None
 
-    enabled = (cfg.get("distributed") or {}).get("enabled", "auto")
-    if enabled not in ("auto", True, False):
-        raise ValueError(f"distributed.enabled must be auto, true or false, got {enabled!r}.")
-    if enabled == "auto":
-        enabled = comm.size > 1
-    with open_dict(cfg):
-        if not cfg.get("distributed"):
-            cfg.distributed = {}
-        cfg.distributed.enabled = bool(enabled)
-
-    if not enabled:
-        if comm.rank == 0:
-            _logger.info("distributed.enabled is false: serial evaluation on rank 0.")
-            evaluate_from_config(cfg, mlflow_client)
-        return
-    if comm.size == 1:
-        _logger.warning("One MPI rank: running the chunks in this process.")
-        _, sample_size, fstep_size = parse_distributed_config(cfg)
-        run_chunked(cfg, sample_size, fstep_size, mlflow_client)
-        return
-    if MPI.Query_thread() < MPI.THREAD_MULTIPLE:
-        # the master receives on one thread and sends on another
-        raise RuntimeError(
-            f"MPI thread support level {MPI.Query_thread()}: the master needs MPI_THREAD_MULTIPLE"
-        )
     status = 0
     try:
-        run_mpi(cfg, mlflow_client, comm)
-    except Exception:  # noqa: BLE001 - logged in full; the exit status carries it
-        _logger.exception(f"MPI rank {comm.rank}/{comm.size}: the evaluation failed.")
-        status = 1
-    # Shut the loky worker processes of this rank (scoring, plotting) down in an orderly
-    # way: they then release joblib's temporary memmap folders themselves, instead of
-    # leaving them to the resource tracker at interpreter exit.
-    get_reusable_executor().shutdown(wait=True)
-    _logger.info(f"MPI rank {comm.rank}/{comm.size}: finalising MPI.")
-    MPI.Finalize()
-    _logger.info(f"MPI rank {comm.rank}/{comm.size}: MPI finalised, leaving.")
+        # one MLflow client, on the rank that uploads (the master)
+        mlflow_client = setup_mlflow_client() if push_metrics and comm.rank == 0 else None
+
+        enabled = (cfg.get("distributed") or {}).get("enabled", "auto")
+        if enabled not in ("auto", True, False):
+            raise ValueError(f"distributed.enabled must be auto, true or false, got {enabled!r}.")
+        if enabled == "auto":
+            enabled = comm.size > 1
+        with open_dict(cfg):
+            if not cfg.get("distributed"):
+                cfg.distributed = {}
+            cfg.distributed.enabled = bool(enabled)
+
+        if not enabled:
+            if comm.rank == 0:
+                _logger.info("distributed.enabled is false: serial evaluation on rank 0.")
+                evaluate_from_config(cfg, mlflow_client)
+        elif comm.size == 1:
+            _logger.warning("One MPI rank: running the chunks in this process.")
+            _, sample_size, fstep_size = parse_distributed_config(cfg)
+            run_chunked(cfg, sample_size, fstep_size, mlflow_client)
+        else:
+            if MPI.Query_thread() < MPI.THREAD_MULTIPLE:
+                # the master receives on one thread and sends on another
+                raise RuntimeError(
+                    f"MPI thread support level {MPI.Query_thread()}: "
+                    "the master needs MPI_THREAD_MULTIPLE"
+                )
+            try:
+                run_mpi(cfg, mlflow_client, comm)
+            except Exception:  # noqa: BLE001 - logged in full; the exit status carries it
+                _logger.exception(f"MPI rank {comm.rank}/{comm.size}: the evaluation failed.")
+                status = 1
+    finally:
+        # Shut the loky worker processes of this rank (scoring, plotting) down in an orderly way
+        try:
+            get_reusable_executor().shutdown(wait=True)
+        finally:
+            if MPI.Is_initialized() and not MPI.Is_finalized():
+                _logger.info(f"MPI rank {comm.rank}/{comm.size}: finalising MPI.")
+                MPI.COMM_WORLD.Barrier()
+                MPI.Finalize()
+                _logger.info(f"MPI rank {comm.rank}/{comm.size}: MPI finalised, leaving.")
+
     sys.exit(status)
 
 
