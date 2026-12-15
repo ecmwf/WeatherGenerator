@@ -403,7 +403,55 @@ class ZarrIO:
         group = self._get_group(item.key, create=True)
         for dataset in item.datasets:
             if dataset is not None:
-                self._write_dataset(group, dataset)
+                self._write_dataset(group, dataset, auto_chunks=item.key.stream == LATENT_STREAM)
+
+    def write_latent(
+        self,
+        sample: int,
+        forecast_step: int,
+        latents: dict[str, NDArray],
+        coords: NDArray,
+        source_interval: TimeRange,
+        valid_time: NPDT64,
+        num_register_tokens: int = 0,
+        num_class_tokens: int = 0,
+    ) -> None:
+        """Write spatial tokens as a prediction dataset with ``latent_<index>`` channels.
+
+        Read predictions with ``get_data(sample, LATENT_STREAM, forecast_step)``.
+        Packed register/class tokens are split off and register tokens are discarded; explicit
+        arrays take precedence. Nonspatial tokens and head outputs remain auxiliary arrays in the
+        item group. Missing spatial coordinates, collisions and array write failures raise.
+        """
+        assert not self.read_only, "Cannot write to a read-only store."
+        arrays = {name: np.asarray(array) for name, array in latents.items()}
+        tokens = arrays.pop("tokens")
+        if coords is None or tokens.ndim != 2:
+            raise ValueError("Spatial latent output requires coordinates and 2D tokens.")
+        coords = np.asarray(coords, dtype=np.float32)
+        num_extra_tokens = num_register_tokens + num_class_tokens
+        if len(tokens) == len(coords) + num_extra_tokens:
+            if num_class_tokens:
+                arrays.setdefault("class_token", tokens[num_register_tokens:num_extra_tokens])
+            tokens = tokens[num_extra_tokens:]
+        if coords.shape != (len(tokens), 2):
+            raise ValueError("Spatial latent tokens and coordinates must have matching lengths.")
+        key = ItemKey(sample, forecast_step, LATENT_STREAM)
+        prediction = OutputDataset(
+            "prediction",
+            key,
+            source_interval,
+            data=tokens[..., None],
+            times=np.full(len(tokens), valid_time, dtype="datetime64[ns]"),
+            coords=coords,
+            geoinfo=np.zeros((len(tokens), 0), dtype=np.float32),
+            channels=[f"latent_{i}" for i in range(tokens.shape[1])],
+            geoinfo_channels=[],
+        )
+        self.write_zarr(OutputItem(key, forecast_offset=0, prediction=prediction))
+        group = self._get_group(key, create=False)
+        for name, array in arrays.items():
+            self._create_dataset(group, name, array, auto_chunks=True)
 
     def get_data(self, sample: int, stream: str, forecast_step: int) -> OutputItem:
         """Get datasets for the output item matching the arguments."""
@@ -415,7 +463,9 @@ class ZarrIO:
         """Get datasets for a output item."""
         datasets = self._get_datasets(key)
 
-        return OutputItem(key=key, forecast_offset=self.forecast_offset, **datasets)
+        # latent outputs carry predictions also at forecast step 0 (the encoded state)
+        forecast_offset = 0 if key.stream == LATENT_STREAM else self.forecast_offset
+        return OutputItem(key=key, forecast_offset=forecast_offset, **datasets)
 
     def _get_datasets(self, key: ItemKey):
         group = self._get_group(key, create=False)
@@ -443,19 +493,20 @@ class ZarrIO:
         assert group is not None, f"Zarr group: {item.path} does not exist."
         return group
 
-    def _write_dataset(self, item_group: zarr.Group, dataset: OutputDataset):
+    def _write_dataset(self, item_group: zarr.Group, dataset: OutputDataset, auto_chunks: bool):
         assert dataset.name not in list(item_group.keys()), "No duplication allowed"
         dataset_group = item_group.create_group(dataset.name, attributes=dataset.metadata)
-        self._write_arrays(dataset_group, dataset)
+        self._write_arrays(dataset_group, dataset, auto_chunks=auto_chunks)
 
-    def _write_arrays(self, dataset_group: zarr.Group, dataset: OutputDataset):
+    def _write_arrays(self, dataset_group: zarr.Group, dataset: OutputDataset, auto_chunks: bool):
         for array_name, array in dataset.arrays.items():  # suffix is eg. data or coords
-            self._create_dataset(dataset_group, array_name, array)
+            self._create_dataset(dataset_group, array_name, array, auto_chunks=auto_chunks)
 
-    def _create_dataset(self, group: zarr.Group, name: str, array: NDArray):
+    def _create_dataset(self, group: zarr.Group, name: str, array: NDArray, auto_chunks: bool):
         assert is_ndarray(array), f"Expected ndarray but got: {type(array)}"
 
-        if array.size == 0:  # sometimes for geoinfo
+        # Wide latent vectors need smaller chunks than physical fields.
+        if auto_chunks or array.size == 0:  # sometimes for geoinfo
             chunks = "auto"
         else:
             chunks = _get_chunks(self.output_options, array.shape)
@@ -495,7 +546,8 @@ class ZarrIO:
             msg = f"Data store at: {self._store_path} is empty."
             raise FileNotFoundError(msg) from e
 
-        for stream, candidate in example_sample.groups():
+        candidates = sorted(example_sample.groups(), key=lambda item: item[0] == LATENT_STREAM)
+        for stream, candidate in candidates:
             if any(True for _ in candidate.group_keys()):
                 return sample, example_sample, stream, candidate
 
