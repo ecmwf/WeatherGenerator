@@ -16,7 +16,7 @@ _OPTIMIZER_CLASSES = {"adamw": AdamW, "muon": Muon}
 
 def build_optimizer(model: torch.nn.Module, optimizer_cfg, shared_lr_cfg, kappa: float):
     """
-    Builds the optimizer(s) for a model, according to optimizer_cfg.name ("adamw" or "muon").
+    Builds the optimizer(s) for a module, according to optimizer_cfg.name ("adamw" or "muon").
     Returns an AdamW or Muon instance, exposing .optimizers, .optimizer_names, .lr_cfgs and
     .muon_effective_lr_factor.
     """
