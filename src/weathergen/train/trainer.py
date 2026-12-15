@@ -494,19 +494,20 @@ class Trainer(TrainerBase):
                 )
             self.validate(mini_epoch, self.validation_cfg, self.batch_size_validation_per_gpu)
 
-            is_last_mini_epoch = mini_epoch == self.training_cfg.num_mini_epochs - 1
-            checkpoints_to_save = []
-            if is_last_mini_epoch and self.istep_of_latest_checkpoint != self.cf.general.istep:
-                checkpoints_to_save.append(config.checkpoint_name(-1))
-            if is_last_mini_epoch or (mini_epoch + 1) % keep_checkpoint_every_n_mini_epochs == 0:
-                checkpoints_to_save.append(config.checkpoint_name(mini_epoch))
-            if checkpoints_to_save:
+            if (mini_epoch + 1) % keep_checkpoint_every_n_mini_epochs == 0:
                 if is_root():
                     logger.info(
                         f"Mini_epoch {mini_epoch} of {self.training_cfg.num_mini_epochs}:"
                         " save_model."
                     )
-                self.save_model(checkpoints_to_save)
+                self.save_model(config.checkpoint_name(mini_epoch))
+
+        if mini_epoch_base < self.training_cfg.num_mini_epochs:
+            last_mini_epoch = self.training_cfg.num_mini_epochs - 1
+            if (last_mini_epoch + 1) % keep_checkpoint_every_n_mini_epochs != 0:
+                self.save_model(config.checkpoint_name(last_mini_epoch))
+            if self.istep_of_latest_checkpoint != self.cf.general.istep:
+                self.save_model(config.checkpoint_name(-1), last_mini_epoch=True)
 
         # Without this, NCCL's heartbeat monitor keeps polling a TCPStore whose server has
         # already gone away, and the ranks never exit.
@@ -670,7 +671,7 @@ class Trainer(TrainerBase):
 
             # save model checkpoint (with designation _latest)
             if self.cf.general.istep % self.train_logging.checkpoint == 0:
-                self.save_model([config.checkpoint_name(-1)])
+                self.save_model(config.checkpoint_name(-1))
 
         self.dataset.advance()
 
@@ -829,39 +830,38 @@ class Trainer(TrainerBase):
         else:
             return {}
 
-    def save_model(self, checkpoints: list[str], name=None):
+    def save_model(self, checkpoint: str, name=None, last_mini_epoch: bool = False):
         """
-        Saves the model, with its config, under each of the checkpoint names.
+        Saves the model, with its config, as the checkpoint of the given name.
 
-        The full state dict is gathered and written once, to a temporary file, which is then
-        copied to every name but the last and moved to the last. Each checkpoint file is replaced
-        by a single move, so an interrupted save never leaves a partly written checkpoint behind.
-        Before `latest` is replaced, the older rolling checkpoints move one place back.
+        The full state dict is gathered and written to a temporary file, which then replaces the
+        checkpoint in a single move, so an interrupted save never leaves a partly written
+        checkpoint behind. With last_mini_epoch, nothing is gathered: the checkpoint kept at the
+        end of the last mini-epoch is copied instead. Before `latest` is replaced, the older
+        rolling checkpoints move one place back.
         """
         latest = config.checkpoint_name(-1)
-        if latest in checkpoints:
+        if checkpoint == latest:
             self.istep_of_latest_checkpoint = self.cf.general.istep
-        model_state_dict = self._get_full_model_state_dict()
+        model_state_dict = None if last_mini_epoch else self._get_full_model_state_dict()
 
         if is_root():
             run_id = self.cf.general.run_id
             suffix = f"_{name}" if name is not None else ""
             base_path = config.get_path_model(self.cf)
-            file_tmp = base_path / f"{run_id}{suffix}_tmp.chkpt"
-            torch.save(model_state_dict, file_tmp)
-            for i, checkpoint in enumerate(checkpoints):
-                filename = f"{run_id}_{checkpoint}{suffix}"
-                file_out = base_path / f"{filename}.chkpt"
-                if checkpoint == latest:
-                    self._shift_rolling_checkpoints(base_path)
-                if i < len(checkpoints) - 1:
-                    file_copy = base_path / f"{filename}_tmp.chkpt"
-                    shutil.copyfile(file_tmp, file_copy)
-                    file_copy.replace(file_out)
-                else:
-                    file_tmp.replace(file_out)
-                logger.info(f"Saved model to {file_out}")
-                config.save(self.cf, checkpoint)
+            filename = f"{run_id}_{checkpoint}{suffix}"
+            file_out = base_path / f"{filename}.chkpt"
+            file_tmp = base_path / f"{filename}_tmp.chkpt"
+            if last_mini_epoch:
+                last = config.checkpoint_name(self.training_cfg.num_mini_epochs - 1)
+                shutil.copyfile(base_path / f"{run_id}_{last}{suffix}.chkpt", file_tmp)
+            else:
+                torch.save(model_state_dict, file_tmp)
+            if checkpoint == latest:
+                self._shift_rolling_checkpoints(base_path)
+            file_tmp.replace(file_out)
+            logger.info(f"Saved model to {file_out}")
+            config.save(self.cf, checkpoint)
 
     def _shift_rolling_checkpoints(self, base_path: Path):
         """
