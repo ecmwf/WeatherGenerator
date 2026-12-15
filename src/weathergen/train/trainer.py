@@ -31,7 +31,6 @@ from weathergen.model.model_interface import (
 )
 from weathergen.model.utils import apply_fct_to_blocks, set_to_eval
 from weathergen.train.collapse_monitor import CollapseMonitor
-from weathergen.train.config_checks import RunContext, check_training_config
 from weathergen.train.loss_calculator import LossCalculator
 from weathergen.train.lr_scheduler import LearningRateScheduler
 from weathergen.train.target_and_aux_utils import get_target_aux_calculator
@@ -336,9 +335,6 @@ class Trainer(TrainerBase):
         # general initalization
         self.init(cf, devices)
         cf = self.cf
-        check_training_config(
-            RunContext(cf, self.training_cfg, cf.world_size, self.batch_size_per_gpu)
-        )
 
         device_type = torch.accelerator.current_accelerator()
         self.device = torch.device(f"{device_type}:{cf.local_rank}")

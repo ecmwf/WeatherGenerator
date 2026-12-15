@@ -14,55 +14,10 @@ import numpy as np
 import torch
 from torch.optim.lr_scheduler import ConstantLR, ExponentialLR, LinearLR, OneCycleLR
 
+from weathergen.train.config_checks import schedule_problems
 from weathergen.utils.distributed import is_root
 
 logger = logging.getLogger(__name__)
-
-WARMUP_POLICIES = ("linear", "cosine")
-DECAY_POLICIES = ("linear", "exponential", "cosine", "sqrt", "constant")
-COOLDOWN_POLICIES = ("linear",)
-PARALLEL_SCALING_POLICIES = ("const", "sqrt", "linear")
-
-
-def schedule_problems(lr_cfg, lr_steps: int, lr_steps_origin: str = "") -> list[str]:
-    """
-    List why LearningRateScheduler cannot run lr_cfg for lr_steps optimizer steps.
-
-    The scheduler raises if this list is not empty. The trainer's up-front config checks call it
-    with an estimate of lr_steps, so that a schedule that does not fit fails before data loading
-    and model construction. lr_steps_origin, if given, is appended to the message about the step
-    budget to explain where lr_steps comes from. An empty list means the schedule can run.
-    """
-    problems = []
-    n_warmup = lr_cfg.num_steps_warmup
-    n_cooldown = lr_cfg.num_steps_cooldown
-    if n_warmup < 0 or n_cooldown < 0:
-        problems.append(
-            f"num_steps_warmup ({n_warmup}) and num_steps_cooldown ({n_cooldown})"
-            " must not be negative."
-        )
-    if n_warmup + n_cooldown > lr_steps:
-        problems.append(
-            f"num_steps_warmup ({n_warmup}) + num_steps_cooldown ({n_cooldown}) is more than"
-            f" the {lr_steps} optimizer steps of the run{lr_steps_origin}. Lower them or train"
-            " for more steps."
-        )
-    if n_warmup > 0 and lr_cfg.policy_warmup not in WARMUP_POLICIES:
-        problems.append(f"policy_warmup must be one of {WARMUP_POLICIES}.")
-    if lr_cfg.policy_decay not in DECAY_POLICIES:
-        problems.append(f"policy_decay must be one of {DECAY_POLICIES}.")
-    if lr_cfg.policy_decay == "cosine" and lr_cfg.policy_warmup != "cosine":
-        problems.append("policy_decay 'cosine' requires policy_warmup 'cosine'.")
-    if n_cooldown > 0 and lr_cfg.policy_cooldown not in COOLDOWN_POLICIES:
-        problems.append(f"policy_cooldown must be one of {COOLDOWN_POLICIES}.")
-    if lr_cfg.parallel_scaling_policy not in PARALLEL_SCALING_POLICIES:
-        problems.append(f"parallel_scaling_policy must be one of {PARALLEL_SCALING_POLICIES}.")
-    if lr_cfg.lr_final_decay < lr_cfg.lr_final:
-        problems.append(
-            f"lr_final_decay ({lr_cfg.lr_final_decay}) must not be smaller than"
-            f" lr_final ({lr_cfg.lr_final})."
-        )
-    return problems
 
 
 class LearningRateScheduler:
