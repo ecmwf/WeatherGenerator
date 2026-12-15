@@ -102,9 +102,7 @@ def main() -> None:
                 _logger.exception(f"MPI rank {comm.rank}/{comm.size}: the evaluation failed.")
                 status = 1
     finally:
-        # Shut the loky worker processes of this rank (scoring, plotting) down in an orderly
-        # way: they then release joblib's temporary memmap folders themselves, instead of
-        # leaving them to the resource tracker at interpreter exit.
+        # Shut the loky worker processes of this rank (scoring, plotting) down in an orderly way
         try:
             get_reusable_executor().shutdown(wait=True)
         finally:
