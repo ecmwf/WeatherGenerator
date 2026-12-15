@@ -23,13 +23,7 @@ from omegaconf import DictConfig, OmegaConf, open_dict
 from weathergen.common.logger import init_loggers
 from weathergen.common.paths import _REPO_ROOT
 from weathergen.common.platform_env import get_platform_env
-from weathergen.evaluate.distributed.chunking import (
-    build_plotting_chunk_tasks,
-    build_scoring_chunk_tasks,
-    chunk_colour_ranges,
-    parse_distributed_config,
-    windows,
-)
+from weathergen.evaluate.distributed import chunking
 from weathergen.evaluate.distributed.merge import merge_results
 from weathergen.evaluate.io.csv_reader import CsvReader
 from weathergen.evaluate.io.merge_reader import WeatherGenMergeReader
@@ -427,7 +421,7 @@ def evaluate_from_config(cfg: dict, mlflow_client: MlflowClient | None) -> None:
     mlflow_client:
         Optional MLFlow client for uploading scores.
     """
-    enabled, sample_size, fstep_size = parse_distributed_config(cfg)
+    enabled, sample_size, fstep_size = chunking.parse_distributed_config(cfg)
     if enabled:
         run_chunked(cfg, sample_size, fstep_size, mlflow_client)
         return
@@ -499,7 +493,7 @@ def _run_stream_in_chunks(
     chunk_ranges: list[dict[int, dict]] = []  # colour ranges per scoring chunk, per step
     if stream_cfg.get("evaluation"):
         available = reader.check_availability(stream, mode="evaluation")
-        if len(windows(available.samples, sample_size)) > 1:
+        if len(chunking.windows(available.samples, sample_size)) > 1:
             # means over the samples: not merged across sample chunks (merge_results)
             for option, name in (
                 ("plot_score_maps", "score maps"),
@@ -515,7 +509,7 @@ def _run_stream_in_chunks(
             reader, stream, task["regions"], task["metrics"], plot_score_options, True
         )
         if metrics_to_compute:
-            tasks, responsible = build_scoring_chunk_tasks(
+            tasks, responsible = chunking.build_scoring_chunk_tasks(
                 task,
                 available.samples,
                 available.fsteps,
@@ -556,18 +550,18 @@ def _run_stream_in_chunks(
             plot_ranges = run_tasks(
                 [
                     (
-                        chunk_colour_ranges,
+                        chunking.chunk_colour_ranges,
                         {"task": task, "samples": s, "fsteps": f} | data,
                         f"RUN {run_id} - {stream}: colour ranges of samples {s}, steps {f}",
                     )
-                    for f in windows(available.fsteps, fstep_size)
-                    for s in windows(available.samples, sample_size)
+                    for f in chunking.windows(available.fsteps, fstep_size)
+                    for s in chunking.windows(available.samples, sample_size)
                 ]
             )
             for channel, by_key in merge_colour_ranges(plot_ranges).items():
                 for key, value in by_key.items():
                     colour_ranges.setdefault(channel, {}).setdefault(key, value)
-        tasks = build_plotting_chunk_tasks(
+        tasks = chunking.build_plotting_chunk_tasks(
             task,
             available.samples,
             available.fsteps,
