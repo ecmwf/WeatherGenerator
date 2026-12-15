@@ -232,12 +232,22 @@ def test_load_multiple_overwrites(private_config_file):
     assert contains(cf, expected)
 
 
-@pytest.mark.parametrize("mini_epoch", [None, 0, 1, 2, -1])
-def test_load_existing_config(mini_epoch, private_config_file, config_fresh):
+CHECKPOINTS_OF_MINI_EPOCH_ARGS = [
+    (None, None),
+    (0, "chkpt00000"),
+    (1, "chkpt00001"),
+    (2, "chkpt00002"),
+    (-1, "latest"),
+    (-2, "latest_2"),
+]
+
+
+@pytest.mark.parametrize("mini_epoch,checkpoint", CHECKPOINTS_OF_MINI_EPOCH_ARGS)
+def test_load_existing_config(mini_epoch, checkpoint, private_config_file, config_fresh):
     test_num_mini_epochs = 3000
 
     config_fresh.num_mini_epochs = test_num_mini_epochs  # some specific change
-    config.save(config_fresh, mini_epoch)
+    config.save(config_fresh, checkpoint)
 
     cf = config.load_merge_configs(private_config_file, config_fresh.run_id, mini_epoch)
 
@@ -342,9 +352,9 @@ def test_load_duplicate_streams_same_file(streams_dir):
         config.load_streams(streams_dir)
 
 
-@pytest.mark.parametrize("mini_epoch", [None, 0, 1, 2, -1])  # maybe add -5 as test case
-def test_save(mini_epoch, config_fresh):
-    config.save(config_fresh, mini_epoch)
+@pytest.mark.parametrize("mini_epoch,checkpoint", CHECKPOINTS_OF_MINI_EPOCH_ARGS)
+def test_save(mini_epoch, checkpoint, config_fresh):
+    config.save(config_fresh, checkpoint)
 
     cf = config.load_run_config(config_fresh.run_id, mini_epoch, config_fresh.model_path)
     assert is_equal(cf, config_fresh)

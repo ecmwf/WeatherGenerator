@@ -186,8 +186,8 @@ def load_model(cf, model, device, run_id: str, mini_epoch=-1):
     """
 
     path_run = get_path_model(cf, run_id=run_id)
-    mini_epoch_id = checkpoint_name(-1 if mini_epoch is None else mini_epoch)
-    filename = f"{run_id}_{mini_epoch_id}.chkpt"
+    checkpoint = checkpoint_name(mini_epoch)
+    filename = f"{run_id}_{checkpoint}.chkpt"
 
     params = torch.load(
         path_run / filename, map_location=torch.device("cpu"), mmap=True, weights_only=True

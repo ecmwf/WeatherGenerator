@@ -107,8 +107,8 @@ def load_encoder_from_checkpoint(
     strict=False. Moves the model to the given device afterwards.
     """
     path_run = Path(cf.get("model_path", get_path_model(run_id=teacher_run_id))) / teacher_run_id
-    mini_epoch_id = checkpoint_name(-1 if teacher_mini_epoch is None else teacher_mini_epoch)
-    filename = f"{teacher_run_id}_{mini_epoch_id}.chkpt"
+    checkpoint = checkpoint_name(teacher_mini_epoch)
+    filename = f"{teacher_run_id}_{checkpoint}.chkpt"
 
     params = torch.load(path_run / filename, map_location="cpu", mmap=True, weights_only=True)
 
