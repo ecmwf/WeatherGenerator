@@ -11,11 +11,9 @@
 CF compliant, xarray readable zarr stores for latent outputs.
 
 A store holds one or more named HEALPix latent spaces (e.g. `main`), each with its own cells
-and channels. Auxiliary tokens of a space (e.g. class tokens) are stored as
-additional variables of that space. Layout::
+and channels. Layout::
 
-    Dimensions:  (time, leadtime, realization, cell_<space>, channel_<space>,
-                  <aux>_<space>, bnds, space)
+    Dimensions:  (time, leadtime, realization, cell_<space>, channel_<space>, bnds, space)
     Coordinates:
       * time              (time)              datetime64  start of the source window
       * leadtime          (leadtime)          timedelta64 forecast step * time step
@@ -24,21 +22,19 @@ additional variables of that space. Layout::
         latitude_<space>  (cell_<space>)      float64
         longitude_<space> (cell_<space>)      float64
       * channel_<space>   (channel_<space>)   int64
-      * <aux>_<space>     (<aux>_<space>)     int64       auxiliary token index
       * space             (space)             str         names of the latent spaces
     Data variables:
-        tokens_<space>        (time, leadtime, realization, cell_<space>, channel_<space>)
-        <aux>_tokens_<space>  (time, leadtime, realization, <aux>_<space>, channel_<space>)
-        leadtime_bnds         (leadtime, bnds)    timedelta64 valid window relative to time
+        tokens_<space>  (time, leadtime, realization, cell_<space>, channel_<space>)
+        leadtime_bnds   (leadtime, bnds)    timedelta64 valid window relative to time
 
 The store is written incrementally: samples (= `time` entries) are appended when first seen and
 lead times are written into their region, so that chunked inference can write the lead times
 of a sample in several calls. Not yet written entries are NaN.
 
 By default, the token arrays have one shard per time and realization, which contains all lead
-times and cells / tokens. Within a shard, data is chunked along lead time (one per chunk) and
+times and cells. Within a shard, data is chunked along lead time (one per chunk) and
 cells. Chunks and shards can be configured along the dimensions time, leadtime, realization
-and cell (see CFLatentWriter); channels and auxiliary tokens are always whole.
+and cell (see CFLatentWriter); channels are always whole.
 """
 
 import dataclasses
@@ -85,7 +81,6 @@ class LatentSpace:
         lats: latitudes of the cell centres
         lons: longitudes of the cell centres
         healpix_level: HEALPix level of the cells
-        aux_tokens: auxiliary tokens by name (e.g. class), each (sample, leadtime, n, channel)
     """
 
     tokens: NDArray[np.float32]
@@ -93,21 +88,10 @@ class LatentSpace:
     lats: NDArray[np.float64]
     lons: NDArray[np.float64]
     healpix_level: int
-    aux_tokens: dict[str, NDArray[np.float32]] = dataclasses.field(default_factory=dict)
 
     def __post_init__(self):
         assert self.tokens.ndim == 4, "Expected tokens with shape (sample, leadtime, cell, chs)."
         assert self.tokens.shape[2] == len(self.cells) == len(self.lats) == len(self.lons)
-        for aux in self.aux_tokens.values():
-            assert aux.ndim == 4 and aux.shape[:2] == self.tokens.shape[:2]
-            assert aux.shape[3] == self.tokens.shape[3], "Aux tokens need the space's channels."
-
-    def variables(self, name: str) -> dict[str, tuple[str, NDArray[np.float32]]]:
-        """Token arrays of the space `name` with the name of their token dimension."""
-        variables = {f"tokens_{name}": (f"cell_{name}", self.tokens)}
-        for aux, tokens in self.aux_tokens.items():
-            variables[f"{aux}_tokens_{name}"] = (f"{aux}_{name}", tokens)
-        return variables
 
 
 def _array_dims(array: zarr.Array) -> tuple[str, ...]:
@@ -204,12 +188,11 @@ class CFLatentWriter:
         self._check_cells(root, spaces)
         time_idxs = self._get_time_idxs(root, init_times)
         for name, space in spaces.items():
-            for var, (_, tokens) in space.variables(name).items():
-                array = root[var]
-                # write all lead times of a sample at once since they share one shard
-                for i_sample, t_idx in enumerate(time_idxs):
-                    selection = (t_idx, np.asarray(leadtime_idxs), 0)
-                    array.set_orthogonal_selection(selection, tokens[i_sample])
+            array = root[f"tokens_{name}"]
+            # write all lead times of a sample at once since they share one shard
+            for i_sample, t_idx in enumerate(time_idxs):
+                selection = (t_idx, np.asarray(leadtime_idxs), 0)
+                array.set_orthogonal_selection(selection, space.tokens[i_sample])
 
         zarr.consolidate_metadata(self.store_path)
 
@@ -230,22 +213,17 @@ class CFLatentWriter:
 
         for name, space in spaces.items():
             cell_dim, channel_dim = f"cell_{name}", f"channel_{name}"
-            n_channels = space.tokens.shape[3]
+            n_cells, n_channels = space.tokens.shape[2:]
             coords[cell_dim] = (cell_dim, np.asarray(space.cells, dtype=np.int64))
             coords[channel_dim] = (channel_dim, np.arange(n_channels, dtype=np.int64))
             coords[f"latitude_{name}"] = (cell_dim, np.asarray(space.lats, np.float64))
             coords[f"longitude_{name}"] = (cell_dim, np.asarray(space.lons, np.float64))
-            for aux, tokens in space.aux_tokens.items():
-                coords[f"{aux}_{name}"] = (f"{aux}_{name}", np.arange(tokens.shape[2]))
 
-            for var, (token_dim, tokens) in space.variables(name).items():
-                n_tokens = tokens.shape[2]
-                dims = ("time", "leadtime", "realization", token_dim, channel_dim)
-                data_vars[var] = (dims, np.zeros((0, n_lead, 1, n_tokens, n_channels), np.float32))
-                chunks, shards = self._chunks_and_shards(
-                    n_lead, n_tokens, n_channels, is_cells=token_dim == cell_dim
-                )
-                encoding[var] = {"chunks": chunks, "shards": shards, "_FillValue": np.nan}
+            var = f"tokens_{name}"
+            dims = ("time", "leadtime", "realization", cell_dim, channel_dim)
+            data_vars[var] = (dims, np.zeros((0, n_lead, 1, n_cells, n_channels), np.float32))
+            chunks, shards = self._chunks_and_shards(n_lead, n_cells, n_channels)
+            encoding[var] = {"chunks": chunks, "shards": shards, "_FillValue": np.nan}
 
         bnds = np.stack([self.leadtimes, self.leadtimes + self.window_len], axis=1)
         data_vars["leadtime_bnds"] = (("leadtime", "bnds"), bnds.astype("timedelta64[ns]"))
@@ -257,15 +235,13 @@ class CFLatentWriter:
         ds.to_zarr(self.store_path, mode="w-", encoding=encoding, consolidated=True)
 
     def _chunks_and_shards(
-        self, n_lead: int, n_tokens: int, n_channels: int, is_cells: bool
+        self, n_lead: int, n_cells: int, n_channels: int
     ) -> tuple[tuple[int, ...], tuple[int, ...]]:
-        """Chunk and shard shape of a token array, auxiliary tokens are always whole."""
-        lengths = {"time": None, "leadtime": n_lead, "realization": 1, "cell": n_tokens}
+        """Chunk and shard shape of a token array."""
+        lengths = {"time": None, "leadtime": n_lead, "realization": 1, "cell": n_cells}
         cell_chunk = max(CHUNK_N_VALUES // max(n_channels, 1), 1)
         chunks = {"cell": cell_chunk, **self.chunks}
-        shards = dict(self.shards)
-        if not is_cells:
-            chunks["cell"] = shards["cell"] = -1
+        shards = self.shards
 
         def resolve(size: int, dim: str) -> int:
             length = lengths[dim]
@@ -324,11 +300,6 @@ class CFLatentWriter:
                 long_name="longitude of cell centre",
                 units="degrees_east",
             )
-            for aux in space.aux_tokens:
-                ds[f"{aux}_{name}"].attrs.update(long_name=f"{aux} token index of space {name}")
-                ds[f"{aux}_tokens_{name}"].attrs.update(
-                    long_name=f"latent {aux} tokens of space {name}", units="1"
-                )
 
     @staticmethod
     def _check_cells(root: zarr.Group, spaces: dict[str, LatentSpace]) -> None:

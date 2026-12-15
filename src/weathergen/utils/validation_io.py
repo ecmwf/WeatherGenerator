@@ -463,8 +463,8 @@ def _write_zarr(ctx: _OutputContext, collection: OutputStreamCollection, path: p
                         coords=coords,
                         source_interval=source_interval,
                         valid_time=source_interval.start + latent_step * ctx.time_step,
-                        num_register_tokens=int(cf.get("num_register_tokens", 0)),
-                        num_class_tokens=int(cf.get("num_class_tokens", 0)),
+                        num_aux_tokens=int(cf.get("num_register_tokens", 0))
+                        + int(cf.get("num_class_tokens", 0)),
                     )
 
 
@@ -515,8 +515,7 @@ def _write_cf_latent(ctx: _OutputContext, collection: OutputStreamCollection, pa
         return
 
     cf, val_cfg = ctx.cf, ctx.val_cfg
-    n_reg = int(cf.get("num_register_tokens", 0))
-    n_cls = int(cf.get("num_class_tokens", 0))
+    n_aux = int(cf.get("num_register_tokens", 0)) + int(cf.get("num_class_tokens", 0))
     time_step = ctx.time_step
     # one lead time per forecast step plus lead time 0, reserved for the initial encoded state
     leadtimes = np.arange(len(ctx.batch.get_output_idxs()) + 1) * time_step
@@ -553,13 +552,9 @@ def _write_cf_latent(ctx: _OutputContext, collection: OutputStreamCollection, pa
         # (leadtime, token, channel)
         tokens = np.stack([ctx.latents[step][i_sample]["tokens"] for step in latent_steps])
 
-        # auxiliary tokens are packed in front of the cell tokens: register, then class tokens;
-        # register tokens are not written
-        aux_tokens = {}
-        if tokens.shape[1] == len(cells) + n_reg + n_cls:
-            if n_cls > 0:
-                aux_tokens["class"] = tokens[None, :, n_reg : n_reg + n_cls]
-            tokens = tokens[:, n_reg + n_cls :]
+        # register and class tokens are packed in front of the cell tokens and are not written
+        if tokens.shape[1] == len(cells) + n_aux:
+            tokens = tokens[:, n_aux:]
         elif tokens.shape[1] != len(cells):
             msg = f"Number of latent tokens {tokens.shape[1]} does not match {len(cells)} cells."
             raise ValueError(msg)
@@ -570,7 +565,6 @@ def _write_cf_latent(ctx: _OutputContext, collection: OutputStreamCollection, pa
             lats=coords[selection, 0],
             lons=coords[selection, 1],
             healpix_level=int(cf.healpix_level),
-            aux_tokens=aux_tokens,
         )
 
         init_time = np.array([ctx.source_intervals[i_sample].start])
@@ -631,8 +625,8 @@ def get_latent_output(batch, model_output) -> dict[int, list[dict[str, npt.NDArr
             if name == "posteriors":
                 continue
             if isinstance(value, LatentState):
-                # register tokens are not written
-                fields = {"tokens": value.z_pre_norm, "class_token": value.class_token}
+                # register and class tokens are not written
+                fields = {"tokens": value.z_pre_norm}
             else:
                 fields = {name: value}
             arrays.update(

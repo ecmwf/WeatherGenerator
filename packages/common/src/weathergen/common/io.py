@@ -413,15 +413,14 @@ class ZarrIO:
         coords: NDArray,
         source_interval: TimeRange,
         valid_time: NPDT64,
-        num_register_tokens: int = 0,
-        num_class_tokens: int = 0,
+        num_aux_tokens: int = 0,
     ) -> None:
         """Write spatial tokens as a prediction dataset with ``latent_<index>`` channels.
 
         Read predictions with ``get_data(sample, LATENT_STREAM, forecast_step)``.
-        Packed register/class tokens are split off and register tokens are discarded; explicit
-        arrays take precedence. Nonspatial tokens and head outputs remain auxiliary arrays in the
-        item group. Missing spatial coordinates, collisions and array write failures raise.
+        The `num_aux_tokens` register/class tokens packed in front of the spatial tokens are
+        discarded. Head outputs remain auxiliary arrays in the item group. Missing spatial
+        coordinates, collisions and array write failures raise.
         """
         assert not self.read_only, "Cannot write to a read-only store."
         arrays = {name: np.asarray(array) for name, array in latents.items()}
@@ -429,11 +428,8 @@ class ZarrIO:
         if coords is None or tokens.ndim != 2:
             raise ValueError("Spatial latent output requires coordinates and 2D tokens.")
         coords = np.asarray(coords, dtype=np.float32)
-        num_extra_tokens = num_register_tokens + num_class_tokens
-        if len(tokens) == len(coords) + num_extra_tokens:
-            if num_class_tokens:
-                arrays.setdefault("class_token", tokens[num_register_tokens:num_extra_tokens])
-            tokens = tokens[num_extra_tokens:]
+        if len(tokens) == len(coords) + num_aux_tokens:
+            tokens = tokens[num_aux_tokens:]
         if coords.shape != (len(tokens), 2):
             raise ValueError("Spatial latent tokens and coordinates must have matching lengths.")
         key = ItemKey(sample, forecast_step, LATENT_STREAM)
