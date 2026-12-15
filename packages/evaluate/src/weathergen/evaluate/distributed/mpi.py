@@ -29,8 +29,8 @@ import sys
 from joblib.externals.loky import get_reusable_executor
 from mpi4py import MPI
 from omegaconf import open_dict
-from weathergen.common.logger import init_loggers
 
+from weathergen.common.logger import init_loggers
 from weathergen.evaluate.distributed.chunking import parse_distributed_config
 from weathergen.evaluate.distributed.runner import run_mpi
 from weathergen.evaluate.run_evaluation import (
