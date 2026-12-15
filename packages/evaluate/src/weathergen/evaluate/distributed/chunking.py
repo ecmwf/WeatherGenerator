@@ -25,7 +25,7 @@ import logging
 
 import omegaconf as oc
 
-from weathergen.evaluate.plotting.colour_ranges import configured_colour_range
+from weathergen.evaluate.plotting.colour_ranges import configured_colour_range, data_colour_ranges
 from weathergen.evaluate.utils.config_compat import _split_entry, parse_data_plots
 
 _logger = logging.getLogger(__name__)
@@ -240,3 +240,30 @@ def build_plotting_chunk_tasks(
         for fstep_window in fstep_windows
         for sample_window in sample_windows
     ]
+
+
+def chunk_colour_ranges(
+    task: dict, samples: list[int], fsteps: list[int], channels: list[str], ensemble: list[str]
+) -> dict[str, dict]:
+    """``data_colour_ranges`` of one chunk of the *task*'s (run, stream), loaded here.
+
+    A task of ``run_tasks`` like the chunk tasks (``_run_stream_in_chunks``), run wherever
+    they run.  The reader comes from ``run_evaluation.get_reader``, reached through the
+    module at call time: ``run_evaluation`` imports this module, so the name cannot be
+    imported here at load time.
+    """
+    from weathergen.evaluate import run_evaluation
+
+    run_id, run, stream = task["run_id"], task["run"], task["stream"]
+    reader = run_evaluation.get_reader(
+        run.get("type", "zarr"),
+        run,
+        run_id,
+        task["private_paths"],
+        task["regions"],
+        task["metrics"],
+    )
+    data = reader.get_data(
+        stream, fsteps=fsteps, samples=samples, channels=channels, ensemble=ensemble
+    )
+    return data_colour_ranges(data.target, data.prediction, channels)

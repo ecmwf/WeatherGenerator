@@ -26,6 +26,7 @@ from weathergen.common.platform_env import get_platform_env
 from weathergen.evaluate.distributed.chunking import (
     build_plotting_chunk_tasks,
     build_scoring_chunk_tasks,
+    chunk_colour_ranges,
     parse_distributed_config,
     windows,
 )
@@ -587,30 +588,6 @@ def _run_stream_in_chunks(
     score_maps = computed if plot_score_options.get("plot_score_maps", False) else {}
     run_tasks([(finish_stream, task | {"computed": score_maps}, finish)])
     return run_id, stream, results, {}
-
-
-def chunk_colour_ranges(
-    task: dict, samples: list[int], fsteps: list[int], channels: list[str], ensemble: list[str]
-) -> dict[str, dict]:
-    """``data_colour_ranges`` of one chunk of the *task*'s (run, stream), loaded here.
-
-    Belongs in ``plotting.colour_ranges`` with the rest of the family; it is here only for
-    ``get_reader``, which moves out of this module with the rank-sample map of the tasks
-    (plan §4.1, in the next PR), and this function with it.
-    """
-    run_id, run, stream = task["run_id"], task["run"], task["stream"]
-    reader = get_reader(
-        run.get("type", "zarr"),
-        run,
-        run_id,
-        task["private_paths"],
-        task["regions"],
-        task["metrics"],
-    )
-    data = reader.get_data(
-        stream, fsteps=fsteps, samples=samples, channels=channels, ensemble=ensemble
-    )
-    return data_colour_ranges(data.target, data.prediction, channels)
 
 
 def finish_stream(
