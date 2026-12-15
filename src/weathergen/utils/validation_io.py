@@ -134,7 +134,7 @@ class OutputStreamCollection:
         streams: Names of the streams to write, `latent` for latent outputs.
         filename: Name of the output file, used as {name} in config.get_path_results.
         writer: Writer used for the collection (zarr or cf_latent).
-        options: Additional writer-specific options (e.g. title or spatial_subset for cf_latent).
+        options: Additional writer-specific options (e.g. title, chunks or shards for cf_latent).
     """
 
     streams: list[str]
@@ -519,7 +519,6 @@ def _write_cf_latent(ctx: _OutputContext, collection: OutputStreamCollection, pa
     time_step = ctx.time_step
     # one lead time per forecast step plus lead time 0, reserved for the initial encoded state
     leadtimes = np.arange(len(ctx.batch.get_output_idxs()) + 1) * time_step
-    spatial_subset = collection.options.get("spatial_subset", None)
     run_id = config.get_run_id_from_config(cf)
 
     attrs = {
@@ -531,8 +530,6 @@ def _write_cf_latent(ctx: _OutputContext, collection: OutputStreamCollection, pa
     }
     if collection.options.get("title") is not None:
         attrs["title"] = collection.options["title"]
-    if spatial_subset is not None:
-        attrs["wg_spatial_subset"] = spatial_subset
 
     writer = CFLatentWriter(
         path,
@@ -547,7 +544,6 @@ def _write_cf_latent(ctx: _OutputContext, collection: OutputStreamCollection, pa
     # latent tokens always cover all HEALPix cells (masked cells included)
     coords = _get_healpix_coords(int(cf.healpix_level))
     cells = np.arange(len(coords), dtype=np.int64)
-    selection = _select_cells(coords, spatial_subset)
     for i_sample in range(len(ctx.batch.get_source_samples().get_samples())):
         # (leadtime, token, channel)
         tokens = np.stack([ctx.latents[step][i_sample]["tokens"] for step in latent_steps])
@@ -560,28 +556,15 @@ def _write_cf_latent(ctx: _OutputContext, collection: OutputStreamCollection, pa
             raise ValueError(msg)
 
         space = LatentSpace(
-            tokens[None, :, selection],
-            cells[selection],
-            lats=coords[selection, 0],
-            lons=coords[selection, 1],
+            tokens[None],
+            cells,
+            lats=coords[:, 0],
+            lons=coords[:, 1],
             healpix_level=int(cf.healpix_level),
         )
 
         init_time = np.array([ctx.source_intervals[i_sample].start])
         writer.write(init_time, latent_steps, {LATENT_SPACE_NAME: space})
-
-
-def _select_cells(coords: npt.NDArray, spatial_subset: dict | None) -> npt.NDArray:
-    """Boolean selection of the cells within the bounds of the spatial subset (if any)."""
-    if spatial_subset is None:
-        return np.ones(len(coords), dtype=bool)
-    bounds = spatial_subset["bounds"]
-    lats, lons = coords[:, 0], coords[:, 1]
-    sel = (lats >= bounds["south"]) & (lats <= bounds["north"])
-    west, east = bounds["west"], bounds["east"]
-    # bounds crossing the date line, e.g. west=170, east=-170
-    sel_lon = (lons >= west) & (lons <= east) if west <= east else (lons >= west) | (lons <= east)
-    return sel & sel_lon
 
 
 _WRITERS: dict[
