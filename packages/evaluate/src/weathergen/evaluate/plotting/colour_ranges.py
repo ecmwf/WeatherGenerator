@@ -84,7 +84,7 @@ def merge_colour_ranges(chunks: list[dict[str, dict]]) -> dict[str, dict]:
             into = merged.setdefault(channel, {})
             for key, value in by_key.items():
                 reduce = np.fmin if key.endswith("vmin") else np.fmax
-                into[key] = value if key not in into else reduce(into[key], value)
+                into[key] = float(value if key not in into else reduce(into[key], value))
     return merged
 
 
