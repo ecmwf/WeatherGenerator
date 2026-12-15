@@ -183,7 +183,7 @@ class StreamData:
         Delete decoder coordinates for the specified target steps
         """
         for step in target_steps:
-            self.target_coords[step] = torch.empty(0)
+            self.target_coords[step] = torch.empty(0, dtype=torch.float32)
             self.target_coords_lens[step] = torch.empty(0, dtype=torch.int32)
 
     def add_source(
