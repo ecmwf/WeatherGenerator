@@ -185,7 +185,7 @@ override-dependencies = ["nvidia-nccl-cu12>=2.29; sys_platform == 'linux'"]
 # and we rely on newer options (extra-build-dependencies)
 # over revisions, causing reformats to happen without reason.
 # Also, relatively recent versions are required to support workspaces.
-required-version = ">=0.10.0"
+required-version = "==0.13.7"
 
 # The supported environments
 # TODO: add macos and windows (CPU only, for running tests)
