@@ -41,7 +41,7 @@ def freeze_weights(block):
 
 
 def reset_weights(block):
-    block_name = getattr(block, "name", type(block).__name__)
+    block_name = block.name if hasattr(block, "name") else type(block).__name__
     if hasattr(block, "reset_parameters"):
         logger.info(f"Reset weights of block {block_name}")
         block.reset_parameters()
