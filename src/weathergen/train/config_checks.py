@@ -79,10 +79,13 @@ def schedule_problems(lr_cfg, lr_steps: int, lr_steps_origin: str = "") -> list[
 
 
 def check_logging_frequencies(cf: DictConfig, world_size: int) -> list[str]:
-    """The terminal and metrics logging frequencies are positive numbers of batches."""
+    """
+    The terminal and metrics logging frequencies and the checkpoint frequency of `_latest`
+    are positive numbers of batches.
+    """
     problems = []
     train_logging = cf.get("train_logging") or {}
-    for key in ("terminal", "metrics"):
+    for key in ("terminal", "metrics", "checkpoint"):
         value = train_logging.get(key)
         if not is_positive_int(value):
             problems.append(f"train_logging.{key} must be a positive integer, got {value!r}.")

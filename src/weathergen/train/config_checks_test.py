@@ -51,11 +51,12 @@ def test_batch_size_shortens_the_run():
 def test_all_problems_reported_together():
     message = problems_of(
         {
-            "train_logging": {"metrics": 0},
+            "train_logging": {"metrics": 0, "checkpoint": None},
             "training_config": {"num_mini_epochs": 1, "samples_per_mini_epoch": 64},
         }
     )
     assert "train_logging.metrics must be a positive integer, got 0." in message
+    assert "train_logging.checkpoint must be a positive integer, got None." in message
     assert "num_steps_warmup" in message
 
 
