@@ -215,6 +215,11 @@ def _validate_collection(collection: OutputStreamCollection, stream_names: list[
             raise ValueError(f"Unknown output streams {unknown} in collection {collection}")
 
 
+def is_latent_output_requested(val_cfg) -> bool:
+    """Check if latent outputs are requested in any output stream collection."""
+    return any(LATENT_STREAM in c.streams for c in get_output_collections(val_cfg))
+
+
 @dataclasses.dataclass
 class _PhysicalOutput:
     """Physical predictions and targets for all streams, see io.OutputBatchData."""
@@ -517,7 +522,7 @@ def _write_cf_latent(ctx: _OutputContext, collection: OutputStreamCollection, pa
     cf, val_cfg = ctx.cf, ctx.val_cfg
     n_aux = int(cf.get("num_register_tokens", 0)) + int(cf.get("num_class_tokens", 0))
     time_step = ctx.time_step
-    # one lead time per forecast step plus lead time 0, reserved for the initial encoded state
+    # lead time 0 for the encoded initial state plus one lead time per forecast step
     leadtimes = np.arange(len(ctx.batch.get_output_idxs()) + 1) * time_step
     run_id = config.get_run_id_from_config(cf)
 
@@ -593,8 +598,8 @@ def get_latent_output(batch, model_output) -> dict[int, list[dict[str, npt.NDArr
     """
     Collect per-sample latent arrays of the forecast steps computed in this chunk.
 
-    Keys are latent steps, i.e. the number of forecast engine calls; latent step 0 is reserved
-    for the initial encoded state.
+    Keys are latent steps, i.e. the number of forecast engine calls; latent step 0 is the
+    encoded initial state (if stored, see the with_encoded_state argument of Model.forward).
     """
     forecast_offset = batch.get_output_idxs()[0]
     n_samples = len(batch.get_source_samples().get_samples())

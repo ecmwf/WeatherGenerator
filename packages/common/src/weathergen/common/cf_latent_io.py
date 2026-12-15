@@ -95,11 +95,8 @@ class LatentSpace:
 
 
 def _array_dims(array: zarr.Array) -> tuple[str, ...]:
-    """Dimension names of a zarr array written by xarray (zarr v2 or v3)."""
-    dims = getattr(array.metadata, "dimension_names", None)
-    if dims is None:
-        dims = array.attrs.get("_ARRAY_DIMENSIONS", ())
-    return tuple(dims)
+    """Dimension names of a zarr array (the store is always zarr v3 since it uses sharding)."""
+    return tuple(array.metadata.dimension_names or ())
 
 
 def _check_sizes(sizes: dict[str, int], name: str) -> dict[str, int]:
