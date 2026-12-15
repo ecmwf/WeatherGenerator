@@ -32,19 +32,21 @@ class TargetCoords:
     def __init__(self, healpix_level: int):
         ref = torch.tensor([1.0, 0.0, 0.0])
 
+        # healpix cell vertices and center with respective rotation matrices
         verts00, verts00_rots = healpix_verts_rots(healpix_level, 0.0, 0.0)
         verts10, verts10_rots = healpix_verts_rots(healpix_level, 1.0, 0.0)
         verts11, verts11_rots = healpix_verts_rots(healpix_level, 1.0, 1.0)
         verts01, verts01_rots = healpix_verts_rots(healpix_level, 0.0, 1.0)
         vertsmm, vertsmm_rots = healpix_verts_rots(healpix_level, 0.5, 0.5)
-        self.hpy_verts_rots_target = [
-            verts00_rots.to(torch.float32),
-            verts10_rots.to(torch.float32),
-            verts11_rots.to(torch.float32),
-            verts01_rots.to(torch.float32),
-            vertsmm_rots.to(torch.float32),
-        ]
+        self.cell_points_rots = {
+            "south_vertex": verts00_rots.to(torch.float32),
+            "east_vertex": verts10_rots.to(torch.float32),
+            "north_vertex": verts11_rots.to(torch.float32),
+            "west_vertex": verts01_rots.to(torch.float32),
+            "center": vertsmm_rots.to(torch.float32),
+        }
 
+        # transformations to rotate and get relative cell positions to each reference point
         transforms = [
             ([verts10, verts11, verts01, vertsmm], verts00_rots),
             ([verts00, verts11, verts01, vertsmm], verts10_rots),
@@ -66,12 +68,11 @@ class TargetCoords:
             t2 = ref - t1
             verts_local.append(t2)
 
+        # positions of the other 4 cell points relative to each of the 5 cell points
         self.hpy_verts_local_target = torch.stack(verts_local).transpose(0, 1)
         # compute normalization factors
         self.hpy_verts_diff_mean = self.hpy_verts_local_target.mean(axis=(0, 1, 2))
         self.hpy_verts_diff_std = self.hpy_verts_local_target.std(axis=(0, 1, 2))
-
-        self.hpy_verts_local_target = self.hpy_verts_local_target.flatten(2, 3)
 
         # add local coords wrt to center of neighboring cells
         # (since the neighbors are used in the prediction)
@@ -91,7 +92,7 @@ class TargetCoords:
         )
 
     @staticmethod
-    def get_size(stream_info, geoinfo_size: int) -> int:
+    def get_size(stream_info) -> int:
         """Number of target coords features, based on the features specified in the stream config"""
 
         features_per_stream = 0
@@ -105,7 +106,7 @@ class TargetCoords:
         features_per_stream += 5
 
         # geoinfo channels
-        features_per_stream += geoinfo_size
+        features_per_stream += len(stream_info["geoinfo_channels"])
 
         # absolute coordinates
         abs_coords = target_coords_cfg.get("abs_coords", False)
@@ -150,7 +151,9 @@ class TargetCoords:
         geoinfo, absolute coords (if enabled) and local coords, in this order.
         """
 
+        # target points from lat/lon to xyz on the unit sphere
         target_coords = s2tor3(*theta_phi_to_standard_coords(coords))
+        # tuple of tensors with the target points of each healpix cell, <points in cell, 3> each
         tcs = torch.split(target_coords, masked_points_per_cell.tolist())
 
         if target_coords.shape[0] == 0:
@@ -189,88 +192,53 @@ class TargetCoords:
 
         # local coords: each flag enabled in the stream config adds its features
         tcoords_features.extend(
-            self.compute_local_coords(target_coords_cfg.get("local_coords", {}), tcs)
+            self.compute_local_coords(
+                target_coords_cfg.get("local_coords", {}), tcs, masked_points_per_cell
+            )
         )
 
         return torch.cat(tcoords_features, dim=-1).to(torch.float32)
 
-    def compute_local_coords(self, local_coords_cfg, tcs):
+    def compute_local_coords(self, local_coords_cfg, tcs, points_per_cell):
         """Compute local coordinates for target coords.
         Each set enabled in local_coords_cfg adds its features.
         """
 
-        local_coords = []
-        verts00_rots, verts10_rots, verts11_rots, verts01_rots, vertsmm_rots = (
-            self.hpy_verts_rots_target
-        )
         ref = torch.tensor([1.0, 0.0, 0.0])
 
-        # points of healpix cell
-        cell_points_rots = {
-            "south_vertex": verts00_rots,
-            "east_vertex": verts10_rots,
-            "north_vertex": verts11_rots,
-            "west_vertex": verts01_rots,
-            "center": vertsmm_rots,
-        }
-
+        # reference points selected in the stream config
         ref_points = local_coords_cfg.get("relative_to_reference_point", "all")
         if ref_points == "all":
-            ref_points = list(cell_points_rots.keys())
+            ref_points = list(self.cell_points_rots.keys())
         elif ref_points is False:
             ref_points = []
-        assert all(p in cell_points_rots for p in ref_points), f"Invalid points: {ref_points}"
+        assert all(p in self.cell_points_rots for p in ref_points), f"Invalid points: {ref_points}"
 
-        vls = None
-        if local_coords_cfg.get("cell_shape", True) is True:
-            # positions of the points of healpix cell wrt each other
-            tcs_lens = torch.tensor([tt.shape[0] for tt in tcs], dtype=torch.int32)
-            tcs_lens_mask = tcs_lens > 0
-            tcs_lens = tcs_lens[tcs_lens_mask]
-
-            vls = torch.cat(
-                [
-                    vl.repeat([tt, 1, 1])
-                    for tt, vl in zip(
-                        tcs_lens, self.hpy_verts_local_target[tcs_lens_mask], strict=False
-                    )
-                ],
-                0,
-            )
-            # Normalization
-            if local_coords_cfg.get("normalization", True):
-                vls = (
-                    vls.reshape(*vls.shape[:2], 4, 3) - self.hpy_verts_diff_mean
-                ) / self.hpy_verts_diff_std
-                vls = vls.flatten(2, 3)
-
-        # per cell point: position, then cell shape (order for backward compatibility)
-        for i, (point, rots) in enumerate(cell_points_rots.items()):
+        # for each cell point: positions of the target points relative to it, then cell shape
+        # (order for backward compatibility)
+        local_coords = []
+        for i, (point, rots) in enumerate(self.cell_points_rots.items()):
             if point in ref_points:
-                lcoord = ref - locs_to_cell_coords_ctrs(rots, tcs)
+                # positions of the target points relative to this cell point
+                local_coords.append(ref - locs_to_cell_coords_ctrs(rots, tcs))
 
-                # Normalization
-                if local_coords_cfg.get("normalization", True):
-                    lcoord = (lcoord - self.hpy_verts_diff_mean) / self.hpy_verts_diff_std
+            if local_coords_cfg.get("cell_shape", True) is True:
+                # positions of the other 4 cell points relative to this cell point
+                cell_shape = self.hpy_verts_local_target[:, i]
+                local_coords.append(cell_shape.repeat_interleave(points_per_cell, dim=0))
 
-                local_coords.append(lcoord)
-
-            if vls is not None:
-                local_coords.append(vls[:, i])
-
+        # positions of the target points relative to the centers of the 8 neighboring cells
+        nbor_local_coords = []
         if local_coords_cfg.get("relative_to_nbors", True) is True:
-            # position of target points wrt centers of neighboring healpix cells
-            tcs_ctrs = torch.cat(
-                [ref - torch.cat(locs_to_ctr_coords(c, tcs)) for c in self.hpy_nctrs_target], -1
-            )
+            nbor_local_coords = [
+                ref - torch.cat(locs_to_ctr_coords(c, tcs)) for c in self.hpy_nctrs_target
+            ]
 
-            # Normalization
-            if local_coords_cfg.get("normalization", True):
-                tcs_ctrs = (
-                    tcs_ctrs.reshape(tcs_ctrs.shape[0], 8, 3) - (2 * self.hpy_verts_diff_mean)
-                ) / (2 * self.hpy_verts_diff_std)
-                tcs_ctrs = tcs_ctrs.flatten(1, 2)
+        # normalization, neighbors with twice the spread
+        if local_coords_cfg.get("normalization", True):
+            mean, std = self.hpy_verts_diff_mean, self.hpy_verts_diff_std
+            local_coords = [(coords - mean) / std for coords in local_coords]
+            nbor_local_coords = [(coords - 2 * mean) / (2 * std) for coords in nbor_local_coords]
 
-            local_coords.append(tcs_ctrs)
-
-        return local_coords
+        # flatten xyz, e.g. cell shape <points, 4, 3> -> <points, 12>
+        return [coords.flatten(1) for coords in local_coords + nbor_local_coords]
