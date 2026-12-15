@@ -88,7 +88,7 @@ def collect_datasources(stream_datasets: list, idx: int, type: str, rng) -> IORe
 
 @dataclasses.dataclass
 class _Stream:
-    info: Config
+    stream_info: Config
     readers: list[DataReaderBase]
 
 
@@ -272,6 +272,7 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
 
             stream_info[str(self._stage) + "_source_channels"] = ds.source_channels
             stream_info[str(self._stage) + "_target_channels"] = ds.target_channels
+            stream_info["geoinfo_channels"] = ds.geoinfo_channels
             stream_info["target_channel_weights"] = (
                 ds.target_channel_weights
                 if ds.target_channel_weights is not None
@@ -369,7 +370,7 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
 
     def get_targets_coords_size(self):
         return [
-            self.tokenizer.target_coords.get_size(ds.info, ds.readers[0].get_geoinfo_size())
+            self.tokenizer.target_coords.get_size(ds.stream_info)
             for ds in self.streams_datasets.values()
         ]
 
@@ -619,7 +620,7 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
         """
         masks = {}
         for stream_name, stream_data in self.streams_datasets.items():
-            stream_info = stream_data.info
+            stream_info = stream_data.stream_info
             # Build source and target sample masks
             masks[stream_name] = self.tokenizer.build_samples_for_stream(
                 training_mode,
@@ -689,7 +690,7 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
 
         # for all streams
         for stream_name, stream_data in self.streams_datasets.items():
-            stream_info, stream_ds = stream_data.info, stream_data.readers
+            stream_info, stream_ds = stream_data.stream_info, stream_data.readers
             (target_masks, source_masks, source_to_target) = masks_streams[stream_name]
 
             # max number of input steps
