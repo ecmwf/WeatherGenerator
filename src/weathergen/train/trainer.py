@@ -660,8 +660,7 @@ class Trainer(TrainerBase):
             self.cf.general.istep += 1
 
             # save model checkpoint (with designation _latest)
-            checkpoint_every = self.train_logging.get("checkpoint")
-            if checkpoint_every and self.cf.general.istep % checkpoint_every == 0:
+            if self.cf.general.istep % self.train_logging.checkpoint == 0:
                 self.save_model(-1)
 
         self.dataset.advance()
