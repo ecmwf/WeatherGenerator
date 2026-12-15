@@ -13,7 +13,6 @@ from weathergen.train.target_and_aux_module_base import (
 
 class DiffusionLatentTargetEncoder(TargetAndAuxModuleBase):
     def __init__(self, cf, encoder, is_model_sharded=True):
-        # Todo: make sure this is a frozen clone or forward without gradients in compute()
         self.cf = cf
         self.encoder = encoder
 
@@ -34,7 +33,6 @@ class DiffusionLatentTargetEncoder(TargetAndAuxModuleBase):
         It operates via the state_dict to be able to deal with sharded tensors in case
         FSDP2 is used.
         """
-        # TODO: This needs fixing, might need to use apply_fct_to_blocks as in init()
 
         self.encoder.to_empty(device="cuda")
         for p in self.encoder.parameters():
@@ -64,15 +62,13 @@ class DiffusionLatentTargetEncoder(TargetAndAuxModuleBase):
         )
         noise_level = sample_meta_info["noise_level"]
 
-        # TODO: check if there are scenarios where the encoder needs to be set to eval
         with torch.no_grad():
-            self.encoder.encoder.eval()  # NOTE: might be redundant
+            self.encoder.encoder.eval()
             tokens, posteriors, intermediates = self.encoder.encoder(
                 model_params=model_params, batch=batch
             )
             shape = (len(batch), batch.get_num_source_steps(), *tokens.shape[1:])
             tokens_multi = tokens.reshape(shape)
-        # NOTE: must not set to train afterwards unless it was already in train
 
         output_idxs = batch.get_output_idxs()
         assert len(output_idxs) > 0
