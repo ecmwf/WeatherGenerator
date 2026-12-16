@@ -127,8 +127,8 @@ def evaluate_multi_stream_results(run_id):
                                 ],
                             },
                         },
-                        "SurfaceCombined": {
-                            "channels": ["obsvalue_t2m_0"],
+                        "GHCNH": {
+                            "channels": ["obsvalue_temperature"],
                             "evaluation": {"forecast_steps": "all", "sample": "all"},
                             "plotting": {
                                 "sample": [0, 1],
@@ -196,12 +196,12 @@ def assert_stream_losses_below_threshold(run_id, stage="train"):
         "train": {
             "ERA5": 0.5,
             "NPPATMS": 0.6,
-            "SurfaceCombined": 0.6,
+            "GHCNH": 0.6,
         },
         "val": {
             "ERA5": 0.2,
             "NPPATMS": 0.5,
-            "SurfaceCombined": 0.5,
+            "GHCNH": 0.5,
         },
     }
 

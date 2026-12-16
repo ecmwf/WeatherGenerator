@@ -1,7 +1,10 @@
-SurfaceCombined :
+GHCNH :
   type : obs
   stream_id: 2
-  filenames : ['observations-ea-ofb-0001-1979-2025-combined-surface-v5.zarr']
+  filenames : ['observations-noaa-ghcnh-1979-2025-qc-v2.zarr']
+  coords_channels : ['latitude', 'longitude']
+  source : ['obsvalue_temperature', 'obsvalue_dew_point_temperature', 'obsvalue_station_level_pressure', 'obsvalue_u', 'obsvalue_v']
+  target : ['obsvalue_temperature', 'obsvalue_dew_point_temperature', 'obsvalue_station_level_pressure', 'obsvalue_u', 'obsvalue_v']
   geoinfo_channels : ['cos_local_time', 'sin_local_time', 'cos_julian_day', 'sin_julian_day']
   loss_weight : 1.0
   masking_rate : 0.6
