@@ -183,7 +183,7 @@ class StreamData:
         Delete decoder coordinates for the specified target steps
         """
         for step in target_steps:
-            self.target_coords[step] = torch.empty(0)
+            self.target_coords[step] = torch.empty(0, dtype=torch.float32)
             self.target_coords_lens[step] = torch.empty(0, dtype=torch.int32)
 
     def add_source(
@@ -369,10 +369,9 @@ class StreamData:
         """
 
         # cat over forecast steps
-        is_empty = torch.cat(self.target_coords_lens).sum() == 0
-        if self.stage == TRAIN:
-            is_empty = is_empty and torch.cat(self.target_tokens).sum() == 0
-        return is_empty
+        target_coords_empty = torch.cat(self.target_coords_lens).sum() == 0
+        target_tokens_empty = torch.cat(self.target_tokens).sum() == 0
+        return target_coords_empty and target_tokens_empty
 
     def source_empty(self) -> bool:
         """

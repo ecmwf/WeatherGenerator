@@ -13,7 +13,8 @@ import torch
 from flash_attn import flash_attn_func, flash_attn_varlen_func
 from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 
-from weathergen.model.norms import AdaLayerNorm, RMSNorm
+from weathergen.model.layers import LinearNormConditioning
+from weathergen.model.norms import AdaLayerNorm, AdaLNZero, RMSNorm
 from weathergen.model.positional_encoding import rotary_pos_emb_2d
 
 """
@@ -22,6 +23,18 @@ Attention blocks used by WeatherGenerator.
 Some blocks optionally apply 2D RoPE. When enabled, the caller must provide per-token 2D
 coordinates aligned with the token order (lat, lon in radians).
 """
+
+
+def _apply_xsa(attn_out: torch.Tensor, self_values: torch.Tensor) -> torch.Tensor:
+    attn_out_float = attn_out.float()
+    self_values_float = self_values.float()
+    denom = (
+        self_values_float.pow(2)
+        .sum(dim=-1, keepdim=True)
+        .clamp_min(torch.finfo(self_values_float.dtype).eps)
+    )
+    proj = (attn_out_float * self_values_float).sum(dim=-1, keepdim=True) / denom
+    return (attn_out_float - (proj * self_values_float)).to(attn_out.dtype)
 
 
 class MultiSelfAttentionHeadVarlen(torch.nn.Module):
@@ -41,6 +54,8 @@ class MultiSelfAttentionHeadVarlen(torch.nn.Module):
         norm_eps=1e-5,
         attention_dtype=torch.bfloat16,
         with_2d_rope=False,
+        use_xsa=False,
+        rope_2d_base=10000.0,
     ):
         super(MultiSelfAttentionHeadVarlen, self).__init__()
 
@@ -49,7 +64,9 @@ class MultiSelfAttentionHeadVarlen(torch.nn.Module):
         self.with_flash = with_flash
         self.softcap = softcap
         self.with_residual = with_residual
+        self.use_xsa = use_xsa
         self.with_2d_rope = with_2d_rope
+        self.rope_2d_base = rope_2d_base
 
         assert dim_embed % num_heads == 0
         self.dim_head_proj = dim_embed // num_heads if dim_head_proj is None else dim_head_proj
@@ -84,7 +101,7 @@ class MultiSelfAttentionHeadVarlen(torch.nn.Module):
 
         assert with_flash, "Only flash attention supported at the moment"
 
-    def forward(self, x, x_lens, ada_ln_aux=None, coords=None, max_lens=None):
+    def forward(self, x, x_lens, ada_ln_aux=None, coords=None, max_lens=None, **kwargs):
         # max_lens (q, kv) as python ints, passed in by the caller,
         # else computed here with a gpu to cpu sync
         if self.with_residual:
@@ -101,7 +118,7 @@ class MultiSelfAttentionHeadVarlen(torch.nn.Module):
         if self.with_2d_rope:
             if coords is None:
                 raise ValueError("coords must be provided when with_2d_rope=True")
-            qs, ks = rotary_pos_emb_2d(qs, ks, coords, unsqueeze_dim=1)
+            qs, ks = rotary_pos_emb_2d(qs, ks, coords, base=self.rope_2d_base, unsqueeze_dim=1)
 
         # set dropout rate according to training/eval mode as required by flash_attn
         dropout_rate = self.dropout_rate if self.training else 0.0
@@ -120,6 +137,9 @@ class MultiSelfAttentionHeadVarlen(torch.nn.Module):
             softcap=self.softcap,
             dropout_p=dropout_rate,
         )
+
+        if self.use_xsa:
+            outs = _apply_xsa(outs, vs)
 
         out = self.proj_out(outs.flatten(-2, -1))
 
@@ -144,6 +164,7 @@ class MultiSelfAttentionHeadVarlenFlex(torch.nn.Module):
         softcap=0.0,
         norm_eps=1e-5,
         attention_dtype=torch.bfloat16,
+        use_xsa=False,
     ):
         super(MultiSelfAttentionHeadVarlenFlex, self).__init__()
 
@@ -151,6 +172,7 @@ class MultiSelfAttentionHeadVarlenFlex(torch.nn.Module):
         self.with_flash = with_flash
         self.softcap = softcap
         self.with_residual = with_residual
+        self.use_xsa = use_xsa
 
         assert dim_embed % num_heads == 0
         self.dim_head_proj = dim_embed // num_heads if dim_head_proj is None else dim_head_proj
@@ -203,6 +225,9 @@ class MultiSelfAttentionHeadVarlenFlex(torch.nn.Module):
 
         outs = self.compiled_flex_attention(qs, ks, vs).transpose(1, 2).squeeze()
 
+        if self.use_xsa:
+            outs = _apply_xsa(outs, vs.transpose(1, 2).squeeze())
+
         out = self.dropout(self.proj_out(outs.flatten(-2, -1)))
         if self.with_residual:
             out = out + x_in
@@ -228,7 +253,11 @@ class MultiSelfAttentionHeadLocal(torch.nn.Module):
         dim_aux=None,
         norm_eps=1e-5,
         attention_dtype=torch.bfloat16,
+        use_xsa=False,
         with_2d_rope=False,
+        is_dit=False,
+        dit_is_cond=False,
+        rope_2d_base=10000.0,
     ):
         super(MultiSelfAttentionHeadLocal, self).__init__()
 
@@ -236,7 +265,10 @@ class MultiSelfAttentionHeadLocal(torch.nn.Module):
         self.with_flash = with_flash
         self.softcap = softcap
         self.with_residual = with_residual
+        self.use_xsa = use_xsa
         self.with_2d_rope = with_2d_rope
+        self.rope_2d_base = rope_2d_base
+        self.dtype = attention_dtype
 
         assert dim_embed % num_heads == 0
         self.dim_head_proj = dim_embed // num_heads if dim_head_proj is None else dim_head_proj
@@ -246,10 +278,25 @@ class MultiSelfAttentionHeadLocal(torch.nn.Module):
         else:
             norm = RMSNorm
 
-        if dim_aux is not None:
+        self.is_dit = is_dit
+        self.dit_is_cond = dit_is_cond
+        if is_dit:
+            if dit_is_cond:
+                assert dim_aux is not None, "For DIT, need to provide dim_aux for ada layer norm"
+            assert with_residual, "DIT attention should always have residual connection"
+            self.lnorm = (
+                AdaLNZero(dim_embed, dim_aux, norm_eps=norm_eps)
+                if dim_aux is not None
+                else norm(dim_embed, eps=norm_eps)
+            )
+            self.noise_conditioning = LinearNormConditioning(
+                latent_space_dim=dim_embed, dtype=attention_dtype
+            )
+        elif dim_aux is not None:
             self.lnorm = AdaLayerNorm(dim_embed, dim_aux, norm_eps=norm_eps)
         else:
             self.lnorm = norm(dim_embed, eps=norm_eps)
+
         self.proj_heads_q = torch.nn.Linear(dim_embed, num_heads * self.dim_head_proj, bias=False)
         self.proj_heads_k = torch.nn.Linear(dim_embed, num_heads * self.dim_head_proj, bias=False)
         self.proj_heads_v = torch.nn.Linear(dim_embed, num_heads * self.dim_head_proj, bias=False)
@@ -280,10 +327,21 @@ class MultiSelfAttentionHeadLocal(torch.nn.Module):
         # compile for efficiency
         self.flex_attention = torch.compile(flex_attention, dynamic=False)
 
-    def forward(self, x, coords=None, ada_ln_aux=None):
+    def forward(self, x, coords=None, emb=None, ada_ln_aux=None, **kwargs):
         if self.with_residual:
             x_in = x
-        x = self.lnorm(x) if ada_ln_aux is None else self.lnorm(x, ada_ln_aux)
+
+        # Handle ada_ln_aux conditioning
+        if self.is_dit:
+            if self.dit_is_cond:
+                x, cond_gate = self.lnorm(x, ada_ln_aux)
+            else:
+                x = self.lnorm(x)
+                cond_gate = 1
+            x, noise_gate = self.noise_conditioning(x, emb)
+            gate = cond_gate * noise_gate
+        else:
+            x = self.lnorm(x, ada_ln_aux) if ada_ln_aux is not None else self.lnorm(x)
 
         # project onto heads
         s = [x.shape[0], x.shape[1], self.num_heads, -1]
@@ -294,13 +352,17 @@ class MultiSelfAttentionHeadLocal(torch.nn.Module):
         if self.with_2d_rope:
             if coords is None:
                 raise ValueError("coords must be provided when with_2d_rope=True")
-            qs, ks = rotary_pos_emb_2d(qs, ks, coords, unsqueeze_dim=1)
+            qs, ks = rotary_pos_emb_2d(qs, ks, coords, base=self.rope_2d_base, unsqueeze_dim=1)
 
         outs = self.flex_attention(qs, ks, vs, block_mask=self.block_mask).transpose(1, 2)
 
+        if self.use_xsa:
+            outs = _apply_xsa(outs, vs.transpose(1, 2))
+
         out = self.proj_out(self.dropout(outs.flatten(-2, -1)))
+
         if self.with_residual:
-            out = x_in + out
+            out = x_in + out * gate if self.is_dit else x_in + out
 
         return out
 
@@ -369,7 +431,9 @@ class MultiCrossAttentionHeadVarlen(torch.nn.Module):
         self.dtype = attention_dtype
         assert with_flash, "Only flash attention supported at the moment"
 
-    def forward(self, x_q, x_kv, x_q_lens=None, x_kv_lens=None, ada_ln_aux=None, max_lens=None):
+    def forward(
+        self, x_q, x_kv, x_q_lens=None, x_kv_lens=None, ada_ln_aux=None, max_lens=None, **kwargs
+    ):
         # max_lens (q, kv) as python ints, passed in by the caller,
         # else computed here with a gpu to cpu sync
         if self.with_residual:
@@ -485,7 +549,7 @@ class MultiCrossAttentionHeadVarlenSlicedQ(torch.nn.Module):
         self.dtype = attention_dtype
         assert with_flash, "Only flash attention supported at the moment"
 
-    def forward(self, x_q, x_kv, x_q_lens=None, x_kv_lens=None, ada_ln_aux=None):
+    def forward(self, x_q, x_kv, x_q_lens=None, x_kv_lens=None, ada_ln_aux=None, **kwargs):
         if self.with_residual:
             x_q_in = x_q
         x_q = self.lnorm_in_q(x_q) if ada_ln_aux is None else self.lnorm_in_q(x_q, ada_ln_aux)
@@ -546,7 +610,15 @@ class MultiSelfAttentionHead(torch.nn.Module):
         dim_aux=None,
         norm_eps=1e-5,
         attention_dtype=torch.bfloat16,
+        use_xsa=False,
         with_2d_rope=False,
+        is_dit=False,  # should only be True for diffusion model
+        # whether the attention is used for conditioning in the diffusion model
+        # (as opposed to denoising). Should only be True for cross attention layers in
+        # the diffusion model, and will control whether ada_ln_aux is applied to the input
+        # or output of the attention layer
+        dit_is_cond=False,
+        rope_2d_base=10000.0,
     ):
         super(MultiSelfAttentionHead, self).__init__()
 
@@ -555,7 +627,9 @@ class MultiSelfAttentionHead(torch.nn.Module):
         self.softcap = softcap
         self.dropout_rate = dropout_rate
         self.with_residual = with_residual
+        self.use_xsa = use_xsa
         self.with_2d_rope = with_2d_rope
+        self.rope_2d_base = rope_2d_base
 
         assert dim_embed % num_heads == 0
         self.dim_head_proj = dim_embed // num_heads if dim_head_proj is None else dim_head_proj
@@ -565,10 +639,26 @@ class MultiSelfAttentionHead(torch.nn.Module):
         else:
             norm = RMSNorm
 
-        if dim_aux is not None:
+        self.is_dit = is_dit
+        self.dit_is_cond = dit_is_cond
+
+        if is_dit:
+            if dit_is_cond:
+                assert dim_aux is not None, "For DIT, need to provide dim_aux for ada layer norm"
+            assert with_residual, "DIT attention should always have residual connection"
+            self.lnorm = (
+                AdaLNZero(dim_embed, dim_aux, norm_eps=norm_eps)
+                if dim_aux is not None
+                else norm(dim_embed, eps=norm_eps)
+            )
+            self.noise_conditioning = LinearNormConditioning(
+                latent_space_dim=dim_embed, dtype=attention_dtype
+            )  # TODO: Do I need to pass dtype?
+        elif dim_aux is not None:
             self.lnorm = AdaLayerNorm(dim_embed, dim_aux, norm_eps=norm_eps)
         else:
             self.lnorm = norm(dim_embed, eps=norm_eps)
+
         self.proj_heads_q = torch.nn.Linear(dim_embed, num_heads * self.dim_head_proj, bias=False)
         self.proj_heads_k = torch.nn.Linear(dim_embed, num_heads * self.dim_head_proj, bias=False)
         self.proj_heads_v = torch.nn.Linear(dim_embed, num_heads * self.dim_head_proj, bias=False)
@@ -593,10 +683,21 @@ class MultiSelfAttentionHead(torch.nn.Module):
             self.att = self.attention
             self.softmax = torch.nn.Softmax(dim=-1)
 
-    def forward(self, x, coords=None, ada_ln_aux=None):
+    def forward(self, x, coords=None, emb=None, ada_ln_aux=None, **kwargs):
         if self.with_residual:
             x_in = x
-        x = self.lnorm(x) if ada_ln_aux is None else self.lnorm(x, ada_ln_aux)
+
+        # Handle ada_ln_aux conditioning
+        if self.is_dit:
+            if self.dit_is_cond:
+                x, cond_gate = self.lnorm(x, ada_ln_aux)
+            else:
+                x = self.lnorm(x)
+                cond_gate = 1
+            x, noise_gate = self.noise_conditioning(x, emb)
+            gate = cond_gate * noise_gate
+        else:
+            x = self.lnorm(x, ada_ln_aux) if ada_ln_aux is not None else self.lnorm(x)
 
         # project onto heads and q,k,v and
         # ensure these are 4D tensors as required for flash attention
@@ -608,7 +709,7 @@ class MultiSelfAttentionHead(torch.nn.Module):
         if self.with_2d_rope:
             if coords is None:
                 raise ValueError("coords must be provided when with_2d_rope=True")
-            qs, ks = rotary_pos_emb_2d(qs, ks, coords, unsqueeze_dim=2)
+            qs, ks = rotary_pos_emb_2d(qs, ks, coords, base=self.rope_2d_base, unsqueeze_dim=2)
 
         # set dropout rate according to training/eval mode as required by flash_attn
         dropout_rate = self.dropout_rate if self.training else 0.0
@@ -616,9 +717,13 @@ class MultiSelfAttentionHead(torch.nn.Module):
         # ordering of tensors (seq, heads, embed) (which differs from torch's flash attention implt)
         outs = flash_attn_func(qs, ks, vs, softcap=self.softcap, dropout_p=dropout_rate)
 
+        if self.use_xsa:
+            outs = _apply_xsa(outs, vs)
+
         out = self.proj_out(outs.flatten(-2, -1))
+
         if self.with_residual:
-            out = out + x_in
+            out = x_in + out * gate if self.is_dit else out + x_in
 
         return out
 
@@ -638,12 +743,14 @@ class MultiCrossAttentionHead(torch.nn.Module):
         qk_norm_type=None,
         norm_eps=1e-5,
         attention_dtype=torch.bfloat16,
+        is_dit=False,
     ):
         super(MultiCrossAttentionHead, self).__init__()
 
         self.num_heads = num_heads
         self.with_residual = with_residual
         self.with_flash = with_flash
+        self.is_dit = is_dit
 
         if norm_type == "LayerNorm":
             norm = partial(torch.nn.LayerNorm, elementwise_affine=False, eps=norm_eps)
@@ -653,7 +760,14 @@ class MultiCrossAttentionHead(torch.nn.Module):
         assert dim_embed_q % num_heads == 0
         self.dim_head_proj = dim_embed_q // num_heads if dim_head_proj is None else dim_head_proj
 
-        self.lnorm_in_q = norm(dim_embed_q, eps=norm_eps)
+        if is_dit:
+            assert with_residual
+            self.lnorm_in_q = norm(dim_embed_q, eps=norm_eps)
+            self.noise_conditioning = LinearNormConditioning(
+                latent_space_dim=dim_embed_q, dtype=attention_dtype
+            )
+        else:
+            self.lnorm_in_q = norm(dim_embed_q, eps=norm_eps)
         self.lnorm_in_kv = norm(dim_embed_kv, eps=norm_eps)
 
         self.proj_heads_q = torch.nn.Linear(dim_embed_q, num_heads * self.dim_head_proj, bias=False)
@@ -683,10 +797,16 @@ class MultiCrossAttentionHead(torch.nn.Module):
         self.softmax = torch.nn.Softmax(dim=-1)
 
     #########################################
-    def forward(self, x_q, x_kv):
+    def forward(self, x_q, x_kv, emb=None, **kwargs):
         if self.with_residual:
             x_q_in = x_q
-        x_q, x_kv = self.lnorm_in_q(x_q), self.lnorm_in_kv(x_kv)
+
+        if self.is_dit:
+            x_q = self.lnorm_in_q(x_q)
+            x_q, gate = self.noise_conditioning(x_q, emb)
+        else:
+            x_q = self.lnorm_in_q(x_q)
+        x_kv = self.lnorm_in_kv(x_kv)
 
         # project onto heads and q,k,v and
         # ensure these are 4D tensors as required for flash attention
@@ -702,6 +822,6 @@ class MultiCrossAttentionHead(torch.nn.Module):
 
         outs = self.dropout(self.proj_out(outs.flatten(-2, -1)))
         if self.with_residual:
-            outs = x_q_in + outs
+            outs = x_q_in + outs * gate if self.is_dit else x_q_in + outs
 
         return outs

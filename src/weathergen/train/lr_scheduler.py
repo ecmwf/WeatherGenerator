@@ -58,7 +58,7 @@ class LearningRateScheduler:
 
         assert lr_cfg.lr_final_decay >= lr_cfg.lr_final
 
-        if lr_cfg.parallel_scaling_policy == "const":
+        if lr_cfg.parallel_scaling_policy in ("constant", "const"):  # "const": develop name
             kappa = 1
         elif lr_cfg.parallel_scaling_policy == "sqrt":
             kappa = np.sqrt(batch_size * self.world_size)
@@ -91,6 +91,9 @@ class LearningRateScheduler:
         elif self.policy_warmup == "cosine":
             n_steps = self.n_steps_warmup + self.n_steps_decay + 1
             pct_start = self.n_steps_warmup / n_steps
+            # If cycle_momentum=True this sets beta1 / muon momentum to 0.85 and ignores
+            # configured values
+            cycle_momentum = bool(lr_cfg.get("cycle_momentum", False))
             self.scheduler_warmup = OneCycleLR(
                 optimizer,
                 max_lr=self.lr_max_scaled,
@@ -98,6 +101,7 @@ class LearningRateScheduler:
                 pct_start=pct_start,
                 div_factor=self.lr_max_scaled / lr_cfg.lr_start,
                 final_div_factor=lr_final_decay_scaled / lr_cfg.lr_start,
+                cycle_momentum=cycle_momentum,
             )
         else:
             if self.n_steps_warmup > 0:
