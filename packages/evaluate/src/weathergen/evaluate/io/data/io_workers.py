@@ -15,10 +15,16 @@ dispatched to loky / ProcessPoolExecutor workers.
 
 import contextlib
 import logging
+import math
+import zipfile
 
 import numpy as np
 import zarr
+from numcodecs.zstd import Zstd
 from numpy.typing import NDArray
+from zarr.codecs import BytesCodec, ShardingCodec, ZstdCodec
+from zarr.codecs.bytes import Endian
+from zarr.codecs.sharding import MAX_UINT_64, ShardingCodecIndexLocation
 
 from weathergen.evaluate.utils.derived_channels import is_derivable_channel
 
@@ -82,7 +88,9 @@ def _compute_early_channel_selection(
     return idxs, effective
 
 
-def _read_channels(array: zarr.Array, channel_idxs: list[int] | None) -> NDArray:
+def _read_channels(
+    array: zarr.Array, channel_idxs: list[int] | None, zip_file: zipfile.ZipFile | None = None
+) -> NDArray:
     """
     Read a ``(ipoints, channels[, ens])`` zarr array, keeping only ``channel_idxs``.
 
@@ -92,16 +100,68 @@ def _read_channels(array: zarr.Array, channel_idxs: list[int] | None) -> NDArray
         Prediction or target data array.
     channel_idxs : list[int] | None
         Channel indices to read, or ``None`` for all channels.
+    zip_file : zipfile.ZipFile | None
+        The open zip of a ZipStore array: a sharded array with zstd chunks is then read
+        shard by shard from the zip, the other arrays through zarr.
 
     Returns
     -------
     NDArray
         The array with only the selected channels.
+
+    Notes
+    -----
+    The shards of the inference output are larger than the array along the channel and
+    ensemble axes, so zarr never reads a shard whole: it fetches the inner chunks (53 KB
+    each) one by one, each a seek and a read in the zip with asyncio overhead per chunk.
+    One zip read per shard and a plain loop over its chunks reads the same bytes about
+    six times faster.
     """
+    sharding = array.metadata.codecs[0] if array.shards is not None else None
+    if (
+        zip_file is None
+        or not isinstance(sharding, ShardingCodec)
+        or sharding.index_location != ShardingCodecIndexLocation.end
+        or [type(codec) for codec in sharding.codecs] != [BytesCodec, ZstdCodec]
+        or sharding.codecs[0].endian != Endian.little
+        or array.order != "C"
+    ):
+        if channel_idxs is None:
+            return np.asarray(array)
+        selection = (slice(None), channel_idxs) + (slice(None),) * (array.ndim - 2)
+        return array.oindex[selection]
+
+    shape, shards, chunks = array.shape, array.shards, array.chunks
+    chunks_per_shard = tuple(s // c for s, c in zip(shards, chunks, strict=True))
+    # the shard index at its end: (offset, nbytes) of each inner chunk, then a crc32c
+    index_nbytes = 2 * 8 * math.prod(chunks_per_shard) + 4
+    wanted = set(range(shape[1])) if channel_idxs is None else set(channel_idxs)
+    members = set(zip_file.namelist())
+    zstd = Zstd()
+    out = np.full(shape, array.fill_value, dtype=array.dtype)
+    for shard in np.ndindex(*(math.ceil(n / s) for n, s in zip(shape, shards, strict=True))):
+        member = f"{array.path}/{array.metadata.chunk_key_encoding.encode_chunk_key(shard)}"
+        if member not in members:
+            continue  # a shard never written: the fill value
+        blob = zip_file.read(member)
+        index = np.frombuffer(blob[-index_nbytes:-4], dtype="<u8").reshape(*chunks_per_shard, 2)
+        for chunk in np.ndindex(*chunks_per_shard):
+            offset, nbytes = index[chunk]
+            start = [
+                s * ss + c * cs for s, c, ss, cs in zip(shard, chunk, shards, chunks, strict=True)
+            ]
+            if offset == MAX_UINT_64 or any(st >= n for st, n in zip(start, shape, strict=True)):
+                continue  # an empty chunk, or one beyond the array in the padded last shard
+            if wanted.isdisjoint(range(start[1], start[1] + chunks[1])):
+                continue
+            block = np.frombuffer(zstd.decode(blob[offset : offset + nbytes]), dtype=array.dtype)
+            target = tuple(
+                slice(st, min(st + c, n)) for st, c, n in zip(start, chunks, shape, strict=True)
+            )
+            out[target] = block.reshape(chunks)[tuple(slice(0, t.stop - t.start) for t in target)]
     if channel_idxs is None:
-        return np.asarray(array)
-    selection = (slice(None), channel_idxs) + (slice(None),) * (array.ndim - 2)
-    return array.oindex[selection]
+        return out
+    return out[:, channel_idxs]
 
 
 def _read_sample(
@@ -164,9 +224,11 @@ def _read_sample(
     if is_zip:
         store = zarr.storage.ZipStore(zarr_path, mode="r")
         ds = zarr.open_group(store=store, mode="r")
+        zip_file = zipfile.ZipFile(zarr_path)  # the data arrays are read from it shard by shard
     else:
         store = zarr.storage.LocalStore(zarr_path)
         ds = zarr.open_group(store=store, mode="r")
+        zip_file = None
 
     preds_all, targets_all, times_all = [], [], []
     n_substeps = []  # track how many sub-steps per fstep
@@ -202,9 +264,11 @@ def _read_sample(
 
         # Direct array access — bypasses OutputDataset/as_xarray/dask entirely.
         # Channels are selected in the zarr read so unneeded chunks are never decoded.
-        pred_data = _read_channels(ds[f"{base}/prediction/data"], channel_idxs)
+        pred_data = _read_channels(ds[f"{base}/prediction/data"], channel_idxs, zip_file)
         target_data = (
-            _read_channels(ds[f"{base}/target/data"], channel_idxs) if read_target else None
+            _read_channels(ds[f"{base}/target/data"], channel_idxs, zip_file)
+            if read_target
+            else None
         )
         times_data = np.asarray(ds[f"{base}/prediction/times"])
 
@@ -250,6 +314,8 @@ def _read_sample(
 
     with contextlib.suppress(Exception):
         store.close()
+    if zip_file is not None:
+        zip_file.close()
 
     meta = {
         "source_interval": source_interval,
