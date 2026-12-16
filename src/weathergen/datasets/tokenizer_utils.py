@@ -8,7 +8,6 @@ from weathergen.common.io import IOReaderData
 from weathergen.datasets.utils import (
     r3tos2,
     s2tor3,
-    vecs_to_rots,
 )
 
 # on some clusters our numpy version is pinned to be 1.x.x where the np.argsort does not
