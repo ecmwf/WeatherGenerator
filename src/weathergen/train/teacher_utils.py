@@ -17,6 +17,7 @@ import torch.nn as nn
 
 from weathergen.common.config import checkpoint_name, get_path_model
 from weathergen.model.engines import (
+    IdentityEngine,
     LatentPredictionHeadIdentity,
     LatentPredictionHeadMLP,
     LatentPredictionHeadTransformer,
@@ -43,7 +44,12 @@ def _create_teacher_heads(
 
     if head_type == "mlp":
         return LatentPredictionHeadMLP(
-            f"{name}-head", dim_embed, loss_conf, use_class_token, use_patch_token
+            f"{name}-head",
+            dim_embed,
+            loss_conf,
+            use_class_token,
+            use_patch_token,
+            default_mlp_type=(cf.get("mlp_type", "mlp") if cf is not None else "mlp"),
         )
     elif head_type == "transformer":
         if cf is None:
@@ -65,12 +71,17 @@ def prepare_encoder_teacher(model: nn.Module, training_cfg, override_cfg) -> Non
     2. Ensures latent_pre_norm exists
     3. Creates fresh latent_heads based on the student's SSL loss config
     """
-    # Strip non-encoder components
+    # Strip non-encoder components; IdentityEngine (not None) keeps Model.forward's forecast_engine
+    # calls uniform across student and teacher.
     teacher_dim_embed = override_cfg.ae_global_dim_embed
-    model.forecast_engine = None
+    model.forecast_engine = IdentityEngine()
     model.embed_target_coords = nn.ModuleDict()
     model.target_token_engines = nn.ModuleDict()
     model.pred_heads = nn.ModuleDict()
+
+    # Strip deep SSL fusion (teacher uses independent per-level prediction, not fusion)
+    model.deep_ssl_fusion = None
+    model.deep_ssl_level_projections = None
 
     # Ensure latent_pre_norm exists (teacher may not have had SSL training)
     if model.latent_pre_norm is None:
@@ -88,7 +99,7 @@ def prepare_encoder_teacher(model: nn.Module, training_cfg, override_cfg) -> Non
             elif name in ("iBOT", "DINO"):
                 head_type = conf.get("head", "mlp").lower()
                 model.latent_heads[name] = _create_teacher_heads(
-                    name, head_type, teacher_dim_embed, conf
+                    name, head_type, teacher_dim_embed, conf, cf=override_cfg
                 )
             else:
                 logger.warning(f"Unknown SSL loss type {name!r} in teacher setup, skipping.")

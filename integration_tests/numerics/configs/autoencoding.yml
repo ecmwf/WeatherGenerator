@@ -1,0 +1,28 @@
+# Numerics test: autoencoding without masking, i.e. physical reconstruction of the full input
+# window (num_steps 0, offset 0). The "forecast" masking strategy keeps all cells; without a
+# target_input the target strategy is a copy of it, so the target is the full input too.
+
+rope_2D_coord_scale: 30.0
+
+training_config:
+  training_mode: ["masking"]
+
+  losses : {
+    "physical": {
+        type: LossPhysical,
+        loss_fcts: { "mse": { }, },
+        },
+    }
+
+  model_input: {
+    "source" : {
+      masking_strategy: "forecast",
+      masking_strategy_config : {},
+    },
+  }
+
+  forecast :
+      time_step: 06:00:00
+      offset: 0
+      num_steps: 0
+      policy: "fixed"
