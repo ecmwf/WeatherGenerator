@@ -10,7 +10,6 @@
 # Standard library
 import json
 import logging
-import math
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -895,10 +894,10 @@ class WeatherGenZarrReader(WeatherGenReader):
         _logger.debug(f"Getting ensembles for stream {stream}...")
 
         if stream not in self._cached_ensemble:
-            # the data array is (ipoint, channel[, ens]): the members are the axes beyond
-            # ipoint and channel, as as_xarray indexes them; none is the one pseudo member
             data = self._metadata_group(stream, 0, 0)["data"]
-            self._cached_ensemble[stream] = list(np.arange(math.prod(data.shape[2:])))
+            n_ipoint, n_channel, *ens_axis = data.shape  # (ipoint, channel[, ens]) of ZarrIO
+            n_ens = ens_axis[0] if ens_axis else 1  # no ens axis: the pseudo member of as_xarray
+            self._cached_ensemble[stream] = list(np.arange(n_ens))
         return self._cached_ensemble[stream]
 
     def is_gridded_data(self, stream: str) -> bool:
