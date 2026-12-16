@@ -100,18 +100,22 @@ class DataReaderAnemoiRT(DataReaderTimestep):
 
         # channels and geoinfos are taken from stream_info
 
+        # determine the stage for selecting channels (use "val" for "test" stage since it is
+        # not initalized during training)
+        stage_chs = "val" if stage == "test" else stage
+
         # select/filter requested source channels
-        assert stream_info.get(str(stage) + "_source_channels") is not None, (
+        assert stream_info.get(str(stage_chs) + "_source_channels") is not None, (
             "pretrained model expected."
         )
-        self.source_channels = stream_info.get(str(stage) + "_source_channels")
+        self.source_channels = stream_info.get(str(stage_chs) + "_source_channels")
         self.source_idx = [ds.variables.index(ch) for ch in self.source_channels]
 
         # select/filter requested target channels
-        assert stream_info.get(str(stage) + "_target_channels") is not None, (
+        assert stream_info.get(str(stage_chs) + "_target_channels") is not None, (
             "pretrained model expected."
         )
-        self.target_channels = stream_info.get(str(stage) + "_target_channels")
+        self.target_channels = stream_info.get(str(stage_chs) + "_target_channels")
         # targets aren't necessarily available, so we don't attempt to find its indices
         self.target_idx = []
 

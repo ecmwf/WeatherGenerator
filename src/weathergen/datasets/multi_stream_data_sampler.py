@@ -103,9 +103,10 @@ class MultiStreamDataSampler(torch.utils.data.IterableDataset):
         self.mask_value = 0.0
         self.rank = cf.rank
         self.world_size = cf.world_size
+        self.diffusion_model_conditioning = cf.get("diffusion", {}).get("conditioning", None)
         self.repeat_data = cf.data_loading.get("repeat_data_in_mini_epoch", False)
 
-        # initialise healpic
+        # initialise healpix
         self.healpix_level = cf.healpix_level
         self.num_healpix_cells = 12 * 4**self.healpix_level
         self.masker = Masker(cf.healpix_level, stage, cf.streams, self.mode_cfg)
@@ -118,8 +119,26 @@ class MultiStreamDataSampler(torch.utils.data.IterableDataset):
         steps = np.array(forecast_cfg["num_steps"], dtype=np.int32).reshape(-1)
         self.list_num_forecast_steps = np.array(steps, dtype=np.int32)
 
-        # initialise fsm, but can change for future mini_epochs
+        # teacher_time_offset: number of time windows to shift the teacher's input
+        # relative to the student's. When > 0 the teacher sees a future time window.
+        # Only active when student_teacher mode is used; ignored in masking mode to
+        # prevent stale offsets from JEPA pretraining leaking into forecasting
+        # finetuning/inference (where it would shift all target times by one window).
+        training_mode = mode_cfg.get("training_mode", [])
+        if "student_teacher" in training_mode:
+            self.teacher_time_offset = mode_cfg.get("teacher_time_offset", 0)
+        else:
+            configured_offset = mode_cfg.get("teacher_time_offset", 0)
+            if configured_offset != 0:
+                logger.warning(
+                    f"teacher_time_offset={configured_offset} is set but training_mode="
+                    f"{training_mode} does not include 'student_teacher'. "
+                    "Ignoring teacher_time_offset (setting to 0)."
+                )
+            self.teacher_time_offset = 0
+
         self.batch_size = get_batch_size_from_config(mode_cfg)
+        self.num_workers = cf.data_loading.num_workers
         self.shuffle = mode_cfg.shuffle
 
         self.len_timedelta = mode_cfg.time_window_len
@@ -146,11 +165,11 @@ class MultiStreamDataSampler(torch.utils.data.IterableDataset):
         self.samples_per_mini_epoch = mode_cfg.samples_per_mini_epoch
         self.check_samples(self._get_fsm())
         self.streams_datasets = self._init_stream_datasets(cf)
+        self.streams = cf.streams
 
-        # RNG seed setup
-        rs = cf.data_loading.rng_seed
-        nw = cf.data_loading.num_workers
-        self.data_loader_rng_seed = rs if rs > nw else rs * 97
+        # RNG seed setup, see _reset_rng()
+        self.data_loader_rng_seed = cf.data_loading.rng_seed
+        self._num_rng_resets = 0
 
         self.rng = None
 
@@ -189,22 +208,27 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
 
         # streamlined calculation of length
         epoch_len = self.samples_per_mini_epoch
-
+        # adjust len to split loading across all workers and ensure it is multiple of batch_size;
+        # also account for num_workers so per-worker slice is a multiple of batch_size,
+        # preventing the range-loop in __iter__ from yielding extra batches via ceiling division
+        effective_workers = max(1, self.num_workers)
+        min_samples = self.world_size * self.batch_size * effective_workers
         # ensure epoch_len is large enough to produce at least one batch per rank
-        min_samples = self.world_size * self.batch_size
         if epoch_len < min_samples:
             logger.warning(
                 f"samples_per_mini_epoch={epoch_len} is too small for "
-                f"world_size={self.world_size} and batch_size={self.batch_size}. "
-                f"samples_per_mini_epoch has to be equal to or larger than"
-                f"world_size*batch_size to ensure that each rank can produce at least one sample. "
+                f"world_size={self.world_size}, batch_size={self.batch_size} and "
+                f"num_workers={effective_workers}. "
+                f"samples_per_mini_epoch has to be equal to or larger than "
+                f"world_size*batch_size*num_workers to ensure that each rank can produce at least "
+                f"one batch per worker. "
                 f"Automatically increasing to {min_samples}."
             )
             epoch_len = min_samples
             self.samples_per_mini_epoch = min_samples
-
-        # adjust len to split loading across all workers and ensure it is multiple of batch_size
-        self.len = ((epoch_len // self.world_size) // self.batch_size) * self.batch_size
+        self.len = ((epoch_len // self.world_size) // (self.batch_size * effective_workers)) * (
+            self.batch_size * effective_workers
+        )
 
         n_duplicates = self.len * self.world_size - available_samples
         if not self.repeat_data:
@@ -280,6 +304,29 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
 
         return streams_datasets
 
+    def _reset_rng(self) -> np.random.Generator:
+        """
+        Create the random number generator for the current iteration (i.e. mini_epoch).
+        The generator has to be unique for DDP rank, loader worker, mini_epoch and stage.
+        All of these enter the seed as separate entropy values, so that every combination
+        yields an independent stream. The number of resets covers persistent loader workers,
+        whose mini_epoch is not advanced.
+        """
+        worker_info = torch.utils.data.get_worker_info()
+        worker_id = worker_info.id + 1 if worker_info is not None else 0
+        entropy = [
+            int(self.data_loader_rng_seed),
+            int(self.rank),
+            worker_id,
+            self.mini_epoch,
+            self._num_rng_resets,
+            ("train", "val", "test").index(self._stage),
+        ]
+        # counter _reset_rng() calls (passes over the dataset) in this process; makes the seed
+        # unique per pass for persistent loader workers, whose mini_epoch is not advanced
+        self._num_rng_resets += 1
+        return np.random.default_rng(np.random.SeedSequence(entropy))
+
     def reset(self) -> tuple[Sequence[int], Sequence[int]]:
         """
         Reset RNG, return shuffled perms adn forecast steps for this mini epoch.
@@ -289,7 +336,7 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
 
         Returns: permutation index, forecast steps index
         """
-        self.rng = np.random.default_rng(self.data_loader_rng_seed)
+        self.rng = self._reset_rng()
         fsm = self._get_fsm()
         self.check_samples(fsm)
         perms = self._calc_baseperms(fsm)
@@ -409,7 +456,15 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
             StreamData with source and targets masked according to view_meta
         """
 
-        if "network_input" in mode and not is_stream_diagnostic(stream_info):
+        if "network_input" in mode:
+            # Diagnostic streams (Identity embed, no source channels) can never be encoded as
+            # network input. Tokenizing them anyway (e.g. for the teacher's target view, whose
+            # cell mask is non-empty) leaves rows in the embedding engine's token buffer that
+            # are never written, and shifts the per-cell token counts out of sync with the
+            # embedded tokens.
+            if is_stream_diagnostic(stream_info, self._stage):
+                return stream_data
+
             # iterate overall input steps
             for step, idx in enumerate(range(base_idx, base_idx - num_steps_input, -1)):
                 # TODO: check that we are not out of bounds when we go back in time
@@ -453,7 +508,8 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
 
         """
 
-        # nothing to do for forcing streams
+        # output_data is empty for forcing streams (_get_data_windows skips them);
+        # nothing to add in that case.
         if not output_data:
             return stream_data
 
@@ -523,7 +579,6 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
             output_mask : mask for output/prediction/target
             input_mask : mask for network input (can be source or target)
 
-
         Returns:
             StreamData with source and targets masked according to view_meta
         """
@@ -570,7 +625,7 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
 
         # source data: iterate overall input steps
         input_data = []
-        if not is_stream_diagnostic(stream_ds[0].stream_info):
+        if not is_stream_diagnostic(stream_ds[0].stream_info, self._stage):
             for idx in range(base_idx - num_steps_input_max + 1, base_idx + 1):
                 # TODO: check that we are not out of bounds when we go back in time
 
@@ -618,21 +673,31 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
     def _get_source_target_masks(self, training_mode):
         """
         Generate source and target masks for all streams.
+
+        Returns the masks per stream, the number of source and target samples, and the index of
+        the corresponding target sample for each source sample (source_to_target). The numbers of
+        samples and source_to_target are identical for all streams.
         """
         masks = {}
-        for stream_name, stream_data in self.streams_datasets.items():
-            stream_info = stream_data.info
+        source_to_target = None
+        for stream_name, stream_info in self.streams.items():
             # Build source and target sample masks
             masks[stream_name] = self.tokenizer.build_samples_for_stream(
                 training_mode,
                 self.num_healpix_cells,
                 stream_info,
             )
+
             # identical for all streams
             num_target_samples = len(masks[stream_name][0])
             num_source_samples = len(masks[stream_name][1])
+            if source_to_target is None:
+                source_to_target = masks[stream_name][2]
+            assert np.array_equal(source_to_target, masks[stream_name][2]), (
+                "source to target mapping has to be identical for all streams"
+            )
 
-        return masks, num_source_samples, num_target_samples
+        return masks, num_source_samples, num_target_samples, source_to_target
 
     def _get_output_length(self, num_forecast_steps):
         # max(1, ...) : self.output_offset and num_forecast_steps are zero for pure masking
@@ -663,8 +728,11 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
         source_cfgs = self.mode_cfg.get("model_input")
         target_cfgs = self.mode_cfg.get("target_input", {})
 
-        # get/coordinate masks
-        masks_streams, num_source_samples, num_target_samples = self._get_source_target_masks(mode)
+        # get/coordinate masks; source_to_target: index of the corresponding target sample for
+        # each source sample, identical for all streams
+        masks_streams, num_source_samples, num_target_samples, source_to_target = (
+            self._get_source_target_masks(mode)
+        )
 
         source_select, target_select = [], []
         if "masking" in mode:
@@ -688,11 +756,24 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
             self.output_offset,
             num_output_steps,
         )
+        batch.set_source_target_matching(source_to_target)
+
+        # stream-independent masking parameters per sample (e.g. noise level)
+        target_params, source_params = self.masker.build_sample_params(masks_streams)
+        batch.update_sample_meta_info(source_params, target_params)
+        if self.diffusion_model_conditioning in ["date_time", "date", "time"]:
+            # valid time of the first target step: start of its time window (stream independent)
+            target_base_idx = idx + self.teacher_time_offset
+            win_idx = target_base_idx + (self.time_step * self.output_offset) // self.step_timedelta
+            timestamp = self.time_window_handler.window(win_idx).start
+            for sample in batch.source_samples.samples + batch.target_samples.samples:
+                sample.update_sample_meta_info({"timestamp": timestamp})
 
         # for all streams
-        for stream_name, stream_data in self.streams_datasets.items():
-            stream_info, stream_ds = stream_data.info, stream_data.readers
-            (target_masks, source_masks, source_to_target) = masks_streams[stream_name]
+        for stream_name, stream_ds in self.streams_datasets.items():
+            stream_info = self.streams[stream_name]
+            # source to target mapping is identical for all streams, see above
+            (target_masks, source_masks, _) = masks_streams[stream_name]
 
             # max number of input steps
             input_steps = np.array([sc.get("num_steps_input", 1) for _, sc in source_cfgs.items()])
@@ -705,56 +786,97 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
             # in source and target channels; overlap in one window when self.output_offset=0
             i_max = input_steps.max().item()
             (input_data, output_data) = self._get_data_windows(
-                idx, num_forecast_steps, i_max, stream_ds
+                idx, num_forecast_steps, i_max, stream_ds.readers
             )
+
+            # When teacher_time_offset > 0, load a separate set of data windows
+            # shifted forward in time for the teacher (target) samples.
+            if self.teacher_time_offset > 0:
+                (input_data_target, output_data_target) = self._get_data_windows(
+                    idx + self.teacher_time_offset, num_forecast_steps, i_max, stream_ds.readers
+                )
+            else:
+                input_data_target = input_data
+                output_data_target = output_data
 
             # tokenize windows
             # *_tokens = [ (cells_idx, cells_idx_lens), ... ] with length = #time_steps
             input_tokens = self.tokenizer.get_tokens_windows(stream_info, input_data, True)
             output_tokens = self.tokenizer.get_tokens_windows(stream_info, output_data, False)
+            if self.teacher_time_offset > 0:
+                input_tokens_target = self.tokenizer.get_tokens_windows(
+                    stream_info, input_data_target, True
+                )
+                output_tokens_target = self.tokenizer.get_tokens_windows(
+                    stream_info, output_data_target, False
+                )
+            else:
+                input_tokens_target = input_tokens
+                output_tokens_target = output_tokens
 
             for sidx, source_mask in enumerate(source_masks.masks):
                 # Map each source to its target
                 tidx = source_to_target[sidx].item()
+
+                # Apply self-flow noise to student data (handled by masker)
+                input_data_src = self.masker.apply_noise_to_data(
+                    input_data,
+                    source_masks.metadata[sidx],
+                    is_student=True,
+                    add_geoinfo_noise="noise_time" in stream_info.get("geoinfo_channels", []),
+                )
+
                 sdata = self._build_stream_data(
                     source_select,
                     idx,
                     num_forecast_steps,
                     stream_info,
                     source_masks.metadata[sidx].params.get("num_steps_input", 1),
-                    input_data,
+                    input_data_src,
                     output_data,
                     input_tokens,
                     output_tokens,
                     output_mask=target_masks.masks[tidx],
                     input_mask=source_mask,
                 )
-                batch.add_source_stream(sidx, tidx, stream_name, sdata, source_masks.metadata[sidx])
 
+                batch.add_source_stream(sidx, stream_name, sdata, source_masks.metadata[sidx])
+
+            # for t_idx, mask in enumerate(source_masks):
+            input_data_target_orig = input_data_target
             for tidx, target_mask in enumerate(target_masks.masks):
                 # depending on the mode, the the streamdata obj to have the target mask applied to
                 # the inputs. Hence the target mask is also the source mask here.
+                # Use time-offset data for teacher when teacher_time_offset > 0.
+                target_idx = idx + self.teacher_time_offset
+
+                # Apply self-flow noise to teacher data (handled by masker)
+                input_data_target = self.masker.apply_noise_to_data(
+                    input_data_target_orig,
+                    target_masks.metadata[tidx],
+                    is_student=False,
+                    add_geoinfo_noise="noise_time" in stream_info.get("geoinfo_channels", []),
+                )
+
                 sdata = self._build_stream_data(
                     target_select,
-                    idx,
+                    target_idx,
                     num_forecast_steps,
                     stream_info,
                     target_masks.metadata[tidx].params.get("num_steps_input", 1),
-                    input_data,
-                    output_data,
-                    input_tokens,
-                    output_tokens,
+                    input_data_target,
+                    output_data_target,
+                    input_tokens_target,
+                    output_tokens_target,
                     output_mask=target_mask,
                     input_mask=target_mask,
                 )
+
                 target_metadata = target_masks.metadata[tidx]
+
                 # also want to add the mask to the metadata
                 target_metadata.mask = target_mask
-                # Map target to all source students
-                student_indices = [
-                    s_idx for s_idx, tid in enumerate(source_to_target) if tid == tidx
-                ]
-                batch.add_target_stream(tidx, student_indices, stream_name, sdata, target_metadata)
+                batch.add_target_stream(tidx, stream_name, sdata, target_metadata)
 
         source_in_steps = input_steps.max().item()
         target_in_steps = np.array([tc.get("num_steps_input", 1) for _, tc in target_cfgs.items()])
@@ -818,24 +940,11 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
         worker_info = torch.utils.data.get_worker_info()
 
         if worker_info is None:
-            assert self.world_size == 1, self.world_size
-            iter_start = 0
-            iter_end = len(self)
+            # no loader workers: each DDP rank still takes its own disjoint slice
+            iter_start = local_start
+            iter_end = local_end
 
         else:
-            # ensure the rng seed is fully unique across workers and mini_epochs
-            # the worker processes are generated as bit-wise copy of the "template" (the actual
-            # instance of the present class that is created) whenever __iter__ is started. This
-            # happens for each mini_epoch, for train and validation, and independently for each DDP
-            # worker. After the bit-wise copy, the rng seed needs to be made unique for
-            # DDP workers, loader process, mini_epoch.
-            dist = torch.distributed
-            self.data_loader_rng_seed *= (
-                (((dist.get_rank() + 1) * 73) if dist.is_initialized() else 1)
-                * ((worker_info.id + 1) * 37)
-                * (self.mini_epoch + 13)
-                * 7
-            )
             # split workload
             per_worker = (local_end - local_start) // worker_info.num_workers
             iter_start = local_start + worker_info.id * per_worker
