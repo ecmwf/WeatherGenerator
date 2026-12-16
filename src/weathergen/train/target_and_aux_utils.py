@@ -1,3 +1,5 @@
+# pylint: disable=W0141
+
 import omegaconf
 import torch
 

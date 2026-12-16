@@ -1,5 +1,5 @@
 # ruff: noqa: N801, N806
-# pylint: disable=W0201
+# pylint: disable=W0201,W0141
 
 # (C) Copyright 2025 WeatherGenerator contributors.
 #
