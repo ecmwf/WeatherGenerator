@@ -28,7 +28,7 @@ from weathergen.model.embeddings import (
     StreamEmbedLinear,
     StreamEmbedTransformer,
 )
-from weathergen.model.layers import MLP, KwargLayerNorm
+from weathergen.model.layers import MLP, KwargLayerNorm, RegisterTokens
 from weathergen.model.utils import ActivationFactory, compile_block
 from weathergen.utils.utils import get_dtype
 
@@ -793,6 +793,15 @@ class ForecastingEngine(ForecastEngineBase):
         for block in self.fe_blocks:
             block.apply(init_weights_final)
 
+        # Learnable register tokens, prepended in forward() and dropped before returning. In
+        # diffusion mode they live inside the wrapped engine and are never noised.
+        num_registers = self.cf.get("fe_num_register_tokens", 0) or 0
+        assert num_registers == 0 or self.cf.forecast_att_dense_rate == 1.0, (
+            "fe_num_register_tokens > 0 requires forecast_att_dense_rate == 1.0 "
+            "(local attention expects exactly one token per cell)"
+        )
+        self.registers = RegisterTokens(num_registers, _inner_dim) if num_registers > 0 else None
+
         # For concatenate_hiddendim: project 2D -> D after the full forward pass
         self.out_proj = (
             torch.nn.Linear(_inner_dim, _diffusion_latent_dim, bias=False) if _concat_hd else None
@@ -820,6 +829,16 @@ class ForecastingEngine(ForecastEngineBase):
         forecast_residual = self.cf.get("forecast_residual", False)
         if forecast_residual:
             tokens_in = tokens
+
+        if self.registers is not None:
+            # conditioning that is paired token-wise with the tokens is zero-padded at the
+            # register slots; the other types use it as a whole (KV, ada_ln aux) or not at all
+            pad_conditioning = self.conditioning in ("additive", "cross_attn_rev")
+            tokens, coords, padded = self.registers.prepend(
+                tokens, coords, conditioning if pad_conditioning else None
+            )
+            if pad_conditioning:
+                conditioning = padded
 
         diff_cf = self.cf.get("diffusion", {})
         if diff_cf.get("enabled", False):
@@ -858,6 +877,9 @@ class ForecastingEngine(ForecastEngineBase):
                 tokens = checkpoint(
                     block, tokens, coords=coords, ada_ln_aux=conditioning, use_reentrant=False
                 )
+
+        if self.registers is not None:
+            tokens = self.registers.strip(tokens)
 
         if self.out_proj is not None:
             # tokens = self.out_proj(tokens)  # (B, H, 2D) -> (B, H, D)
