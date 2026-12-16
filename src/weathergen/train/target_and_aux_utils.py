@@ -72,7 +72,7 @@ def get_target_aux_calculator(
         encoder_modules = CheckpointSources.PART_PREFIXES["encoder"]
         for name, _ in list(model.named_children()):
             if name not in encoder_modules:
-                setattr(model, name, None)
+                model.register_module(name, None)
         model = load_part_from_checkpoint(
             cf,
             model,
