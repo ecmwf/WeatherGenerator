@@ -10,6 +10,7 @@
 # Standard library
 import json
 import logging
+import math
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -27,7 +28,7 @@ from weathergen.common.config import (
     load_merge_configs,
     load_run_config,
 )
-from weathergen.common.io import OutputDataset, zarrio_reader
+from weathergen.common.io import zarrio_reader
 from weathergen.evaluate.io.data.dataarray_builders import EnsembleSelect
 from weathergen.evaluate.io.data.io_orchestration import (
     build_io_state,
@@ -540,11 +541,11 @@ class WeatherGenZarrReader(WeatherGenReader):
                 _logger.warning(f"Failed to open {rank_file.name} for metadata, trying next...")
         raise RuntimeError("No rank files could be opened for metadata queries.")
 
-    def _metadata_dataset(self, stream: str, sample_pos: int, fstep_pos: int) -> OutputDataset:
-        """The ``prediction`` dataset of one item of the open metadata rank file: the sample
-        and forecast step at these positions of the file's lists (the last ones when it has
-        fewer).  Its arrays are the zarr arrays, read only by whoever asks for one: for the
-        queries that need one array, or a shape, where ``as_xarray`` would read all of them.
+    def _metadata_group(self, stream: str, sample_pos: int, fstep_pos: int):
+        """The ``prediction`` zarr group of one item of the open metadata rank file: the
+        sample and forecast step at these positions of the file's lists (the last ones when
+        it has fewer).  For the queries that need an array's shape or coordinates only:
+        loading the item (``ZarrIO.get_data`` and ``as_xarray``) reads every array of it.
 
         Parameters
         ----------
@@ -555,13 +556,13 @@ class WeatherGenZarrReader(WeatherGenReader):
 
         Returns
         -------
-        OutputDataset
-            The item's prediction dataset.
+        zarr.Group
+            The group ``{sample}/{stream}/{fstep}/prediction`` of the open file.
         """
         zio = self._meta_zio
         sample = zio.samples[min(sample_pos, len(zio.samples) - 1)]
         fstep = zio.forecast_steps[min(fstep_pos, len(zio.forecast_steps) - 1)]
-        return zio.get_data(sample, stream, fstep).prediction
+        return zio.data_root[f"{sample}/{stream}/{fstep}/prediction"]
 
     @staticmethod
     def _local_samples(zarr_file: Path) -> list[int]:
@@ -860,7 +861,7 @@ class WeatherGenZarrReader(WeatherGenReader):
 
         if stream not in self._cached_substep_times:
             # the same split as io_workers._read_sample: one sub-step per unique time
-            unique_lead = np.unique(np.asarray(self._metadata_dataset(stream, 0, 0).times))
+            unique_lead = np.unique(np.asarray(self._metadata_group(stream, 0, 0)["times"]))
             self._cached_substep_times[stream] = set(str(lt) for lt in unique_lead)
         return self._cached_substep_times[stream]
 
@@ -894,7 +895,10 @@ class WeatherGenZarrReader(WeatherGenReader):
         _logger.debug(f"Getting ensembles for stream {stream}...")
 
         if stream not in self._cached_ensemble:
-            self._cached_ensemble[stream] = list(self._metadata_dataset(stream, 0, 0).ensemble)
+            # the data array is (ipoint, channel[, ens]): the members are the axes beyond
+            # ipoint and channel, as as_xarray indexes them; none is the one pseudo member
+            data = self._metadata_group(stream, 0, 0)["data"]
+            self._cached_ensemble[stream] = list(np.arange(math.prod(data.shape[2:])))
         return self._cached_ensemble[stream]
 
     def is_gridded_data(self, stream: str) -> bool:
@@ -927,8 +931,8 @@ class WeatherGenZarrReader(WeatherGenReader):
 
         # The (ipoint, 2) lat/lon arrays of two items: the first sample and forecast step,
         # and the second ones (the first again when the file has one).
-        coords = np.asarray(self._metadata_dataset(stream, 0, 0).coords)
-        coords1 = np.asarray(self._metadata_dataset(stream, 1, 1).coords)
+        coords = np.asarray(self._metadata_group(stream, 0, 0)["coords"])
+        coords1 = np.asarray(self._metadata_group(stream, 1, 1)["coords"])
 
         lat, lon = coords[..., 0], coords[..., 1]
         lat1, lon1 = coords1[..., 0], coords1[..., 1]

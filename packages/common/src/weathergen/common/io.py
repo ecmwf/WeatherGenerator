@@ -277,12 +277,6 @@ class OutputDataset:
     def datapoints(self) -> NDArray[np.int_]:
         return np.arange(self.data.shape[0])
 
-    @functools.cached_property
-    def ensemble(self) -> NDArray[np.int_]:
-        """The ensemble members, as ``as_xarray`` indexes them: the ``ens`` axis of the data
-        when it has one, else the single pseudo member."""
-        return np.arange(self.data.shape[2] if self.data.ndim == 3 else 1)
-
     def as_xarray(
         self, chunk_nsamples=CHUNK_N_SAMPLES, shard_nsamples=SHARD_N_SAMPLES
     ) -> xr.DataArray:
