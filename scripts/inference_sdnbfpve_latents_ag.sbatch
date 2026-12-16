@@ -21,7 +21,10 @@
 #   sbatch --export=ALL,FIRST_SOURCE_START=2023-06-01T00:00 --array=0-14 \
 #       scripts/inference_sdnbfpve_latents_ag.sbatch
 # TASK_OFFSET is added to the array index (Slurm arrays stop at index 1000), and RUN_TAG
-# replaces the run-id suffix (production runs use sdnbv1, which the converter picks up).
+# replaces the run-id suffix (production runs use sdnbraw, or sdnbrt with STREAMS_DIR).
+# STREAMS_DIR points at stream overrides merged over the checkpoint's streams, e.g. the
+# real-time-style inputs (live-processor stores, offgrid ERA5) in scripts/latents/streams_rt.
+# RESULTS_ROOT must be the results directory of path_shared_working_dir in the private config.
 
 #SBATCH --qos=ng
 #SBATCH --account=ecwegen
@@ -49,6 +52,7 @@ NUM_SAMPLES_PER_TASK=8
 LOCAL_TEST_RANGE_HOURS=258
 # comma-separated physical streams to write besides the latents (default: none)
 PHYSICAL_STREAMS=${PHYSICAL_STREAMS:-}
+STREAMS_DIR=${STREAMS_DIR:-}
 VENV=${VENV:-/ec/res4/scratch/ecm8347/real-time-data-download/gh200/venv_latent}
 RESULTS_ROOT=${RESULTS_ROOT:-/ec/res4/scratch/ecm8774/weathergen/shared_work/results}
 
@@ -89,7 +93,7 @@ export PYTORCH_ALLOC_CONF=expandable_segments:True
 
 cd "$weathergen_home"
 echo "run_id=$run_id source_interval=[$source_start, $source_end) output_streams=[$output_streams]"
-echo "test_interval=[$test_start, $test_end) git=$(git rev-parse HEAD)"
+echo "test_interval=[$test_start, $test_end) git=$(git rev-parse HEAD) streams=${STREAMS_DIR:-checkpoint}"
 "$VENV/bin/torchrun" --nproc-per-node=4 \
     src/weathergen/run_train.py inference \
     --from-run-id "$FROM_RUN_ID" \
@@ -109,6 +113,7 @@ echo "test_interval=[$test_start, $test_end) git=$(git rev-parse HEAD)"
         test_config.forecast.num_steps="$FORECAST_STEPS" \
         test_config.forecast.chunk_size="$FORECAST_CHUNK_SIZE" \
         test_config.compute_full_validation_loss=false \
-        test_config.skip_target_values=true
+        test_config.skip_target_values=true \
+        ${STREAMS_DIR:+"streams_directory=$STREAMS_DIR"}
 
 test -s "$RESULTS_ROOT/$run_id/validation_chkpt00000_rank0000.zip"
