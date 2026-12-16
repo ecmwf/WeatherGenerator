@@ -293,10 +293,20 @@ def _process_stream(
     available_data = None
     if metrics_to_compute and reads_data:
         available_data = reader.check_availability(stream, mode="evaluation", window=chunk)
+        load_fsteps = available_data.fsteps
+        if chunk is not None and any(m in ("froct", "troct") for m in metrics):
+            # A chunk loads the step after its window too, as the next step of its last one:
+            # the stream's next evaluation step, as in a serial run (the merge of the chunks
+            # keeps the scores of the window only).  With windows of one step every step
+            # but the first is loaded twice, so these metrics want windows of several steps.
+            steps = reader.check_availability(
+                stream, mode="evaluation", window={"sample": chunk["sample"]}
+            ).fsteps
+            load_fsteps = load_fsteps + steps[steps.index(load_fsteps[-1]) + 1 :][:1]
         if available_data.score_availability:
             output_data = reader.get_data(
                 stream,
-                fsteps=available_data.fsteps,
+                fsteps=load_fsteps,
                 samples=available_data.samples,
                 channels=available_data.channels,
                 ensemble=available_data.ensemble,
@@ -341,13 +351,6 @@ def _process_stream(
             if output_data is not None and needs_climatology(metrics_to_compute)
             else None
         )
-        # A scoring chunk scores the steps it answers for; the step beyond them is loaded
-        # only as the next step of froct / troct.
-        score_fsteps = (
-            None
-            if chunk is None or "responsible" not in chunk
-            else reader.substep_labels(stream, chunk["responsible"])
-        )
         # Per-sample scores plus, for the score maps, the sample-aggregated scores.
         computed = calc_scores_per_stream(
             reader,
@@ -358,11 +361,10 @@ def _process_stream(
             climatology=climatology,
             compute_spatial=do_score_maps,
             available_data=available_data,
-            score_fsteps=score_fsteps,
         )
         if plot_score_init_hour and output_data is not None:
             compute_scores_by_init_hour(
-                reader, stream, computed, output_data, metrics_to_compute, climatology, score_fsteps
+                reader, stream, computed, output_data, metrics_to_compute, climatology
             )
         write_missing_scores(reader, stream, computed, recomputable_metrics)
 
@@ -584,7 +586,7 @@ def _run_stream_in_chunks(
             reader, stream, task["regions"], task["metrics"], plot_score_options, True
         )
         if metrics_to_compute:
-            tasks, responsible = build_scoring_chunk_tasks(
+            tasks = build_scoring_chunk_tasks(
                 task,
                 available.samples,
                 available.fsteps,
@@ -598,13 +600,16 @@ def _run_stream_in_chunks(
                     (
                         _process_stream,
                         t | {"collect_colour_ranges": collect},
-                        _chunk_description(t, i, len(tasks), responsible[i]),
+                        _chunk_description(t, i, len(tasks)),
                     )
                     for i, t in enumerate(tasks)
                 ]
             )
-            # the chunks are cut in zarr steps; their scores come back labelled by sub-step
-            score_windows = [reader.substep_labels(stream, window) for window in responsible]
+            # the chunks are cut in zarr steps; their scores come back labelled by sub-step,
+            # and a chunk that loaded the step after its window (froct / troct) scored it too
+            score_windows = [
+                reader.substep_labels(stream, t["chunk"]["forecast_step"]) for t in tasks
+            ]
             computed = merge_results([o[2] for o in outputs], fsteps=score_windows)
             chunk_ranges = [o[3] for o in outputs]
             write_missing_scores(reader, stream, computed, recomputable_metrics)
@@ -756,22 +761,13 @@ def finish_stream(
         build_animations(reader, stream, global_plotting_opts, plot_score_options)
 
 
-def _chunk_description(
-    task: dict, index: int, count: int, responsible: list[int] | None = None
-) -> str:
-    """The log line of a chunk task: which chunk of the (run, stream) it is, and its window.
-
-    *responsible* are the forecast steps a scoring chunk answers for; the steps it is scored
-    on beyond them are the overlap that ``froct`` / ``troct`` need.
-    """
+def _chunk_description(task: dict, index: int, count: int) -> str:
+    """The log line of a chunk task: which chunk of the (run, stream) it is, and its window."""
     window = task["chunk"]
     kind = "scoring" if window["mode"] == "evaluation" else "plotting"
-    fsteps = list(window["forecast_step"])
-    extra = [f for f in fsteps if responsible is not None and f not in responsible]
     return (
         f"RUN {task['run_id']} - {task['stream']}: {kind} chunk {index + 1}/{count}: "
-        f"samples {list(window['sample'])}, forecast steps {[f for f in fsteps if f not in extra]}"
-        + (f" (+ step {extra[0]} for froct/troct)" if extra else "")
+        f"samples {list(window['sample'])}, forecast steps {list(window['forecast_step'])}"
     )
 
 

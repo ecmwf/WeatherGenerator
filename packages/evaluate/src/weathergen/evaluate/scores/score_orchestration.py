@@ -199,7 +199,6 @@ def calc_scores_per_stream(
     *,
     compute_spatial: bool = False,
     available_data: DataAvailability | None = None,
-    score_fsteps: list[int] | None = None,
 ) -> dict[str, dict[str, MetricResult]]:
     """Calculate scores for a given run and stream using the specified metrics.
 
@@ -225,10 +224,6 @@ def calc_scores_per_stream(
     available_data : DataAvailability | None
         ``reader.check_availability(stream, mode="evaluation")`` when the caller has it
         (a chunk's window, ``_process_stream``); asked of the reader otherwise.
-    score_fsteps : list[int] | None
-        The forecast steps (sub-step labels) to score; all the loaded ones when None.  A
-        scoring chunk loads the step after its window for ``froct`` / ``troct`` (the next
-        step of its last one) without scoring it.
 
     Returns
     -------
@@ -261,8 +256,6 @@ def calc_scores_per_stream(
     da_preds = output_data.prediction
     da_tars = output_data.target
     fsteps = sorted(list(da_preds.keys()))
-    if score_fsteps is not None:
-        fsteps = [f for f in fsteps if f in score_fsteps]
 
     if climatology is None and needs_climatology(metrics_dict):
         climatology = get_climatology(reader, da_tars, stream)

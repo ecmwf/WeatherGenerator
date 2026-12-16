@@ -75,8 +75,8 @@ def build_scoring_chunk_tasks(
     metrics_to_compute: dict[str, dict],
     sample_size: int | None,
     fstep_size: int | None,
-) -> tuple[list[dict], list[list[int]]]:
-    """The ``_process_stream`` chunk tasks that score one (run, stream), and their steps.
+) -> list[dict]:
+    """The ``_process_stream`` chunk tasks that score one (run, stream).
 
     Parameters
     ----------
@@ -92,38 +92,27 @@ def build_scoring_chunk_tasks(
 
     Returns
     -------
-    tuple[list[dict], list[list[int]]]
-        The tasks, forecast-step-major so that consecutive tasks read the same files, and
-        per task the forecast steps it is responsible for (also the chunk's
-        ``responsible``).  With ``froct`` / ``troct`` a task loads the first step of the
-        next window too, as the next step of its last one, without scoring it: with windows
-        of one forecast step every step but the first is loaded twice, so these metrics
-        want windows of several steps.
+    list[dict]
+        The tasks, forecast-step-major so that consecutive tasks read the same files.  A
+        chunk's ``forecast_step`` is the window it scores; what it loads is decided where
+        it loads (``_process_stream``: the step after the window too for ``froct`` /
+        ``troct``).
     """
     metrics = {m: p for by_metric in metrics_to_compute.values() for m, p in by_metric.items()}
-    next_step = any(m in ("froct", "troct") for m in metrics)
-    fstep_windows = windows(fsteps, fstep_size)
-    tasks, responsible = [], []
-    for i, window in enumerate(fstep_windows):
-        scored = window + (
-            fstep_windows[i + 1][:1] if next_step and i + 1 < len(fstep_windows) else []
-        )
-        for sample_window in windows(samples, sample_size):
-            tasks.append(
-                task
-                | {
-                    "regions": list(metrics_to_compute),
-                    "metrics": metrics,
-                    "chunk": {
-                        "mode": "evaluation",
-                        "sample": list(sample_window),
-                        "forecast_step": list(scored),
-                        "responsible": list(window),
-                    },
-                }
-            )
-            responsible.append(list(window))
-    return tasks, responsible
+    return [
+        task
+        | {
+            "regions": list(metrics_to_compute),
+            "metrics": metrics,
+            "chunk": {
+                "mode": "evaluation",
+                "sample": list(sample_window),
+                "forecast_step": list(window),
+            },
+        }
+        for window in windows(fsteps, fstep_size)
+        for sample_window in windows(samples, sample_size)
+    ]
 
 
 def build_plotting_chunk_tasks(

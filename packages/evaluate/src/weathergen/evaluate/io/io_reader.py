@@ -231,7 +231,8 @@ class Reader(ABC):
         window : dict or None
             ``{"sample": [...], "forecast_step": [...]}`` of one chunk of the stream
             (``distributed.chunking``): replaces the ``sample`` / ``forecast_step`` of the
-            config's *mode* block, whose other entries still apply.
+            config's *mode* block, whose other entries still apply; a window with one of
+            the two keys replaces that one only.
 
         Returns
         -------
@@ -379,7 +380,8 @@ class Reader(ABC):
         mode: str
             if plotting or evaluation mode
         window: dict or None
-            A chunk's ``sample`` / ``forecast_step`` lists, in place of the config's.
+            A chunk's ``sample`` / ``forecast_step`` lists, in place of the config's; the
+            keys it has.
 
         Returns
         -------
@@ -432,7 +434,8 @@ class Reader(ABC):
         samples = stream_cfg[mode].get("sample", None)
         fsteps = stream_cfg[mode].get("forecast_step", None)
         if window is not None:
-            samples, fsteps = list(window["sample"]), list(window["forecast_step"])
+            samples = list(window["sample"]) if "sample" in window else samples
+            fsteps = list(window["forecast_step"]) if "forecast_step" in window else fsteps
         channels = stream_cfg.get("channels", None)
         ensemble = stream_cfg[mode].get("ensemble", None)
 
