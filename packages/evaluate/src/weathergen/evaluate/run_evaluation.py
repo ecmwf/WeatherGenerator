@@ -18,6 +18,7 @@ from collections import defaultdict
 from pathlib import Path
 
 import xarray as xr
+from joblib import delayed
 from mlflow.client import MlflowClient
 from omegaconf import DictConfig, OmegaConf, open_dict
 
@@ -33,6 +34,7 @@ from weathergen.evaluate.distributed.chunking import (
 )
 from weathergen.evaluate.distributed.merge import in_window, merge_results, merge_statistics
 from weathergen.evaluate.io.csv_reader import CsvReader
+from weathergen.evaluate.io.data.io_orchestration import dispatch_parallel, get_num_workers
 from weathergen.evaluate.io.merge_reader import WeatherGenMergeReader
 from weathergen.evaluate.io.wegen_reader import (
     WeatherGenJsonReader,
@@ -325,11 +327,26 @@ def _process_stream(
             any("ens" in da.dims for da in output_data.prediction.values()),
         )
     ):
-        for fstep, target in output_data.target.items():
-            prediction = output_data.prediction[fstep]
-            colour_ranges[fstep] = data_colour_ranges(
-                {fstep: target}, {fstep: prediction}, [str(c) for c in target.channel.values]
-            )
+        # The plotting steps only (as sub-step labels): the merge keeps nothing else, over
+        # the evaluation samples as a serial run.  The steps are reduced on threads: numpy
+        # releases the GIL and the arrays stay in this process.
+        plotting = reader.check_availability(stream, mode="plotting")
+        plot_steps = set(reader.substep_labels(stream, plotting.fsteps))
+        steps = [f for f in output_data.target if f in plot_steps]
+        ranges = dispatch_parallel(
+            [
+                delayed(data_colour_ranges)(
+                    {f: output_data.target[f]},
+                    {f: output_data.prediction[f]},
+                    [str(c) for c in output_data.target[f].channel.values],
+                )
+                for f in steps
+            ],
+            n_workers=get_num_workers(max_workers=reader.eval_cfg.get("max_workers")),
+            backend="threading",
+            desc=f"Colour ranges {run_id} - {stream}",
+        )
+        colour_ranges = dict(zip(steps, ranges, strict=True))
 
     # Field plots: pass pre-loaded data if available, otherwise plot_data loads its own subset
     statistics = {}
@@ -414,6 +431,13 @@ def cached_scores_and_metrics_to_compute(
         them when the score maps / init-hour scores are requested) and
         ``recomputable_metrics[region][metric] -> parameters`` (the missing ones only: what
         has to be written back).
+
+    Notes
+    -----
+    A metric that can only come out NaN for the stream is skipped, so that it is neither
+    computed, nor written, nor the reason to load the data: ``psd`` of a stream that is
+    not gridded (no spherical harmonic transform), and the metrics that need a climatology
+    (``needs_climatology``) when the stream has none.
     """
     for option, name in (("plot_score_maps", "score_map"), ("plot_score_init_hour", "init_hour")):
         if plot_score_options.get(option, False) and not reads_data:
@@ -424,6 +448,20 @@ def cached_scores_and_metrics_to_compute(
         plot_score_options.get("plot_score_maps", False)
         or plot_score_options.get("plot_score_init_hour", False)
     )
+    skipped = {}
+    if reads_data and "psd" in metrics and not reader.is_gridded_data(stream):
+        skipped["psd"] = "the stream is not gridded"
+    if (
+        reads_data
+        and needs_climatology({stream: metrics})
+        and reader.get_climatology_filename(stream) is None
+    ):
+        for metric, parameters in metrics.items():
+            if needs_climatology({stream: {metric: parameters}}):
+                skipped[metric] = "the stream has no climatology"
+    for metric, why in skipped.items():
+        _logger.warning(f"RUN {reader.run_id} - {stream}: skipping {metric}: {why}.")
+    metrics = {m: p for m, p in metrics.items() if m not in skipped}
     stream_loaded_scores, recomputable_metrics = reader.load_scores(stream, regions, metrics)
 
     # cached scores as MetricResults; the ones computed later override them

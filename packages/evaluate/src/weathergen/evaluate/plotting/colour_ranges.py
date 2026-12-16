@@ -46,6 +46,9 @@ def data_colour_ranges(data_tars: dict, data_preds: dict, plot_chs: list[str]) -
         exactly into those of the whole (``merge_colour_ranges``).
     """
     has_ens = any("ens" in da.dims for da in data_preds.values())
+    # the plotted channels only: the data may hold many more (all the stream's channels)
+    data_tars = {fs: da.sel(channel=plot_chs) for fs, da in data_tars.items()}
+    data_preds = {fs: da.sel(channel=plot_chs) for fs, da in data_preds.items()}
     std_preds = {fs: da.std(dim="ens") for fs, da in data_preds.items()} if has_ens else {}
     biases = [p - t for t, p in zip(data_tars.values(), data_preds.values(), strict=False)]
     ranges = {}

@@ -1987,25 +1987,21 @@ class Scores:
             score.attrs["psd_method"] = psd_method
             return score
 
-        # Iterate over preserved dims (typically per channel)
+        # The preserved dims (typically the channels) as one leading axis of the fields:
+        # one call, the transforms batch the fields.
         shape = tuple(gt.sizes[d] for d in preserve_dims)
-        score_values = np.empty(shape)
+        gt_np, p_np = self._stack_for_psd(gt, p, spatial_dim, n_points, preserve_dims)
+        scores, attrs = compute_psd_score(gt=gt_np, p=p_np, **psd_kwargs)
+        score_values = np.reshape(np.broadcast_to(scores, (len(gt_np),)), shape)
         all_attrs: dict = {}
 
-        for idx in np.ndindex(*shape):
+        for i, idx in enumerate(np.ndindex(*shape)):
             sel = dict(zip(preserve_dims, idx, strict=False))
-            gt_slice = gt.isel(**sel)
-            p_slice = p.isel(**sel)
-            gt_np, p_np = self._stack_for_psd(gt_slice, p_slice, spatial_dim, n_points)
-
-            slice_score, slice_attrs = compute_psd_score(gt=gt_np, p=p_np, **psd_kwargs)
-            score_values[idx] = slice_score
-
             key = "_".join(
                 str(gt.coords[d].values[i]) if d in gt.coords else str(i) for d, i in sel.items()
             )
-            for k, v in slice_attrs.items():
-                all_attrs[f"{key}/{k}"] = v
+            for k, v in attrs.items():
+                all_attrs[f"{key}/{k}"] = v if k == "frequencies" else v[i]
 
         coords = {d: gt.coords[d] for d in preserve_dims if d in gt.coords}
         score = xr.DataArray(score_values, dims=preserve_dims, coords=coords)
@@ -2046,10 +2042,14 @@ class Scores:
 
     @staticmethod
     def _stack_for_psd(
-        gt: xr.DataArray, p: xr.DataArray, spatial_dim: str, n_points: int
+        gt: xr.DataArray,
+        p: xr.DataArray,
+        spatial_dim: str,
+        n_points: int,
+        preserve_dims: list[str] | None = None,
     ) -> tuple[np.typing.NDArray, np.typing.NDArray]:
         """
-        Reshape data to (n_batch, n_points) for PSD computation.
+        Reshape data to ([n_fields,] n_batch, n_points) for PSD computation.
 
         Parameters
         ----------
@@ -2061,20 +2061,21 @@ class Scores:
             Name of the spatial dimension along which to compute the PSD.
         n_points: int
             Number of points along the spatial dimension.
+        preserve_dims: list[str] | None
+            Dimensions kept as the leading ``n_fields`` axis (their sizes multiplied, in
+            C order); the other non-spatial dimensions form the batch.
         Returns
         -------
         gt_np: np.typing.NDArray
-            Reshaped ground truth data of shape (n_batch, n_points).
+            Reshaped ground truth data of shape (n_batch, n_points), or
+            (n_fields, n_batch, n_points) with ``preserve_dims``.
         p_np: np.typing.NDArray
-            Reshaped forecast data of shape (n_batch, n_points).
+            Reshaped forecast data of the same shape.
         """
-        non_spatial = [d for d in gt.dims if d != spatial_dim]
-        if non_spatial:
-            gt_np = gt.transpose(*non_spatial, spatial_dim).values.reshape(-1, n_points)
-            p_np = p.transpose(
-                *[d for d in p.dims if d != spatial_dim], spatial_dim
-            ).values.reshape(-1, n_points)
-        else:
-            gt_np = gt.values.reshape(1, -1)
-            p_np = p.values.reshape(1, -1)
+        preserve = list(preserve_dims or [])
+        fields = (int(np.prod([gt.sizes[d] for d in preserve])),) if preserve else ()
+        batch = [d for d in gt.dims if d != spatial_dim and d not in preserve]
+        gt_np = gt.transpose(*preserve, *batch, spatial_dim).values.reshape(*fields, -1, n_points)
+        batch = [d for d in p.dims if d != spatial_dim and d not in preserve]
+        p_np = p.transpose(*preserve, *batch, spatial_dim).values.reshape(*fields, -1, n_points)
         return gt_np, p_np

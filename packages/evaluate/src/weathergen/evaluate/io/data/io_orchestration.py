@@ -223,6 +223,8 @@ def dispatch_parallel(
         return []
 
     effective = min(n_workers, n_tasks)
+    # what the pool is about, before joblib's own progress lines
+    _logger.info(f"{desc}: {n_tasks} task(s) on {effective} {backend} worker(s).")
 
     # skip Parallel entirely when sequential loky to avoid pool-creation overhead
     if effective <= 1 and backend == "loky":
