@@ -149,6 +149,8 @@ class Trainer(TrainerBase):
         self.loss_spike_history = deque()
         self.t_training_start: float = 0
         self.training_loop_annotation_context = contextlib.nullcontext
+        self.optimizer_names: list[str] | None = None
+        self._muon_effective_lr_factor: float | None = None
 
     def get_batch_size_total(self, batch_size_per_gpu) -> int:
         """
@@ -1232,8 +1234,8 @@ class Trainer(TrainerBase):
             if stream_data is None:
                 continue
 
-            source_raw = getattr(stream_data, "source_raw", [])
-            target_times_raw = getattr(stream_data, "target_times_raw", [])
+            source_raw = stream_data.source_raw
+            target_times_raw = stream_data.target_times_raw
             source_start_idx = int(stream_data.sample_idx) - len(source_raw) + 1
 
             streams[stream_name] = {
@@ -1243,7 +1245,7 @@ class Trainer(TrainerBase):
                 "source_step_indices": [source_start_idx + step for step in range(len(source_raw))],
                 "target_step_indices": list(range(len(target_times_raw))),
                 "source_step_datetimes": [
-                    self._serialize_datetimes(getattr(raw_data, "datetimes", None))
+                    self._serialize_datetimes(raw_data.datetimes if raw_data is not None else None)
                     for raw_data in source_raw
                 ],
                 "target_step_datetimes": [
@@ -1296,10 +1298,12 @@ class Trainer(TrainerBase):
         return should_skip
 
     def _drop_latest_loss_record(self) -> None:
-        for hist_name in ("loss_hist", "losses_unweighted_hist", "stddev_unweighted_hist"):
-            hist = getattr(self.loss_calculator, hist_name)
-            if hist:
-                hist.pop()
+        if len(self.loss_calculator.loss_hist) > 0:
+            self.loss_calculator.loss_hist.pop()
+        if len(self.loss_calculator.losses_unweighted_hist) > 0:
+            self.loss_calculator.losses_unweighted_hist.pop()
+        if len(self.loss_calculator.stddev_unweighted_hist) > 0:
+            self.loss_calculator.stddev_unweighted_hist.pop()
 
     def _maybe_log_loss_spike(self, loss_value: float, batch, mini_epoch: int, bidx: int) -> bool:
         if not self.loss_spike_cfg.enabled:
