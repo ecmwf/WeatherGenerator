@@ -181,7 +181,7 @@ exclude-newer = "2026-11-16T00:00:00Z"
 # flash-attn-4 4.0.0b43 was released after the cutoff above.
 exclude-newer-package = { flash-attn-4 = "2026-12-10T00:00:00Z" }
 
-required-version = "==0.13.7"
+required-version = ">=0.13.15"
 
 # The supported environments
 # TODO: add macos and windows (CPU only, for running tests)
