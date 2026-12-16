@@ -17,10 +17,23 @@ from omegaconf import OmegaConf
 from weathergen.datasets.tokenizer_utils import theta_phi_to_standard_coords
 from weathergen.datasets.utils import (
     healpix_verts_rots,
-    locs_to_cell_coords_ctrs,
-    locs_to_ctr_coords,
     s2tor3,
+    vecs_to_rots,
 )
+
+
+def _rotate_points_per_cell(cell_rots, points, points_per_cell):
+    """Apply each healpix cell's 3x3 rotation to the points that belong to it.
+
+    ``points`` is already concatenated; ``points_per_cell[i]`` is the number of rows
+    that belong to cell ``i`` (zero for empty cells). Equivalent to concatenating a
+    per-cell list and then ``locs_to_cell_coords_ctrs``, but without building that list.
+    """
+    cell_index = torch.repeat_interleave(
+        torch.arange(points_per_cell.shape[0], device=points.device),
+        points_per_cell.to(device=points.device, dtype=torch.int64),
+    )
+    return torch.bmm(cell_rots[cell_index], points.unsqueeze(-1)).squeeze(-1)
 
 
 class TargetCoords:
@@ -153,8 +166,6 @@ class TargetCoords:
 
         # target points from lat/lon to xyz on the unit sphere
         target_coords = s2tor3(*theta_phi_to_standard_coords(coords))
-        # tuple of tensors with the target points of each healpix cell, <points in cell, 3> each
-        tcs = torch.split(target_coords, masked_points_per_cell.tolist())
 
         if target_coords.shape[0] == 0:
             return torch.tensor([])
@@ -193,13 +204,13 @@ class TargetCoords:
         # local coords: each flag enabled in the stream config adds its features
         tcoords_features.extend(
             self.compute_local_coords(
-                target_coords_cfg.get("local_coords", {}), tcs, masked_points_per_cell
+                target_coords_cfg.get("local_coords", {}), target_coords, masked_points_per_cell
             )
         )
 
         return torch.cat(tcoords_features, dim=-1).to(torch.float32)
 
-    def compute_local_coords(self, local_coords_cfg, tcs, points_per_cell):
+    def compute_local_coords(self, local_coords_cfg, target_coords, points_per_cell):
         """Compute local coordinates for target coords.
         Each set enabled in local_coords_cfg adds its features.
         """
@@ -220,7 +231,9 @@ class TargetCoords:
         for i, (point, rots) in enumerate(self.cell_points_rots.items()):
             if point in ref_points:
                 # positions of the target points relative to this cell point
-                local_coords.append(ref - locs_to_cell_coords_ctrs(rots, tcs))
+                local_coords.append(
+                    ref - _rotate_points_per_cell(rots, target_coords, points_per_cell)
+                )
 
             if local_coords_cfg.get("cell_shape", True) is True:
                 # positions of the other 4 cell points relative to this cell point
@@ -230,9 +243,24 @@ class TargetCoords:
         # positions of the target points relative to the centers of the 8 neighboring cells
         nbor_local_coords = []
         if local_coords_cfg.get("relative_to_nbors", True) is True:
-            nbor_local_coords = [
-                ref - torch.cat(locs_to_ctr_coords(c, tcs)) for c in self.hpy_nctrs_target
-            ]
+            # Eight neighbor-center frames: one vecs_to_rots + batched matmul instead of
+            # eight list-split round trips through locs_to_ctr_coords.
+            n_nbors, n_cells, _ = self.hpy_nctrs_target.shape
+            nbor_rots = (
+                vecs_to_rots(self.hpy_nctrs_target.reshape(-1, 3))
+                .to(torch.float32)
+                .reshape(n_nbors, n_cells, 3, 3)
+            )
+            cell_index = torch.repeat_interleave(
+                torch.arange(n_cells, device=target_coords.device),
+                points_per_cell.to(device=target_coords.device, dtype=torch.int64),
+            )
+            rotated_nbors = torch.matmul(
+                nbor_rots[:, cell_index],
+                target_coords.unsqueeze(0).unsqueeze(-1).expand(n_nbors, -1, -1, -1),
+            ).squeeze(-1)
+            # one <points, 3> tensor per neighbor
+            nbor_local_coords = list(ref - rotated_nbors)
 
         # normalization, neighbors with twice the spread
         if local_coords_cfg.get("normalization", True):
