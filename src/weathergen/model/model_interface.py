@@ -423,7 +423,7 @@ class CheckpointSources:
         # the set entries by name, each as {run_id, mini_epoch, enabled} with defaults filled in
         self.entries = {}
         for name in self.NAMES:
-            entry = cfg.get(name, None) or {}
+            entry = cfg.get(name) or {}
             if entry.get("run_id", None) is not None:
                 mini_epoch = entry.get("mini_epoch", None)
                 self.entries[name] = {
@@ -460,7 +460,7 @@ def load_part_from_checkpoint(
     Args:
         run_id : run_id of the model providing the ``part`` weights
         mini_epoch : The mini_epoch to load. Default (-1) is the latest mini_epoch
-        strict_missing : if True, raise instead of warn if the checkpoint lacks some of the 
+        strict_missing : if True, raise instead of warn if the checkpoint lacks some of the
             parameters of the ``part``. Use it for frozen parts, where these would stay random.
     """
     if is_root():
