@@ -171,10 +171,11 @@ def write_diffusion_steps_output(
     sample/stream. See :class:`DiffusionStepsZarrWriter` and
     ``scripts/analytics/diffusion/plot_diffusion_steps.py``.
     """
-    analytics_output = getattr(model_output, "diffusion_steps_output", None)
-    if analytics_output is None or cf.stage != "inference":
+
+    if not hasattr(model_output, "diffusion_steps_output") or cf.stage != "inference":
         return
 
+    analytics_output = model_output.diffusion_steps_output
     outputs_physical = [
         loss_name
         for loss_name, loss_term in val_cfg.losses.items()
