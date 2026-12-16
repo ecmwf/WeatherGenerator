@@ -29,7 +29,14 @@ from weathergen.model.attention import (
 )
 from weathergen.model.layers import MLP
 from weathergen.model.model import Model, ModelParams
-from weathergen.model.utils import apply_fct_to_blocks, freeze_weights
+from weathergen.model.utils import (
+    apply_fct_to_blocks,
+    broadcast_matching_params,
+    check_reset_not_frozen,
+    freeze_weights,
+    log_trainable_summary,
+    reset_weights,
+)
 from weathergen.utils.distributed import is_root
 from weathergen.utils.performance import register_nvtx_hooks
 from weathergen.utils.utils import get_dtype
@@ -39,6 +46,20 @@ logger = logging.getLogger(__name__)
 
 # same as in config: student_teacher, forecasting, masking
 type TrainingMode = str
+
+
+def _has_trainable_params(module: torch.nn.Module) -> bool:
+    """True if the module has at least one parameter with requires_grad=True.
+
+    FSDP2 raises "RuntimeError: _chunk_cat expects non-empty tensor" in the
+    backward reduce-scatter (foreach_reduce) when a fully_shard group contains
+    only frozen parameters, since there are no gradients to reduce. This happens
+    during fine-tuning (e.g. forecast fine-tuning freezes the encoder and
+    latent_heads). Skipping fully_shard for fully-frozen modules leaves their
+    parameters in the root FSDP group, which still has trainable parameters, so
+    they remain sharded without triggering the empty-gradient reduce.
+    """
+    return any(p.requires_grad for p in module.parameters())
 
 
 def init_model_and_shard(
@@ -66,10 +87,9 @@ def init_model_and_shard(
     # TODO: this should be handled in the encoder to be close where q_cells is defined
     if "q_cells" in cf.freeze_modules:
         model.encoder.q_cells.requires_grad = False
-    if "register_tokens" in cf.freeze_modules:
-        model.encoder.register_tokens.requires_grad = False
-    if "class_tokens" in cf.freeze_modules:
-        model.encoder.class_tokens.requires_grad = False
+    if "q_aux" in cf.freeze_modules:
+        if model.encoder.q_aux is not None:
+            model.encoder.q_aux.requires_grad = False
 
     if with_ddp and not with_fsdp:
         # create DDP model if running without FSDP
@@ -79,6 +99,7 @@ def init_model_and_shard(
             find_unused_parameters=cf.get("ddp_find_unused_parameters", True),
             gradient_as_bucket_view=True,
             bucket_cap_mb=512,
+            static_graph=cf.get("ddp_static_graph", False),
         )
 
     elif with_ddp and with_fsdp:
@@ -103,18 +124,26 @@ def init_model_and_shard(
         )
 
         for module in model.encoder.ae_local_engine.ae_local_blocks.modules():
-            if isinstance(module, modules_to_shard):
+            if isinstance(module, modules_to_shard) and _has_trainable_params(module):
                 fully_shard(module, **fsdp_kwargs)
 
         for module in model.encoder.ae_local_global_engine.ae_adapter.modules():
-            if isinstance(module, modules_to_shard):
+            if isinstance(module, modules_to_shard) and _has_trainable_params(module):
                 fully_shard(module, **fsdp_kwargs)
 
         for module in model.encoder.ae_global_engine.ae_global_blocks.modules():
+            if isinstance(module, modules_to_shard) and _has_trainable_params(module):
+                fully_shard(module, **fsdp_kwargs)
+
+        if cf.get("diffusion", {}).get("enabled", False):
+            model_fe_blocks = model.forecast_engine.net.fe_blocks
+        else:
+            model_fe_blocks = model.forecast_engine.fe_blocks
+        for module in model_fe_blocks.modules():
             if isinstance(module, modules_to_shard):
                 fully_shard(module, **fsdp_kwargs)
 
-        for module in model.forecast_engine.fe_blocks.modules():
+        for module in model.latent_heads.modules():
             if isinstance(module, modules_to_shard):
                 # reshard_after_forward=False keeps FE parameters unsharded
                 # during the multi-step rollout loop.
@@ -122,8 +151,18 @@ def init_model_and_shard(
                 fully_shard(module, reshard_after_forward=False, **fsdp_kwargs)
 
         for module in model.latent_heads.modules():
-            if isinstance(module, modules_to_shard):
+            if isinstance(module, modules_to_shard) and _has_trainable_params(module):
                 fully_shard(module, **fsdp_kwargs)
+
+        if model.deep_ssl_fusion is not None:
+            for module in model.deep_ssl_fusion.modules():
+                if isinstance(module, modules_to_shard) and _has_trainable_params(module):
+                    fully_shard(module, **fsdp_kwargs)
+
+        if model.deep_ssl_level_projections is not None:
+            for module in model.deep_ssl_level_projections.modules():
+                if isinstance(module, modules_to_shard) and _has_trainable_params(module):
+                    fully_shard(module, **fsdp_kwargs)
 
         full_precision_fsdp_kwargs = {
             "mp_policy": (
@@ -137,7 +176,7 @@ def init_model_and_shard(
         }
 
         for module in model.target_token_engines.modules():
-            if isinstance(module, modules_to_shard):
+            if isinstance(module, modules_to_shard) and _has_trainable_params(module):
                 fully_shard(module, **full_precision_fsdp_kwargs)
 
     if with_ddp and with_fsdp:
@@ -154,21 +193,76 @@ def init_model_and_shard(
             torch.distributed.fsdp.register_fsdp_forward_method(embed, "forward")
 
     # complete initalization and load model if inference/continuing a run
+    loaded_from_run_id = None
     if run_id_contd is not None:
         if is_root():
             logger.info(f"Continuing run with id={run_id_contd} at mini_epoch {mini_epoch_contd}.")
-        model = load_model(cf, model, device, run_id_contd, mini_epoch_contd)
+        model = load_model(cf, model, device, run_id_contd, with_ddp, with_fsdp, mini_epoch_contd)
+        loaded_from_run_id = run_id_contd
     elif cf.get("load_chkpt", {}).get("run_id", None):
         run_id = cf.load_chkpt.run_id
         mini_epoch = cf.load_chkpt.get("mini_epoch", -1)
         if is_root():
             logger.info(f"Loading checkpoint from id={run_id} at mini_epoch {mini_epoch}.")
-        model = load_model(cf, model, device, run_id, mini_epoch)
+        model = load_model(cf, model, device, run_id, with_ddp, with_fsdp, mini_epoch)
+        loaded_from_run_id = run_id
     else:
         if with_ddp and with_fsdp:
             model.to_empty(device="cuda")
             if with_fsdp:
                 model.reset_parameters()
+
+    # Reset specified modules when starting a new stage (e.g. pretrain -> finetune);
+    # skip when resuming the same run.
+    current_run_id = cf.general.run_id
+    if loaded_from_run_id is not None and loaded_from_run_id != current_run_id:
+        reset_modules = cf.get("reset_modules", "")
+        if reset_modules:
+            assert not with_fsdp, "reset_modules with FSDP-sharded parameters is not supported"
+            # a parameter that is both reset and frozen would stay random forever
+            check_reset_not_frozen(model, reset_modules)
+            if is_root():
+                logger.info(f"Resetting weights for modules matching: {reset_modules}")
+            apply_fct_to_blocks(model, reset_modules, reset_weights)
+            # each rank resets with its own RNG; sync to rank 0 like DDP does at wrap time
+            broadcast_matching_params(model, reset_modules, src=0)
+
+    if is_root():
+        log_trainable_summary(model)
+
+    # Optionally overlay the encoder from a separate checkpoint. This runs after the primary
+    # load so it takes precedence for encoder weights regardless of whether this is a fresh
+    # load or a continuation.
+    encoder_run_id = cf.get("load_encoder_chkpt", {}).get("run_id", None)
+    if encoder_run_id:
+        model = load_part_from_checkpoint(
+            cf,
+            model,
+            device,
+            encoder_run_id,
+            with_ddp,
+            with_fsdp,
+            cf.load_encoder_chkpt.get("mini_epoch", -1),
+            prefixes=_ENCODER_PREFIXES,
+            part="encoder",
+            cfg_key="load_encoder_chkpt",
+        )
+
+    # Optionally overlay the physical decoder from a separate checkpoint -- as above.
+    decoder_run_id = cf.get("load_decoder_chkpt", {}).get("run_id", None)
+    if decoder_run_id:
+        model = load_part_from_checkpoint(
+            cf,
+            model,
+            device,
+            decoder_run_id,
+            with_ddp,
+            with_fsdp,
+            cf.load_decoder_chkpt.get("mini_epoch", -1),
+            prefixes=_DECODER_PREFIXES,
+            part="decoder",
+            cfg_key="load_decoder_chkpt",
+        )
 
     # model params
     model_params = ModelParams(cf).create(cf)
@@ -178,11 +272,39 @@ def init_model_and_shard(
     return model, model_params
 
 
-def load_model(cf, model, device, run_id: str, mini_epoch=-1):
+def _strip_module_prefix(key: str) -> str:
+    """Drop a single leading ``module.`` from a state_dict key, if present.
+
+    Deliberately not ``key.replace("module.", "")``: that strips the substring anywhere in the
+    path, so a genuine submodule named ``module`` would be corrupted.
+    """
+    return key[len("module.") :] if key.startswith("module.") else key
+
+
+def _align_module_prefix(params: dict, model_sd) -> dict:
+    """Match a checkpoint's ``module.`` key convention to the model's.
+
+    A DDP-wrapped save carries a ``module.`` prefix that a bare model's state_dict lacks (and
+    vice versa). Both load paths resolve parameters by exact name, so a mismatch means every
+    lookup misses -- silently, in the sharded path, which skips non-matching names one by one
+    and can end up loading nothing at all.
+    """
+    if not params:
+        return params
+    model_has_prefix = next(iter(model_sd)).split(".")[0] == "module"
+    params_has_prefix = next(iter(params)).split(".")[0] == "module"
+    if model_has_prefix and not params_has_prefix:
+        return {"module." + k: v for k, v in params.items()}
+    if not model_has_prefix and params_has_prefix:
+        return {_strip_module_prefix(k): v for k, v in params.items()}
+    return params
+
+
+def load_model(cf, model, device, run_id: str, with_ddp: bool, with_fsdp: bool, mini_epoch: int):
     """Loads model state from checkpoint and checks for missing and unused keys.
     Args:
         run_id : model_id of the trained model
-        mini_epoch : The mini_epoch to load. Default (-1) is the latest mini_epoch
+        mini_epoch : The mini_epoch to load.
     """
 
     path_run = get_path_model(cf, run_id=run_id)
@@ -195,13 +317,18 @@ def load_model(cf, model, device, run_id: str, mini_epoch=-1):
         path_run / filename, map_location=torch.device("cpu"), mmap=True, weights_only=True
     )
 
-    is_model_sharded = cf.with_ddp and cf.with_fsdp
+    is_model_sharded = with_ddp and with_fsdp
     if is_model_sharded:
         meta_sharded_sd = model.state_dict()
+        params = _align_module_prefix(params, meta_sharded_sd)
+
         maybe_sharded_sd = {}
         for param_name, full_tensor in params.items():
             sharded_meta_param = meta_sharded_sd.get(param_name)
-            if sharded_meta_param is None:
+            if (
+                sharded_meta_param is None
+                or type(sharded_meta_param) is not torch.distributed.tensor.DTensor
+            ):
                 logger.warning(f"Parameter {param_name} from checkpoint not found in model.")
                 continue
             sharded_tensor = distribute_tensor(
@@ -236,20 +363,7 @@ def load_model(cf, model, device, run_id: str, mini_epoch=-1):
 
     else:
         # fix mismatch between state_dict keys that can occur between interactive/non-interactive
-        model_has_prefix_module = list(model.state_dict().keys())[0].split(".")[0] == "module"
-        params_has_prefix_module = list(params.keys())[0].split(".")[0] == "module"
-        if model_has_prefix_module and not params_has_prefix_module:
-            # add "module." prefix
-            params_temp = {}
-            for k in params.keys():
-                params_temp["module." + k] = params[k]
-            params = params_temp
-        elif not model_has_prefix_module and params_has_prefix_module:
-            # remove "module." prefix
-            params_temp = {}
-            for k in params.keys():
-                params_temp[k.replace("module.", "")] = params[k]
-            params = params_temp
+        params = _align_module_prefix(params, model.state_dict())
         # load checkpoint
         mkeys, ukeys = model.load_state_dict(params, strict=False)
         model = model.to(device)
@@ -261,6 +375,119 @@ def load_model(cf, model, device, run_id: str, mini_epoch=-1):
         logger.warning(f"Missing keys when loading model: {mkeys}")
     if len(ukeys) > 0:
         logger.warning(f"Unused keys when loading model: {ukeys}")
+
+    return model
+
+
+# top-level module prefixes that make up the physical decoder
+_DECODER_PREFIXES = ("embed_target_coords", "target_token_engines", "pred_heads")
+
+# top-level module prefix that makes up the encoder (stream embedders + ae_* engines + queries)
+_ENCODER_PREFIXES = ("encoder",)
+
+
+def load_part_from_checkpoint(
+    cf,
+    model,
+    device,
+    run_id: str,
+    with_ddp: bool,
+    with_fsdp: bool,
+    mini_epoch,
+    *,
+    prefixes: tuple[str, ...],
+    part: str,
+    cfg_key: str,
+):
+    """Overlay one named part of a model (``prefixes``) from another run's checkpoint.
+
+    Filters the checkpoint to keys matching ``prefixes`` and loads them into ``model`` with
+    ``strict=False`` (all other weights are left untouched); e.g. reusing a pretrained
+    decoder/encoder together with a forecast engine that was trained separately (see
+    load_model for the primary load). Shapes must already agree -- this overlays weights,
+    it does not reshape anything.
+
+    Args:
+        run_id : run_id of the model providing the ``part`` weights
+        mini_epoch : The mini_epoch to load. Default (-1) is the latest mini_epoch
+    """
+    if is_root():
+        logger.info(f"Loading {part} weights from id={run_id} at mini_epoch {mini_epoch}.")
+
+    path_run = get_path_model(run_id=run_id)
+    mini_epoch_id = (
+        f"chkpt{mini_epoch:05d}" if mini_epoch != -1 and mini_epoch is not None else "latest"
+    )
+    filename = f"{run_id}_{mini_epoch_id}.chkpt"
+
+    params = torch.load(
+        path_run / filename, map_location=torch.device("cpu"), mmap=True, weights_only=True
+    )
+
+    part_params = {k: v for k, v in params.items() if _strip_module_prefix(k).startswith(prefixes)}
+
+    if not part_params:
+        msg = (
+            f"{cfg_key}: no {part} weights (matching {prefixes}) found in "
+            f"checkpoint {filename} (run_id={run_id}). Asking for a {part} overlay from a "
+            f"checkpoint that has no {part} is always a misconfiguration."
+        )
+        raise RuntimeError(msg)
+
+    # Align the "module." convention *before* either load path.
+    model_sd = model.state_dict()
+    num_matched = len(part_params)
+    part_params = _align_module_prefix(part_params, model_sd)
+
+    is_model_sharded = with_ddp and with_fsdp
+    if is_model_sharded:
+        meta_sharded_sd = model_sd
+        maybe_sharded_sd = {}
+        skipped = []
+        for param_name, full_tensor in part_params.items():
+            sharded_meta_param = meta_sharded_sd.get(param_name)
+            if (
+                sharded_meta_param is None
+                or type(sharded_meta_param) is not torch.distributed.tensor.DTensor
+            ):
+                skipped.append(param_name)
+                continue
+            sharded_tensor = distribute_tensor(
+                full_tensor,
+                sharded_meta_param.device_mesh,
+                sharded_meta_param.placements,
+            )
+            maybe_sharded_sd[param_name] = torch.nn.Parameter(sharded_tensor)
+        if skipped and is_root():
+            # one summary line, not one per parameter per rank -- the old per-param warning
+            # produced thousands of lines and buried the "Loaded 0" that mattered.
+            logger.warning(
+                f"{cfg_key}: skipped {len(skipped)}/{num_matched} {part} parameters "
+                f"(not found in model or not sharded), e.g. {skipped[:3]}."
+            )
+        _, ukeys = model.load_state_dict(maybe_sharded_sd, strict=False, assign=True)
+        loaded = maybe_sharded_sd
+    else:
+        _, ukeys = model.load_state_dict(part_params, strict=False)
+        model = model.to(device)
+        loaded = part_params
+
+    if not loaded:
+        msg = (
+            f"{cfg_key} matched {num_matched} {part} tensors in {filename} "
+            f"(run_id={run_id}) but loaded none into the model -- this would silently train a "
+            f"randomly initialised {part}. Checkpoint key: {next(iter(part_params))!r}; "
+            f"model key: {next(iter(model_sd))!r}."
+        )
+        raise RuntimeError(msg)
+
+    logger.info(
+        f"Loaded {len(loaded)}/{num_matched} {part} tensors from checkpoint {filename} "
+        f"(run_id={run_id})."
+    )
+    # ukeys = keys absent in the model; missing keys are intentionally not reported here
+    if len(ukeys) > 0:
+        logger.warning(f"{part.capitalize()} keys from checkpoint not present in model: {ukeys}")
 
     return model
 

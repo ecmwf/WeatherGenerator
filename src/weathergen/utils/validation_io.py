@@ -8,6 +8,7 @@
 # nor does it submit to any jurisdiction.
 
 import logging
+import pathlib
 
 import numpy as np
 import torch
@@ -16,6 +17,7 @@ import weathergen.common.config as config
 import weathergen.common.io as io
 from weathergen.common.io import TimeRange, zarrio_writer
 from weathergen.datasets.data_reader_base import TimeWindowHandler
+from weathergen.model.engines import LatentState
 from weathergen.utils.utils import is_stream_reconstructed
 
 _logger = logging.getLogger(__name__)
@@ -120,6 +122,7 @@ def write_output(
     model_output,
     target_aux_out,
     chunked_inference,
+    store_path: "pathlib.Path | None" = None,
 ):
     """
     Interface for writing model output
@@ -217,7 +220,10 @@ def write_output(
     else:
         output_stream_names = stream_names
 
-    output_streams = {name: stream_names.index(name) for name in output_stream_names}
+    write_latents = io.LATENT_STREAM in output_stream_names
+    output_streams: dict[str, int] = {
+        name: stream_names.index(name) for name in output_stream_names if name != io.LATENT_STREAM
+    }
     _logger.debug(f"Using output streams: {output_streams} from streams: {stream_names}")
 
     target_channels: list[list[str]] = [list(stream.val_target_channels) for stream in stream_infos]
@@ -242,6 +248,10 @@ def write_output(
     source_windows = (twh.window(idx) for idx in sample_idxs)
     source_intervals = [TimeRange(window.start, window.end) for window in source_windows]
 
+    latents_all = (
+        get_latent_output(batch, model_output, timestep_idxs_chunk) if write_latents else None
+    )
+
     data = io.OutputBatchData(
         sources,
         source_intervals,
@@ -254,10 +264,55 @@ def write_output(
         target_channels,
         source_channels,
         geoinfo_channels,
-        sample_start,
-        forecast_offset,
+        sample_start=sample_start,
+        forecast_offset=forecast_offset,
         forecast_steps_override=timestep_idxs_chunk,
+        latents=latents_all,
     )
-    with zarrio_writer(config.get_path_results(cf, mini_epoch), val_cfg.get("output", {})) as zio:
+
+    store_path = store_path if store_path is not None else config.get_path_results(cf, mini_epoch)
+
+    with zarrio_writer(store_path, val_cfg.get("output", {})) as zio:
         for subset in data.items():
             zio.write_zarr(subset)
+
+
+def get_latent_output(batch, model_output, timestep_idxs):
+    """
+    Interface for getting latent states
+
+    timestep_idxs are the global forecast steps computed by this chunk (the same list passed as
+    forecast_steps_override to OutputBatchData); latents are read via model_output.chunk_idx().
+    """
+
+    # collect latent outputs per forecast step and per sample
+    fp32 = torch.float32
+
+    sample_idxs = [
+        list(sample.streams_data.values())[0].sample_idx
+        for sample in batch.get_source_samples().get_samples()
+    ]
+
+    latents_all: list[list[dict]] = []
+    for t_idx in timestep_idxs:
+        latents_all.append([])
+        latent_pred = model_output.get_latent_prediction(model_output.chunk_idx(t_idx))
+        n_samples = len(sample_idxs)
+        for i_sample in range(n_samples):
+            per_sample: dict = {}
+            for lname, lval in latent_pred.items():
+                if isinstance(lval, LatentState):
+                    fields = {
+                        "tokens": lval.z_pre_norm,
+                        "register_tokens": lval.register_tokens,
+                        "class_token": lval.class_token,
+                    }
+                    for field_name, tensor in fields.items():
+                        if tensor is not None:
+                            sample_tensor = tensor[i_sample]
+                            per_sample[field_name] = sample_tensor.detach().to(fp32).cpu().numpy()
+                else:
+                    per_sample[lname] = lval[i_sample].detach().to(fp32).cpu().numpy()
+            latents_all[-1].append(per_sample)
+
+    return latents_all
