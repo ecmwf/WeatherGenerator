@@ -145,7 +145,7 @@ def _strip_interpolation(conf: Config) -> Config:
                 val = "???"
             elif OmegaConf.is_config(conf[key]):
                 val = _strip_interpolation(conf[key])
-            elif key.startswith("_"):
+            elif isinstance(key, str) and key.startswith("_"):
                 continue  # Skip hidden/backup keys
             elif OmegaConf.is_interpolation(conf, key):
                 raw_key = f"_{key}"
@@ -239,6 +239,7 @@ def load_run_config(
         else:
             path = Path(model_path) / run_id
 
+        # mini_epoch = -1
         config_path_with_epoch = path / _get_model_config_file_read_name(run_id, mini_epoch)
         config_path_without_epoch = path / _get_model_config_file_read_name(run_id, None)
 
@@ -472,6 +473,9 @@ def load_merge_configs(
     else:
         base_config = load_run_config(from_run_id, mini_epoch, None, private_config=private_config)
         from_run_id = get_run_id_from_config(base_config)
+        with open_dict(base_config):
+            # one-shot action key: must be set per stage, not inherited from the previous run
+            base_config.pop("reset_modules", None)
     with open_dict(base_config):
         base_config.from_run_id = from_run_id
         # streams from an overwrite's streams_directory replace inherited streams
