@@ -1,0 +1,87 @@
+from typing import Any
+
+import torch
+
+from weathergen.datasets.batch import ModelBatch
+from weathergen.model.model import ModelParams
+from weathergen.model.utils import apply_fct_to_blocks, freeze_weights, set_to_eval
+from weathergen.train.target_and_aux_module_base import (
+    TargetAndAuxModuleBase,
+    TargetAuxOutput,
+)
+
+
+class DiffusionLatentTargetEncoder(TargetAndAuxModuleBase):
+    def __init__(self, cf, encoder, is_model_sharded=True):
+        self.cf = cf
+        self.encoder = encoder
+
+        apply_fct_to_blocks(self.encoder, ".*", freeze_weights)
+        apply_fct_to_blocks(self.encoder, ".*", set_to_eval)
+
+        self.is_model_sharded = is_model_sharded
+        # Build a name → param map once
+        self.src_params = dict(self.encoder.named_parameters())
+
+        # self.reset()
+
+    @torch.no_grad()
+    def reset(self):
+        """
+        This function resets the EMAModel to be the same as the Model.
+
+        It operates via the state_dict to be able to deal with sharded tensors in case
+        FSDP2 is used.
+        """
+
+        self.encoder.to_empty(device="cuda")
+        for p in self.encoder.parameters():
+            p.requires_grad = False
+        maybe_sharded_sd = self.encoder.state_dict()
+        mkeys, ukeys = self.encoder.load_state_dict(maybe_sharded_sd, strict=False, assign=False)
+        self.encoder.eval()
+
+    def update_state_post_opt_step(self, istep, batch, model, **kwargs) -> None:
+        if self.is_model_sharded:
+            self.encoder.reshard()
+
+    def compute(
+        self,
+        istep: int,
+        batch: ModelBatch,
+        model_params: ModelParams,
+        model: torch.nn.Module,
+        *args,
+        **kwargs,
+    ) -> tuple[Any, Any]:
+        # one noise level per target sample, drawn by the Masker
+        sample_meta_info = batch.stack_sample_meta_info()
+        assert "noise_level" in sample_meta_info, (
+            "noise_level missing in sample meta info; set masking_strategy_config.noise_level of "
+            "the target strategy"
+        )
+        noise_level = sample_meta_info["noise_level"]
+
+        with torch.no_grad():
+            self.encoder.encoder.eval()
+            tokens, posteriors, intermediates = self.encoder.encoder(
+                model_params=model_params, batch=batch
+            )
+            shape = (len(batch), batch.get_num_source_steps(), *tokens.shape[1:])
+            tokens_multi = tokens.reshape(shape)
+
+        output_idxs = batch.get_output_idxs()
+        assert len(output_idxs) > 0
+
+        # The encoder produces a single target latent (tokens_multi[:, -1]) regardless of
+        # how many forecast steps are requested.  Initialise with a single slot so that
+        # _expand_targets_to_match_preds (in trainer.py) replicates the target across all
+        # forecast steps automatically — both for T-step autoregressive rollouts and for the
+        # single-step ODE-trajectory case.
+        target_aux_output = TargetAuxOutput(1, [0])
+        target_aux_output.add_latent_target(0, "diffusion_latent", tokens_multi[:, -1])
+
+        # TODO: write function in TargetAuxOutput class
+        target_aux_output.aux_outputs = {"noise_level": noise_level}
+
+        return target_aux_output
