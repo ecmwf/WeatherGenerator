@@ -92,6 +92,10 @@ class DataReaderRadklim(DataReaderTimestep):
         None
         """
 
+        self.current_file = None
+        self.current_filepath = None
+        self.current_file_times = None
+
         self.base_path = Path(filename)
         if not self.base_path.exists():
             raise FileNotFoundError(f"RADKLIM base path not found: {self.base_path}")
@@ -219,11 +223,6 @@ class DataReaderRadklim(DataReaderTimestep):
 
         # Get target channel weights
         self.target_channel_weights = self.parse_target_channel_weights()
-
-        # File caching
-        self.current_file = None
-        self.current_filepath = None
-        self.current_file_times = None
 
         ds_name = stream_info["name"]
         _logger.info(f"{ds_name}: source channels: {self.source_channels}")
@@ -398,13 +397,13 @@ class DataReaderRadklim(DataReaderTimestep):
         # Use cached file if same path
         if (
             cache
-            and getattr(self, "current_filepath", None) == filepath
-            and getattr(self, "current_file", None) is not None
-            and getattr(self, "current_file_times", None) is not None
+            and self.current_filepath == filepath
+            and self.current_file is not None
+            and self.current_file_times is not None
         ):
             return self.current_file, self.current_file_times
 
-        if getattr(self, "current_file", None) is not None:
+        if self.current_file is not None:
             try:
                 self.current_file.close()
             except Exception:
