@@ -1595,7 +1595,12 @@ class Scores:
         Returns
         -------
         xr.DataArray
-            Rank histogram data array averaged over the provided dimensions
+            One number per field (the score arrays hold no histogram axis): the root mean
+            square deviation of the rank frequencies from the flat histogram of a
+            calibrated ensemble, relative to the flat frequency (0 = flat).  The
+            histogram itself, averaged over the samples, travels as the score's
+            ``curves`` (``rank_histogram`` over ``rank_bin`` and the other dims), as the
+            quantiles of the Q-Q analysis.
         """
 
         # unstack stacked time-dimension beforehand if required (time may be stacked for forecast
@@ -1631,9 +1636,9 @@ class Scores:
                     da.random.random(size=fcst_stacked.shape, chunks=fcst_stacked.chunks)
                     * noise_fac
                 )
-        # preserve the other coordinates
+        # preserve the other coordinates, with their dimensions (e.g. init_times along sample)
         preserved_coords = {
-            c: obs_stacked[c].values
+            c: (obs_stacked[c].dims, obs_stacked[c].values)
             for c in obs_stacked.coords
             if all(dim not in {self._ens_dim, "npoints"} for dim in obs_stacked[c].dims)
         }
@@ -1657,11 +1662,18 @@ class Scores:
             rank_counts = rank_counts.assign_coords({coord_name: coord_values})
 
         # provide normalized rank counts if desired
+        npoints = len(fcst_stacked["npoints"])
         if norm:
-            npoints = len(fcst_stacked["npoints"])
             rank_counts = rank_counts / npoints
 
-        return rank_counts
+        frequencies = rank_counts if norm else rank_counts / npoints
+        flat = 1.0 / frequencies.sizes["rank_bin"]
+        score = np.sqrt(((frequencies - flat) ** 2).mean(dim="rank_bin")) / flat
+        curves = xr.Dataset({"rank_histogram": frequencies})
+        if "sample" in curves.dims:
+            curves = curves.mean("sample")
+        score.attrs["curves"] = curves
+        return score
 
     def calc_rank_histogram_xskillscore(self, p: xr.DataArray, gt: xr.DataArray) -> xr.DataArray:
         """
@@ -1823,7 +1835,7 @@ class Scores:
                 "Cannot calculate Q-Q analysis without aggregation dimensions (agg_dims=None)."
             )
 
-        _logger.info(f"Starting Q-Q analysis with {n_quantiles} quantiles")
+        _logger.debug(f"Starting Q-Q analysis with {n_quantiles} quantiles")
 
         # Generate quantile levels
         if focus_extremes:
@@ -1898,7 +1910,7 @@ class Scores:
             "iqr_percentiles": list(iqr_percentiles),
         }
         overall_qq_score.attrs["curves"] = curves
-        _logger.info("Q-Q analysis completed")
+        _logger.debug("Q-Q analysis completed")
         return overall_qq_score
 
     def calc_psd(
