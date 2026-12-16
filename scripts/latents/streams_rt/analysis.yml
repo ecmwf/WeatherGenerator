@@ -1,0 +1,4 @@
+# Same store as sdnbfpve's own ERA5_in (od/0001, to 2025-07-31), given by its location under
+# /ec/ai so runs do not depend on the /home/mlx/ai-ml/datasets link. Only the location changes.
+ERA5_in:
+  filenames: ['/ec/ai/project/ai-ml/datasets/aifs-od-an-oper-0001-mars-n320-2016-2025-6h-v1-for-single-v2.zarr']

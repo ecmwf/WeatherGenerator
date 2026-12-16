@@ -1,0 +1,20 @@
+# ERA5: the decoder output grid.
+#
+# Real-time forecasting needs the decoder to emit target coordinates at dates no
+# store covers, which is what the `offgrid` reader is for. On the ssl-diffusion
+# branch sdnbfpve's checkpoint requires, that reader arrives via the port on
+# shmh40/dev-ssl-diffusion/real-time-forecast; running against a checkout without
+# it raises "Unsupported stream type offgrid".
+# See "The model code and its venv" in forecast/README.md.
+#
+# The checkpoint trains this stream as `type: anemoi` on the store below; only
+# the offgrid adaptation (reader type + the reference window the grid is taken
+# from) belongs here. Synthetic future targets are decoder-query placeholders and
+# must never be used as forecast verification.
+
+ERA5:
+  type: offgrid
+  filenames: ['/home/mlx/ai-ml/datasets/aifs-ea-an-oper-0001-mars-n320-1979-2024-1h-v2-with-era51.zarr']
+  reference_start_date: 2024-01-01T00:00:00
+  reference_end_date: 2024-01-02T00:00:00
+  frequency: 01:00:00
