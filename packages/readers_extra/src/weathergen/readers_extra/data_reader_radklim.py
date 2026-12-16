@@ -92,14 +92,13 @@ class DataReaderRadklim(DataReaderTimestep):
         None
         """
 
-        self.base_path = Path(filename)
-        if not self.base_path.exists():
-            raise FileNotFoundError(f"RADKLIM base path not found: {self.base_path}")
-
-        # File caching
         self.current_file = None
         self.current_filepath = None
         self.current_file_times = None
+
+        self.base_path = Path(filename)
+        if not self.base_path.exists():
+            raise FileNotFoundError(f"RADKLIM base path not found: {self.base_path}")
 
         # Build index on the fly (takes ~2 seconds on JUPITER)
         _logger.info(f"Building file index for RADKLIM data in {self.base_path}")
