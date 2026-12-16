@@ -396,6 +396,19 @@ def _spherical_harmonic_transform(
     transform is read-only after construction, so the threads scoring the forecast steps
     share one; every process (MPI rank, loky worker) fills its own cache on first use, the
     weights are never sent between processes.
+
+    Parameters
+    ----------
+    lons_per_lat : tuple[int, ...]
+        Number of longitudes of each latitude ring of the reduced Gaussian grid (a tuple:
+        the cache key must be hashable).
+    truncation : int
+        Spectral truncation of the transform.
+
+    Returns
+    -------
+    SphericalHarmonicTransform
+        The transform, shared by the callers of this process with the same arguments.
     """
     return SphericalHarmonicTransform(lons_per_lat=list(lons_per_lat), truncation=truncation)
 

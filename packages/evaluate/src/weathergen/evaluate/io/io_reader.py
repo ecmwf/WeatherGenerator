@@ -156,8 +156,16 @@ class Reader(ABC):
     def get_samples(self, up_to: int | None = None) -> set[int]:
         """The samples of the run.  Override in subclass.
 
-        *up_to*: the caller needs the samples up to this index only; a reader whose sample
-        index is expensive to build may stop there and leave out the samples beyond it.
+        Parameters
+        ----------
+        up_to : int or None
+            The caller needs the samples up to this index only; a reader whose sample index
+            is expensive to build may stop there and leave out the samples beyond it.
+
+        Returns
+        -------
+        set[int]
+            The sample indices.
         """
         pass
 

@@ -648,7 +648,18 @@ def get_data_dirstore(state: IOState) -> ReaderOutput:
 def read_sample_calls(state: IOState) -> list:
     """The ``_read_sample`` calls of *state*, one per (sample, forecast step), in the order
     ``get_data_zipstore`` expects their results.  The calls of several rank files can share
-    one pool (``WeatherGenZarrReader.get_data``)."""
+    one pool (``WeatherGenZarrReader.get_data``).
+
+    Parameters
+    ----------
+    state : IOState
+        The read request of one rank file (``build_io_state``).
+
+    Returns
+    -------
+    list
+        ``joblib.delayed`` calls, sample-major, for ``dispatch_parallel``.
+    """
     kwargs = dict(
         zarr_path=state.zarr_path,
         stream=state.stream,
@@ -673,8 +684,18 @@ def get_data_zipstore(state: IOState, flat_results: list | None = None) -> Reade
     reuse.  With ``samples × fsteps`` tasks the pool utilises all available
     workers instead of being capped at ``len(samples)``.
 
-    *flat_results* are the results of ``read_sample_calls(state)`` when the caller ran them
-    (with those of other rank files in one pool); read here otherwise.
+    Parameters
+    ----------
+    state : IOState
+        The read request of one rank file (``build_io_state``).
+    flat_results : list or None
+        The results of ``read_sample_calls(state)`` when the caller ran them (with those
+        of other rank files in one pool); read here otherwise.
+
+    Returns
+    -------
+    ReaderOutput
+        The targets and predictions of the request, per forecast step (sub-steps split).
     """
     n_total = len(state.samples) * len(state.fsteps)
     _logger.info(

@@ -160,12 +160,33 @@ def _score_map_tasks(
     spatial_scores: dict[str, xr.DataArray],
     fstep: int,
     run_id: str = "",
-) -> None:
+) -> list[dict]:
     """The ``_plot_score_map`` calls of one (region, fstep): one per metric, channel and
     ensemble member, as a list of keyword arguments.
 
-    ``spatial_scores[metric]`` are ``DataArray(ipoint, channel[, ens])`` with ``lat``/``lon``
-    coordinates on ``ipoint``.
+    Parameters
+    ----------
+    plotter_cfg : dict
+        The plotter's config (``Plotter.plotter_cfg``).
+    score_ranges_dict : dict
+        ``{metric: {region: ranges}}`` colour ranges of the maps (``score_map_ranges``).
+    output_basedir, map_dir : str
+        The plots' base directory and the score-map directory under it.
+    stream, region : str
+        Stream and region of the maps.
+    spatial_scores : dict[str, xr.DataArray]
+        ``spatial_scores[metric]`` are ``DataArray(ipoint, channel[, ens])`` with
+        ``lat``/``lon`` coordinates on ``ipoint``.
+    fstep : int
+        Forecast step of the maps.
+    run_id : str
+        Run identification string, for the file names.
+
+    Returns
+    -------
+    list[dict]
+        The keyword arguments of one ``_plot_score_map`` call each; empty when no score
+        has an ``ipoint`` dimension.
     """
 
     valid = [

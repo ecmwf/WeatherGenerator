@@ -27,7 +27,7 @@ from weathergen.common.config import (
     load_merge_configs,
     load_run_config,
 )
-from weathergen.common.io import zarrio_reader
+from weathergen.common.io import OutputDataset, zarrio_reader
 from weathergen.evaluate.io.data.dataarray_builders import EnsembleSelect
 from weathergen.evaluate.io.data.io_orchestration import (
     build_io_state,
@@ -540,18 +540,43 @@ class WeatherGenZarrReader(WeatherGenReader):
                 _logger.warning(f"Failed to open {rank_file.name} for metadata, trying next...")
         raise RuntimeError("No rank files could be opened for metadata queries.")
 
-    def _metadata_group(self, stream: str, sample_pos: int, fstep_pos: int):
-        """The ``prediction`` zarr group of one item of the open metadata rank file: the
-        sample and forecast step at these positions of the file's lists (the last ones when
-        it has fewer).  For the queries that need an array's shape or coordinates only:
-        loading the item (``ZarrIO.get_data`` and ``as_xarray``) reads every array of it."""
+    def _metadata_dataset(self, stream: str, sample_pos: int, fstep_pos: int) -> OutputDataset:
+        """The ``prediction`` dataset of one item of the open metadata rank file: the sample
+        and forecast step at these positions of the file's lists (the last ones when it has
+        fewer).  Its arrays are the zarr arrays, read only by whoever asks for one: for the
+        queries that need one array, or a shape, where ``as_xarray`` would read all of them.
+
+        Parameters
+        ----------
+        stream : str
+            Stream name.
+        sample_pos, fstep_pos : int
+            Positions in the file's sample and forecast-step lists.
+
+        Returns
+        -------
+        OutputDataset
+            The item's prediction dataset.
+        """
         zio = self._meta_zio
         sample = zio.samples[min(sample_pos, len(zio.samples) - 1)]
         fstep = zio.forecast_steps[min(fstep_pos, len(zio.forecast_steps) - 1)]
-        return zio.data_root[f"{sample}/{stream}/{fstep}/prediction"]
+        return zio.get_data(sample, stream, fstep).prediction
 
     @staticmethod
     def _local_samples(zarr_file: Path) -> list[int]:
+        """The local sample indices of one rank file.
+
+        Parameters
+        ----------
+        zarr_file : Path
+            The rank file; opened and closed here.
+
+        Returns
+        -------
+        list[int]
+            Its samples, sorted.
+        """
         with zarrio_reader(zarr_file) as zio:
             return sorted(int(s) for s in zio.samples)
 
@@ -567,6 +592,16 @@ class WeatherGenZarrReader(WeatherGenReader):
         order on parallel threads (as many as the reader's I/O workers), one round of the
         threads at a time, only until the offset passes *up_to_sample* (the largest sample
         a caller needs); all of them at once for ``None``.
+
+        Parameters
+        ----------
+        up_to_sample : int or None
+            The largest global sample index a caller needs; ``None`` indexes every file.
+
+        Returns
+        -------
+        dict[Path, tuple[list[int], int]]
+            ``rank_file -> (local samples, global offset)`` of the files indexed so far.
         """
         indexed = len(self._rank_sample_map)
         offset = sum(len(local) for local, _ in self._rank_sample_map.values())
@@ -798,8 +833,17 @@ class WeatherGenZarrReader(WeatherGenReader):
         """Get global sample indices across all rank files.
 
         Assigns contiguous global indices: rank0 gets 0..N0-1, rank1 gets N0..N0+N1-1, etc.
-        With *up_to*, the rank files are indexed only as far as that sample
-        (``_get_rank_sample_map``): the samples of the files beyond it are left out.
+
+        Parameters
+        ----------
+        up_to : int or None
+            With *up_to*, the rank files are indexed only as far as that sample
+            (``_get_rank_sample_map``): the samples of the files beyond it are left out.
+
+        Returns
+        -------
+        set[int]
+            The global sample indices of the files indexed.
         """
         rank_sample_map = self._get_rank_sample_map(up_to)
         return set(range(sum(len(local) for local, _ in rank_sample_map.values())))
@@ -816,7 +860,7 @@ class WeatherGenZarrReader(WeatherGenReader):
 
         if stream not in self._cached_substep_times:
             # the same split as io_workers._read_sample: one sub-step per unique time
-            unique_lead = np.unique(np.asarray(self._metadata_group(stream, 0, 0)["times"]))
+            unique_lead = np.unique(np.asarray(self._metadata_dataset(stream, 0, 0).times))
             self._cached_substep_times[stream] = set(str(lt) for lt in unique_lead)
         return self._cached_substep_times[stream]
 
@@ -850,11 +894,7 @@ class WeatherGenZarrReader(WeatherGenReader):
         _logger.debug(f"Getting ensembles for stream {stream}...")
 
         if stream not in self._cached_ensemble:
-            # the data array is (ipoint, channel[, ens]); as_xarray gives a stream without
-            # an ens axis one member, and the members the default index 0, 1, ...
-            data = self._metadata_group(stream, 0, 0)["data"]
-            n_ens = data.shape[2] if data.ndim == 3 else 1
-            self._cached_ensemble[stream] = list(np.arange(n_ens))
+            self._cached_ensemble[stream] = list(self._metadata_dataset(stream, 0, 0).ensemble)
         return self._cached_ensemble[stream]
 
     def is_gridded_data(self, stream: str) -> bool:
@@ -887,8 +927,8 @@ class WeatherGenZarrReader(WeatherGenReader):
 
         # The (ipoint, 2) lat/lon arrays of two items: the first sample and forecast step,
         # and the second ones (the first again when the file has one).
-        coords = np.asarray(self._metadata_group(stream, 0, 0)["coords"])
-        coords1 = np.asarray(self._metadata_group(stream, 1, 1)["coords"])
+        coords = np.asarray(self._metadata_dataset(stream, 0, 0).coords)
+        coords1 = np.asarray(self._metadata_dataset(stream, 1, 1).coords)
 
         lat, lon = coords[..., 0], coords[..., 1]
         lat1, lon1 = coords1[..., 0], coords1[..., 1]

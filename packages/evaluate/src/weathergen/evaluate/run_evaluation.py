@@ -510,8 +510,18 @@ def run_chunked(
 def run_tasks(tasks: list[tuple], readers: dict | None = None) -> list:
     """Call the *tasks* in this process, one after the other; their return values.
 
-    A task of a run (its kwargs name a ``run_id``) is given *readers*, the readers of this
-    process by run id (``get_reader``), when there are any.
+    Parameters
+    ----------
+    tasks : list[tuple]
+        ``(function, kwargs, description)`` each (``_run_stream_in_chunks``).
+    readers : dict or None
+        The readers of this process by run id (``get_reader``); given to a task of a run
+        (its kwargs name a ``run_id``), so that the tasks of a run share one reader.
+
+    Returns
+    -------
+    list
+        The return values of the tasks, in order.
     """
     outputs = []
     for fn, kwargs, description in tasks:
@@ -762,7 +772,20 @@ def finish_stream(
 
 
 def _chunk_description(task: dict, index: int, count: int) -> str:
-    """The log line of a chunk task: which chunk of the (run, stream) it is, and its window."""
+    """The log line of a chunk task: which chunk of the (run, stream) it is, and its window.
+
+    Parameters
+    ----------
+    task : dict
+        A chunk task (``build_scoring_chunk_tasks``, ``build_plotting_chunk_tasks``).
+    index, count : int
+        The task's position among the chunk tasks of its kind, and their number.
+
+    Returns
+    -------
+    str
+        The log line.
+    """
     window = task["chunk"]
     kind = "scoring" if window["mode"] == "evaluation" else "plotting"
     return (
