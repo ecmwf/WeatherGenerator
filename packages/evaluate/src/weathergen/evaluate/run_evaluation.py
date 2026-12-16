@@ -221,11 +221,16 @@ def _process_stream(
     Returns ``(run_id, stream, results, colour_ranges, statistics)`` with
     ``results[region][metric] -> MetricResult``: the scores loaded from the JSON files,
     overridden by the ones computed here, empty when the stream is not scored; with
-    *collect_colour_ranges*, the ``data_colour_ranges`` of the data loaded per forecast
-    step (empty otherwise), from which the chunked run sets the colour ranges of the whole
-    (run, stream); and the plots across samples as ``{name: Dataset}`` of per-sample
-    quantities of the plotting samples (``plot_data``: ``region_means``,
-    ``histogram_counts``), empty when none is requested.
+    *collect_colour_ranges*, the ``data_colour_ranges`` of the plotting samples per
+    plotting forecast step loaded here (empty otherwise), from which the chunked run sets
+    the colour ranges of the whole (run, stream); and the plots across samples as
+    ``{name: Dataset}`` of per-sample quantities of the plotting samples (``plot_data``:
+    ``region_means``, ``histogram_counts``), empty when none is requested.
+
+    The data loaded for scoring is the evaluation subset plus, when the colour ranges of
+    the maps are wanted (*collect_colour_ranges*, or a serial call that plots), the
+    plotting samples over the plotting forecast steps of the window: those are plotted and
+    give the colour ranges, and are left out of the scoring.
     Parameters
     ----------
 
@@ -254,9 +259,9 @@ def _process_stream(
         score files and writes nothing to them; the score maps and videos are left to the
         end of the whole (run, stream).
     collect_colour_ranges:
-        Return the colour ranges of the data loaded for scoring, for the ones the config
-        does not fix: set by ``_run_stream_in_chunks`` on the scoring chunks of a stream
-        that is also plotted (a scoring chunk draws nothing).
+        Load the plotting samples with the evaluation data and return their colour ranges,
+        for the ones the config does not fix: set by ``_run_stream_in_chunks`` on the
+        scoring chunks of a stream that is also plotted (a scoring chunk draws nothing).
     readers:
         The readers of this process by run id (``get_reader``): set by whoever runs the
         chunk tasks, so that the tasks of a run share one reader.
@@ -291,11 +296,13 @@ def _process_stream(
         )
 
     # --- Load data only when necessary ---
-    output_data = None
+    output_data = None  # the evaluation data, with the plotting samples when wanted
+    scoring_data = None  # its evaluation subset
+    plotting_data = None  # the plotting samples over the plotting steps of the window
     available_data = None
     if metrics_to_compute and reads_data:
         available_data = reader.check_availability(stream, mode="evaluation", window=chunk)
-        load_fsteps = available_data.fsteps
+        score_fsteps = available_data.fsteps
         if chunk is not None and any(m in ("froct", "troct") for m in metrics):
             # A chunk loads the step after its window too, as the next step of its last one:
             # the stream's next evaluation step, as in a serial run (the merge of the chunks
@@ -304,41 +311,59 @@ def _process_stream(
             steps = reader.check_availability(
                 stream, mode="evaluation", window={"sample": chunk["sample"]}
             ).fsteps
-            load_fsteps = load_fsteps + steps[steps.index(load_fsteps[-1]) + 1 :][:1]
+            score_fsteps = score_fsteps + steps[steps.index(score_fsteps[-1]) + 1 :][:1]
+        load_fsteps = score_fsteps
+        load_samples = available_data.samples
+        plotting = None
+        plot_fsteps: list[int] = []
+        if (collect_colour_ranges or needs_plotting) and stream_dict.get("plotting"):
+            plotting = reader.check_availability(stream, mode="plotting")
+            # the ens dimension is dropped on loading only for an ensemble reduced to
+            # [mean] / [std]
+            has_ens = list(plotting.ensemble) not in (["mean"], ["std"])
+            if not plotting.score_availability or colour_ranges_configured(
+                global_plotting_opts.get(stream) or {}, list(plotting.channels), has_ens
+            ):
+                plotting = None
+        if plotting is not None:
+            # the plotting samples over the plotting steps of this window, with the
+            # evaluation data: their colour ranges are those of the maps
+            plot_fsteps = [f for f in plotting.fsteps if chunk is None or f in score_fsteps]
+            if plot_fsteps:
+                load_samples = sorted(set(load_samples) | set(plotting.samples))
+                load_fsteps = sorted(set(score_fsteps) | set(plot_fsteps))
         if available_data.score_availability:
             output_data = reader.get_data(
                 stream,
                 fsteps=load_fsteps,
-                samples=available_data.samples,
+                samples=load_samples,
                 channels=available_data.channels,
                 ensemble=available_data.ensemble,
             )
             _logger.info(f"RUN {run_id} - {stream}: Data loaded successfully.")
+            scoring_data = output_data
+            if load_samples != available_data.samples or load_fsteps != score_fsteps:
+                scoring_data = output_data.subset(
+                    available_data.samples, reader.substep_labels(stream, score_fsteps)
+                )
+            if plot_fsteps:
+                plotting_data = output_data.subset(
+                    plotting.samples, reader.substep_labels(stream, plot_fsteps)
+                )
 
-    # the colour ranges of this chunk's data, per forecast step: the chunked run merges
-    # them over the chunks and the plotting forecast steps (_run_stream_in_chunks)
+    # the colour ranges of the plotting samples of this chunk, per plotting forecast step:
+    # the chunked run merges them over the chunks (_run_stream_in_chunks)
     colour_ranges: dict[int, dict] = {}
-    if (
-        collect_colour_ranges
-        and output_data is not None
-        and not colour_ranges_configured(
-            global_plotting_opts.get(stream) or {},
-            [str(c) for c in available_data.channels],
-            any("ens" in da.dims for da in output_data.prediction.values()),
-        )
-    ):
-        # The plotting steps only (as sub-step labels): the merge keeps nothing else, over
-        # the evaluation samples as a serial run.  The steps are reduced on threads: numpy
-        # releases the GIL and the arrays stay in this process.
-        plotting = reader.check_availability(stream, mode="plotting")
-        plot_steps = set(reader.substep_labels(stream, plotting.fsteps))
-        steps = [f for f in output_data.target if f in plot_steps]
+    if collect_colour_ranges and plotting_data is not None:
+        # The steps are reduced on threads: numpy releases the GIL and the arrays stay in
+        # this process.
+        steps = list(plotting_data.target)
         ranges = dispatch_parallel(
             [
                 delayed(data_colour_ranges)(
-                    {f: output_data.target[f]},
-                    {f: output_data.prediction[f]},
-                    [str(c) for c in output_data.target[f].channel.values],
+                    {f: plotting_data.target[f]},
+                    {f: plotting_data.prediction[f]},
+                    [str(c) for c in plotting_data.target[f].channel.values],
                 )
                 for f in steps
             ],
@@ -364,8 +389,8 @@ def _process_stream(
     if metrics_to_compute:
         # The climatology is aligned once and shared by both scoring calls.
         climatology = (
-            get_climatology(reader, output_data.target, stream)
-            if output_data is not None and needs_climatology(metrics_to_compute)
+            get_climatology(reader, scoring_data.target, stream)
+            if scoring_data is not None and needs_climatology(metrics_to_compute)
             else None
         )
         # Per-sample scores plus, for the score maps, the sample-aggregated scores.
@@ -374,14 +399,14 @@ def _process_stream(
             stream,
             list(metrics_to_compute),
             metrics_to_compute,
-            output_data=output_data,
+            output_data=scoring_data,
             climatology=climatology,
             compute_spatial=do_score_maps,
             available_data=available_data,
         )
-        if plot_score_init_hour and output_data is not None:
+        if plot_score_init_hour and scoring_data is not None:
             compute_scores_by_init_hour(
-                reader, stream, computed, output_data, metrics_to_compute, climatology
+                reader, stream, computed, scoring_data, metrics_to_compute, climatology
             )
         write_missing_scores(reader, stream, computed, recomputable_metrics)
 
@@ -593,9 +618,9 @@ def _run_stream_in_chunks(
     of the whole stream, and last the videos.  A run whose reader does not load data has
     nothing to chunk and goes through ``_process_stream`` as it is.
 
-    The colour ranges are those a serial run uses: the ranges of the evaluation samples
-    over the plotting forecast steps when the stream was scored here (returned by the
-    scoring chunk tasks), else the ranges of the plotting subset, loaded chunk by chunk
+    The colour ranges are those of the plotting samples over the plotting forecast steps,
+    as in a serial run: loaded by the scoring chunks with their evaluation data when the
+    stream is scored here (returned by the scoring chunk tasks), else loaded chunk by chunk
     (``chunk_colour_ranges``); a range the config fixes is never computed.
     """
     run_id, run, stream = task["run_id"], task["run"], task["stream"]

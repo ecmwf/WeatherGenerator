@@ -238,8 +238,12 @@ def plot_data(
 
     if not isinstance(global_plotting_opts.get(stream), oc.DictConfig):
         global_plotting_opts[stream] = oc.DictConfig({})
+    # the colour ranges of the plotting samples: the data may hold the evaluation ones too
+    plotted = ReaderOutput(da_tars, da_preds)
+    if plot_sample_set is not None:
+        plotted = plotted.subset(sorted(plot_sample_set))
     maps_config_dict, bias_config_dict, std_config_dict = plot_colour_ranges(
-        da_tars, da_preds, available_data.channels, global_plotting_opts[stream]
+        plotted.target, plotted.prediction, available_data.channels, global_plotting_opts[stream]
     )
 
     num_plot_workers = get_num_workers(

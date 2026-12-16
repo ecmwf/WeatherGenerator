@@ -13,6 +13,7 @@ import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
+import numpy as np
 import omegaconf as oc
 
 # Third-party
@@ -38,6 +39,37 @@ class ReaderOutput:
 
     target: dict[str, xr.Dataset]
     prediction: dict[str, xr.Dataset]
+
+    def subset(self, samples: list[int], fsteps: list[int] | None = None) -> "ReaderOutput":
+        """
+        The data of some of the samples, over some of the forecast steps.
+
+        Parameters
+        ----------
+        samples : list[int]
+            The samples to keep (``sample`` coordinate, a dimension or along the points).
+        fsteps : list[int] | None
+            The forecast steps (sub-step labels) to keep; all of them if None.
+
+        Returns
+        -------
+        ReaderOutput
+            Views of the arrays when the samples kept are contiguous, copies otherwise.
+        """
+        subset = {}
+        for name, by_fstep in (("target", self.target), ("prediction", self.prediction)):
+            subset[name] = {}
+            for fstep, da in by_fstep.items():
+                if fsteps is not None and fstep not in fsteps:
+                    continue
+                dim = da.sample.dims[0]  # "sample" of gridded data, the points of scatter data
+                positions = np.flatnonzero(np.isin(da.sample.values, samples))
+                contiguous = len(positions) > 0 and (
+                    positions[-1] - positions[0] + 1 == len(positions)
+                )
+                selection = slice(positions[0], positions[-1] + 1) if contiguous else positions
+                subset[name][fstep] = da.isel({dim: selection})
+        return ReaderOutput(**subset)
 
 
 @dataclass

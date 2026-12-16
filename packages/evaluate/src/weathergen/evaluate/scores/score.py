@@ -1631,9 +1631,9 @@ class Scores:
                     da.random.random(size=fcst_stacked.shape, chunks=fcst_stacked.chunks)
                     * noise_fac
                 )
-        # preserve the other coordinates
+        # preserve the other coordinates, with their dimensions (e.g. init_times along sample)
         preserved_coords = {
-            c: obs_stacked[c].values
+            c: (obs_stacked[c].dims, obs_stacked[c].values)
             for c in obs_stacked.coords
             if all(dim not in {self._ens_dim, "npoints"} for dim in obs_stacked[c].dims)
         }
