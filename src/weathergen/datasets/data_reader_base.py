@@ -528,8 +528,8 @@ class DataReaderBase(metaclass=ABCMeta):
     def _normalize(
         data: NDArray[DType],
         idx: list[int],
-        mean: dict[int, float],
-        stdev: dict[int, float],
+        mean: NDArray[np.floating],
+        stdev: NDArray[np.floating],
         name: str,
     ) -> NDArray[DType]:
         """
@@ -557,10 +557,6 @@ class DataReaderBase(metaclass=ABCMeta):
                 f"incorrect number of {name} channels: expected {len(idx)}, got {data.shape[-1]}"
             )
 
-        idx_lin = list(range(len(idx)))
-        data[..., idx_lin] = (
-            (data[..., idx_lin].astype(mean.dtype) - mean[idx]) / stdev[idx]
-        ).astype(data.dtype)
         for i, ch in enumerate(idx):
             data[..., i] = (data[..., i] - mean[ch]) / stdev[ch]
 
@@ -570,8 +566,8 @@ class DataReaderBase(metaclass=ABCMeta):
     def _denormalize(
         data: NDArray[DType],
         idx: list[int],
-        mean: dict[int, float],
-        stdev: dict[int, float],
+        mean: NDArray[np.floating],
+        stdev: NDArray[np.floating],
         name: str,
     ) -> NDArray[DType]:
         """

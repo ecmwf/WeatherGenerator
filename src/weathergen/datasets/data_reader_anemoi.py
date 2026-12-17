@@ -158,9 +158,9 @@ class DataReaderAnemoi(DataReaderTimestep):
             self.len = len(ds)
 
         # caches lats and lons
-        latitudes = _clip_lat(ds.latitudes)
-        longitudes = _clip_lon(ds.longitudes)
-        self.latlon = np.column_stack((latitudes, longitudes))
+        self.latitudes = _clip_lat(ds.latitudes)
+        self.longitudes = _clip_lon(ds.longitudes)
+        self.latlon = np.column_stack((self.latitudes, self.longitudes))
 
         # select/filter requested source channels
         if stream_info.get(str(stage) + "_source_channels") is None:
