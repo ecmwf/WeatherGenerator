@@ -146,7 +146,10 @@ def plot_timeseries(
                             output_dir, stream, region, channel, init_time, predictions, target, ens
                         )
                         n_figures += 1
-    _logger.info(f"Timeseries: {n_figures} figure(s) of {len(timeseries)} stream(s).")
+    _logger.info(
+        f"Timeseries plots saved successfully into: {output_dir} "
+        f"({n_figures} figure(s) of {len(timeseries)} stream(s))"
+    )
 
 
 def _runs_at(by_run: dict[str, xr.Dataset], init_time) -> dict[str, xr.Dataset]:

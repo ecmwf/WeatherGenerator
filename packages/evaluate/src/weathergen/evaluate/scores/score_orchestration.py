@@ -306,7 +306,9 @@ def calc_scores_per_stream(
         )
 
         # PSD is a spectrum over space; it is not aggregated over samples.
-        sample_agg_metrics = {m: p for m, p in metrics.items() if m != "psd"}
+        sample_agg_metrics = {
+            m: p for m, p in metrics.items() if m not in ("psd", "qq_analysis", "rank_histogram")
+        }
         if compute_spatial and sample_agg_metrics:
             # Same scoring as above aggregated over samples; the per-fstep arrays carry a
             # scalar `forecast_step` coordinate, so one concat stacks them.

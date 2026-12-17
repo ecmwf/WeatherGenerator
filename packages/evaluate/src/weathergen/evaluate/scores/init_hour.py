@@ -80,7 +80,11 @@ def compute_scores_by_init_hour(
     )
 
     for region, by_metric in results.items():
-        metrics = {m: p for m, p in metrics_dict[region].items() if m != "psd"}
+        metrics = {
+            m: p
+            for m, p in metrics_dict[region].items()
+            if m not in ("psd", "qq_analysis", "rank_histogram")
+        }
         if not metrics:
             continue
         per_fstep, _ = compute_scores_for_region(

@@ -114,14 +114,21 @@ def plot_scores(cfg: dict, scores_dict: dict, curves: dict, summary_dir: Path) -
     # Map each resolved plot option to the subdir(s) it produces, so PDF merging
     # can reuse the same flags without re-deriving them from eval_opt.
     plot_option_subdirs = {
-        "metric_plots": [PlotSubdir.line_plots, PlotSubdir.psd_plots, PlotSubdir.qq_plots],
+        "metric_plots": [
+            PlotSubdir.line_plots,
+            PlotSubdir.psd,
+            PlotSubdir.qq_analysis,
+            PlotSubdir.rank_histogram,
+        ],
         "ratio": [PlotSubdir.ratio_plots],
+        "heatmap": [PlotSubdir.heat_maps],
         "scorecard": [PlotSubdir.score_cards],
         "bar": [PlotSubdir.bar_plots],
     }
     enabled_opts = {
         "metric_plots": do_metric_plots,
         "ratio": do_ratio,
+        "heatmap": do_heatmap,
         "scorecard": do_scorecard,
         "bar": do_bar,
     }
@@ -134,21 +141,26 @@ def plot_scores(cfg: dict, scores_dict: dict, curves: dict, summary_dir: Path) -
             br_plotter.set_subdir(metric, region)
             quantile_plotter.set_subdir(metric, region)
 
-            # metric_plots draws each metric in its standard form: a PSD plot for psd,
-            # a Q-Q plot for qq_analysis, and score vs lead time for all others.
-            # psd is a spectrum, so none of the other score plots apply to it.
+            # metric_plots draws each metric in its standard form: the spectra for psd, the
+            # Q-Q plot for qq_analysis, the histogram for rank_histogram, and score vs lead
+            # time for all others.  The three curve metrics get no other score plot.
             if metric == "psd":
                 if do_metric_plots:
-                    psd_plot_metric_region(metric, region, runs, curves, plotter)
+                    psd_plot_metric_region(metric, region, runs, curves, scores_dict, plotter)
+                continue
+            if metric == "qq_analysis":
+                if do_metric_plots:
+                    quantile_plot_metric_region(metric, region, runs, curves, quantile_plotter)
+                continue
+            if metric == "rank_histogram":
+                if do_metric_plots:
+                    rank_histogram_plot_metric_region(metric, region, runs, curves, plotter)
                 continue
 
             if do_metric_plots:
-                if metric == "qq_analysis":
-                    quantile_plot_metric_region(metric, region, runs, curves, quantile_plotter)
-                else:
-                    lead_time_plot_metric_region(
-                        metric, region, runs, scores_dict, plotter, print_summary
-                    )
+                lead_time_plot_metric_region(
+                    metric, region, runs, scores_dict, plotter, print_summary
+                )
             if do_ratio:
                 ratio_plot_metric_region(metric, region, runs, scores_dict, plotter, print_summary)
             if do_heatmap:
@@ -474,11 +486,10 @@ def quantile_plot_metric_region(
     curves: dict,
     plotter: object,
 ) -> None:
-    """
-    Create quantile-quantile (Q-Q) plots for extreme value analysis for all streams
-    and channels for a given metric and region, from the ``curves`` of ``qq_analysis``
-    (``curves[metric][region][stream][run_id]``: the quantiles over ``quantile`` and the
-    other dims, averaged over those for the figure), every run on one figure.
+    """Q-Q plots of all runs on one figure, per stream, channel and forecast step, from
+    the ``curves`` of ``qq_analysis`` (``curves[metric][region][stream][run_id]``: the
+    quantiles over ``quantile``, ``forecast_step``, ``channel`` and the other dims, averaged
+    over those for the figure).
 
     Parameters
     ----------
@@ -493,31 +504,21 @@ def quantile_plot_metric_region(
     plotter: QuantilePlots
         Plotter object to handle Q-Q plot creation.
     """
-    streams_set = collect_streams(runs)
-    by_region = curves.get(metric, {}).get(region, {})
-    channels_set = sorted(
-        {
-            str(c)
-            for by_run in by_region.values()
-            for ds in by_run.values()
-            for c in ds.channel.values
-        }
-    )
-
-    for stream in streams_set:
-        for ch in channels_set:
-            selected_data, labels, run_ids = [], [], []
-            qq_full_data = []  # Store full Q-Q datasets for detailed plotting
-
-            for run_id, data in by_region.get(stream, {}).items():
-                # skip if channel is missing
-                if ch not in np.atleast_1d(data.channel.values):
-                    continue
-                data_for_channel = data.sel(channel=ch) if "channel" in data.dims else data
-
-                # the quantiles, averaged over the steps (and samples, ens) for the figure
-                at = data_for_channel
-                if "p_quantiles" in at:
+    for stream, by_run in curves.get(metric, {}).get(region, {}).items():
+        channels = sorted(
+            {str(c) for ds in by_run.values() for c in np.atleast_1d(ds.channel.values)}
+        )
+        fsteps = sorted({int(f) for ds in by_run.values() for f in ds.forecast_step.values})
+        for ch in channels:
+            for fstep in fsteps:
+                qq_datasets, labels, run_ids = [], [], []
+                for run_id, ds in by_run.items():
+                    if fstep not in ds.forecast_step.values or ch not in np.atleast_1d(
+                        ds.channel.values
+                    ):
+                        continue
+                    at = ds.sel(forecast_step=fstep)
+                    at = at.sel(channel=ch) if "channel" in at.dims else at
                     extra = [d for d in at.dims if d != "quantile"]
                     at = at.mean(extra) if extra else at
                     qq_dataset = xr.Dataset(
@@ -534,56 +535,38 @@ def quantile_plot_metric_region(
                             "extreme_high_mse": ([], float(at.extreme_high_mse)),
                         }
                     )
-                    qq_dataset.attrs["extreme_percentiles"] = tuple(at.attrs["extreme_percentiles"])
-                    qq_full_data.append(qq_dataset)
-
-                selected_data.append(data_for_channel)
-                label = runs[run_id].get("label", run_id)
-                if label != run_id:
-                    label = f"{run_id} - {label}"
-                labels.append(label)
-                run_ids.append(run_id)
-
-            if selected_data:
-                _logger.info(f"Creating Q-Q plot for {metric} - {region} - {stream} - {ch}.")
-
+                    qq_dataset.attrs["extreme_percentiles"] = tuple(ds.attrs["extreme_percentiles"])
+                    qq_datasets.append(qq_dataset)
+                    label = runs[run_id].get("label", run_id)
+                    labels.append(label if label == run_id else f"{run_id} - {label}")
+                    run_ids.append(run_id)
+                if not qq_datasets:
+                    continue
                 name = create_filename(
-                    prefix=[metric, region], middle=sorted(set(run_ids)), suffix=[stream, ch]
+                    prefix=[region],
+                    middle=sorted(set(run_ids)),
+                    suffix=[stream, ch, f"fstep{fstep}"],
                 )
-
-                # Check if plotter has qq_plot method and Q-Q data is available
-                if hasattr(plotter, "qq_plot") and qq_full_data:
-                    _logger.info(f"Creating Q-Q plot with {len(qq_full_data)} dataset(s).")
-                    # Extract extreme_percentiles from dataset
-                    extreme_pct = qq_full_data[0].attrs["extreme_percentiles"]
-                    plotter.qq_plot(
-                        qq_full_data,
-                        labels,
-                        tag=name,
-                        metric=metric,
-                        extreme_percentiles=extreme_pct,
-                    )
-                else:
-                    # Skip plotting if no Q-Q data available
-                    _logger.warning(
-                        f"Q-Q data not available for {metric} - {region} - {stream} - {ch}. "
-                        f"Skipping plot generation."
-                    )
+                plotter.qq_plot(
+                    qq_datasets,
+                    labels,
+                    tag=name,
+                    metric=metric,
+                    extreme_percentiles=qq_datasets[0].attrs["extreme_percentiles"],
+                )
+    _logger.info(f"Q-Q plots saved successfully into: {plotter.out_plot_dir}")
 
 
-def psd_plot_metric_region(
+def rank_histogram_plot_metric_region(
     metric: str,
     region: str,
     runs: dict,
     curves: dict,
     plotter: object,
 ) -> None:
-    """Create PSD plots for a given metric and region: one figure per stream, channel,
-    forecast step and target, with the spectra of the runs that share that target (runs on
-    different grids go on different figures), from the ``curves`` of ``psd``
-    (``curves[metric][region][stream][run_id]``: ``psd_target`` / ``psd_prediction`` over
-    ``forecast_step``, ``channel`` and ``wavenumber``).
-    """
+    """Rank histograms of all runs on one figure, per stream, channel and forecast step,
+    from the ``curves`` of ``rank_histogram`` (``curves[metric][region][stream][run_id]``:
+    ``rank_histogram`` over ``forecast_step``, ``channel`` and ``rank_bin``)."""
     for stream, by_run in curves.get(metric, {}).get(region, {}).items():
         channels = sorted(
             {str(c) for ds in by_run.values() for c in np.atleast_1d(ds.channel.values)}
@@ -591,9 +574,7 @@ def psd_plot_metric_region(
         fsteps = sorted({int(f) for ds in by_run.values() for f in ds.forecast_step.values})
         for ch in channels:
             for fstep in fsteps:
-                # one figure per target: the runs whose target spectra agree (same
-                # wavenumbers, same values) share it; a run on another grid gets its own
-                groups: list[tuple[list[dict], list[str], list[str]]] = []
+                histograms, labels, run_ids = [], [], []
                 for run_id, ds in by_run.items():
                     if fstep not in ds.forecast_step.values or ch not in np.atleast_1d(
                         ds.channel.values
@@ -601,38 +582,97 @@ def psd_plot_metric_region(
                         continue
                     at = ds.sel(forecast_step=fstep)
                     at = at.sel(channel=ch) if "channel" in at.dims else at
-                    spectra = {
-                        "frequencies": at.wavenumber.values,
-                        "psd_target": at.psd_target.values,
-                        "psd_prediction": at.psd_prediction.values,
-                        "psd_method": ds.attrs.get("psd_method", "sht"),
-                    }
-                    for group in groups:
-                        ref = group[0][0]
-                        if (
-                            ref["frequencies"].shape == spectra["frequencies"].shape
-                            and np.allclose(ref["frequencies"], spectra["frequencies"])
-                            and np.allclose(
-                                ref["psd_target"], spectra["psd_target"], equal_nan=True
-                            )
-                        ):
-                            break
-                    else:
-                        group = ([], [], [])
-                        groups.append(group)
-                    group[0].append(spectra)
-                    group[1].append(runs[run_id].get("label", run_id))
-                    group[2].append(run_id)
-                for psd_datasets, labels, run_ids in groups:
-                    name = create_filename(
-                        prefix=[metric, psd_datasets[0]["psd_method"], region],
-                        middle=sorted(set(run_ids)),
-                        suffix=[stream, ch, f"fstep{fstep}"],
+                    extra = [d for d in at.rank_histogram.dims if d != "rank_bin"]
+                    curve = at.rank_histogram.mean(extra) if extra else at.rank_histogram
+                    histograms.append(
+                        {"rank_bins": at.rank_bin.values, "rank_histogram": curve.values}
                     )
-                    plotter.psd_plot(
-                        psd_datasets, labels, tag=name, variable=ch, forecast_step=str(fstep)
+                    labels.append(runs[run_id].get("label", run_id))
+                    run_ids.append(run_id)
+                if not histograms:
+                    continue
+                name = create_filename(
+                    prefix=[metric, region],
+                    middle=sorted(set(run_ids)),
+                    suffix=[stream, ch, f"fstep{fstep}"],
+                )
+                plotter.rank_histogram_plot(
+                    histograms, labels, tag=name, variable=ch, forecast_step=str(fstep)
+                )
+    _logger.info(f"Rank histogram plots saved successfully into: {plotter.out_plot_dir_rank}")
+
+
+def psd_plot_metric_region(
+    metric: str,
+    region: str,
+    runs: dict,
+    curves: dict,
+    scores_dict: dict,
+    plotter: object,
+) -> None:
+    """Create PSD plots for a given metric and region: one figure per stream, channel and
+    forecast step with the spectra of every run (its own target when the runs' targets
+    differ, e.g. on different grids; the initialisation-time period of the run's samples in
+    the legend), from the ``curves`` of ``psd`` (``curves[metric][region][stream][run_id]``:
+    ``psd_target`` / ``psd_prediction`` over ``forecast_step``, ``channel`` and
+    ``wavenumber``) and the ``init_times`` of the scores.
+    """
+    for stream, by_run in curves.get(metric, {}).get(region, {}).items():
+        scores = scores_dict.get(metric, {}).get(region, {}).get(stream, {})
+        channels = sorted(
+            {str(c) for ds in by_run.values() for c in np.atleast_1d(ds.channel.values)}
+        )
+        fsteps = sorted({int(f) for ds in by_run.values() for f in ds.forecast_step.values})
+        for ch in channels:
+            for fstep in fsteps:
+                psd_datasets, labels, run_ids = [], [], []
+                for run_id, ds in by_run.items():
+                    if fstep not in ds.forecast_step.values or ch not in np.atleast_1d(
+                        ds.channel.values
+                    ):
+                        continue
+                    at = ds.sel(forecast_step=fstep)
+                    at = at.sel(channel=ch) if "channel" in at.dims else at
+                    psd_datasets.append(
+                        {
+                            "frequencies": at.wavenumber.values,
+                            "psd_target": at.psd_target.values,
+                            "psd_prediction": at.psd_prediction.values,
+                            "psd_method": ds.attrs.get("psd_method", "sht"),
+                        }
                     )
+                    label = runs[run_id].get("label", run_id)
+                    if run_id in scores:
+                        label = _period_label(label, scores[run_id])
+                    labels.append(label)
+                    run_ids.append(run_id)
+                if not psd_datasets:
+                    continue
+                name = create_filename(
+                    prefix=[metric, psd_datasets[0]["psd_method"], region],
+                    middle=sorted(set(run_ids)),
+                    suffix=[stream, ch, f"fstep{fstep}"],
+                )
+                plotter.psd_plot(
+                    psd_datasets, labels, tag=name, variable=ch, forecast_step=str(fstep)
+                )
     _logger.info(f"PSD plots saved successfully into: {plotter.out_plot_dir_psd}")
+
+
+def _period_label(label: str, data: xr.DataArray) -> str:
+    """*label* with the initialisation-time period of the scored samples, when known."""
+    if "init_times" not in data.coords:
+        return label
+    times = data.init_times.values.ravel()
+    if np.issubdtype(times.dtype, np.integer):
+        times = times.astype("datetime64[ns]")  # nanoseconds since the epoch (JSON)
+    if not np.issubdtype(times.dtype, np.datetime64):
+        return label
+    times = times[~np.isnat(times)]
+    if times.size == 0:
+        return label
+    start, end = (np.datetime_as_string(t, unit="D") for t in (times.min(), times.max()))
+    return f"{label} [{start}]" if start == end else f"{label} [{start} to {end}]"
 
 
 def init_hour_metric_region(
