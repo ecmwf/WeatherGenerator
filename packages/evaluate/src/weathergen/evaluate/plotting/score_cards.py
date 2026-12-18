@@ -41,12 +41,10 @@ class ScoreCards:
         self._base_dir = Path(output_basedir) / "score_cards"
         self.out_plot_dir = self._base_dir
         self.baseline = plotter_cfg.get("baseline")
-        os.makedirs(self.out_plot_dir, exist_ok=True)
 
     def set_subdir(self, metric: str, region: str) -> None:
-        """Set a metric/region subdirectory for output."""
+        """Set a metric/region subdirectory for output, created when a figure is saved."""
         self.out_plot_dir = self._base_dir / metric / region
-        os.makedirs(self.out_plot_dir, exist_ok=True)
 
     def plot(
         self,
@@ -171,6 +169,7 @@ class ScoreCards:
 
         parts = ["score_card", tag] + runs
         name = "_".join(filter(None, parts))
+        os.makedirs(self.out_plot_dir, exist_ok=True)
         plt.savefig(
             f"{self.out_plot_dir.joinpath(name)}.{self.image_format}",
             bbox_inches="tight",

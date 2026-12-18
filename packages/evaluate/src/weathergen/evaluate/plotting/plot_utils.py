@@ -84,10 +84,13 @@ class PlotSubdir(str, Enum):
 
     line_plots = "line_plots"
     ratio_plots = "ratio_plots"
-    psd_plots = "psd_plots"
+    heat_maps = "heat_maps"
     score_cards = "score_cards"
     bar_plots = "bar_plots"
-    qq_plots = "qq_plots"
+    # the curve metrics: one directory each, per region
+    psd = "psd"
+    qq_analysis = "qq_analysis"
+    rank_histogram = "rank_histogram"
 
 
 # Shared helpers
