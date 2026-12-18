@@ -94,29 +94,17 @@ class TokenizerMasking(Tokenizer):
         """ """
 
         mask_tokens, mask_channels = None, None
-        num_tokens = torch.tensor([len(t) for t in idxs_cells_lens]).sum().item()
+        num_cells = len(idxs_cells_lens)
+        num_tokens_per_cell = np.fromiter(map(len, idxs_cells_lens), np.int64, count=num_cells)
 
         # If there are no tokens, return empty lists.
-        if num_tokens == 0:
+        if num_tokens_per_cell.sum() == 0:
             return (mask_tokens, mask_channels)
 
-        # TODO, TODO, TODO: use np.repeat
-        # https://stackoverflow.com/questions/26038778/repeat-each-values-of-an-array-different-times
         # build token level mask: for each cell replicate the keep flag across its tokens
-        token_level_flags: list[np.typing.NDArray] = []
-        for km, lens_cell in zip(mask, idxs_cells_lens, strict=True):
-            num_tokens_cell = len(lens_cell)
-            if num_tokens_cell == 0:
-                continue
-            token_level_flags.append(
-                np.ones(num_tokens_cell, dtype=bool)
-                if km
-                else np.zeros(num_tokens_cell, dtype=bool)
-            )
-        if token_level_flags:
-            mask_tokens = np.concatenate(token_level_flags)
-        else:
-            mask_tokens = np.array([], dtype=bool)
+        mask = np.asarray(mask, dtype=bool)
+        assert mask.shape == (num_cells,), "cell mask has to have one entry per cell"
+        mask_tokens = np.repeat(mask, num_tokens_per_cell)
 
         return (mask_tokens, mask_channels)
 
@@ -231,6 +219,7 @@ class TokenizerMasking(Tokenizer):
             self.hpy_verts_local_target,
             self.hpy_nctrs_target,
             encode_times_target,
+            compute_coords_local=False,
         )
 
         return (data, datetimes, coords)
