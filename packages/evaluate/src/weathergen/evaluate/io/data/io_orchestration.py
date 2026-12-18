@@ -223,6 +223,8 @@ def dispatch_parallel(
         return []
 
     effective = min(n_workers, n_tasks)
+    # what the pool is about, before joblib's own progress lines
+    _logger.info(f"{desc}: {n_tasks} task(s) on {effective} {backend} worker(s).")
 
     # skip Parallel entirely when sequential loky to avoid pool-creation overhead
     if effective <= 1 and backend == "loky":
@@ -264,13 +266,20 @@ def build_io_state(
     rank: str = "",
     sample_labels: list[int] | None = None,
     target_source: AnemoiTargetSource | None = None,
+    coords_meta: tuple | None = None,
 ) -> IOState:
-    """Resolve all I/O parameters that are shared between the two impl paths."""
+    """Resolve all I/O parameters that are shared between the two impl paths.
+
+    *coords_meta* is ``_read_coords_and_meta`` of this rank file and stream when the caller
+    has it already (the reader caches it across its ``get_data`` calls); read here otherwise.
+    """
     zarr_path = str(fname_zarr)
     is_zip = zarr_path.endswith(".zip")
 
     # ---- Read coordinates and channel names from zarr (once) ----
-    coords, zarr_channels, _ = _read_coords_and_meta(zarr_path, stream, fsteps[0], is_zip)
+    if coords_meta is None:
+        coords_meta = _read_coords_and_meta(zarr_path, stream, fsteps[0], is_zip)
+    coords, zarr_channels, _ = coords_meta
     read_channels: list[str] = zarr_channels if zarr_channels else all_channels
     channel_idxs: list[int] | None = None if zarr_channels else list(range(len(all_channels)))
     offset = stream_cfg.get("offset")
@@ -638,13 +647,57 @@ def get_data_dirstore(state: IOState) -> ReaderOutput:
 # ---------------------------------------------------------------------------
 
 
-def get_data_zipstore(state: IOState) -> ReaderOutput:
+def read_sample_calls(state: IOState) -> list:
+    """The ``_read_sample`` calls of *state*, one per (sample, forecast step), in the order
+    ``get_data_zipstore`` expects their results.  The calls of several rank files can share
+    one pool (``WeatherGenZarrReader.get_data``).
+
+    Parameters
+    ----------
+    state : IOState
+        The read request of one rank file (``build_io_state``).
+
+    Returns
+    -------
+    list
+        ``joblib.delayed`` calls, sample-major, for ``dispatch_parallel``.
+    """
+    kwargs = dict(
+        zarr_path=state.zarr_path,
+        stream=state.stream,
+        channel_idxs=state.channel_idxs,
+        is_zip=state.is_zip,
+        read_coords=not state.is_gridded,
+        is_gridded=state.is_gridded,
+        read_target=state.target_source is None,
+    )
+    return [
+        delayed(_read_sample)(sample=s, fsteps=[fs], **kwargs)
+        for s in state.samples
+        for fs in state.fsteps
+    ]
+
+
+def get_data_zipstore(state: IOState, flat_results: list | None = None) -> ReaderOutput:
     """ZipStore fast-path: dispatch *all* (sample, fstep) pairs in parallel.
 
     Each worker opens its own ZipStore handle, so the zip central-directory
     is parsed once per worker (not once per task) thanks to loky worker
     reuse.  With ``samples × fsteps`` tasks the pool utilises all available
     workers instead of being capped at ``len(samples)``.
+
+    Parameters
+    ----------
+    state : IOState
+        The read request of one rank file (``build_io_state``).
+    flat_results : list or None
+        The results of ``read_sample_calls(state)`` when the caller ran them (with those
+        of other rank files in one pool); read here otherwise.
+
+    Returns
+    -------
+    ReaderOutput
+        The targets and predictions of the request, per forecast step (sub-steps split).
     """
     n_total = len(state.samples) * len(state.fsteps)
     _logger.info(
@@ -656,27 +709,14 @@ def get_data_zipstore(state: IOState) -> ReaderOutput:
     )
 
     # --- Dispatch every (sample, fstep) pair as a separate task -----------
-    kwargs = dict(
-        zarr_path=state.zarr_path,
-        stream=state.stream,
-        channel_idxs=state.channel_idxs,
-        is_zip=state.is_zip,
-        read_coords=not state.is_gridded,
-        is_gridded=state.is_gridded,
-        read_target=state.target_source is None,
-    )
-    calls = [
-        delayed(_read_sample)(sample=s, fsteps=[fs], **kwargs)
-        for s in state.samples
-        for fs in state.fsteps
-    ]
-    flat_results = dispatch_parallel(
-        calls,
-        n_workers=state.n_workers,
-        backend=state.backend,
-        desc=f"RUN {state.run_id} [rank {state.rank}] - {state.stream} (ZipStore)",
-        verbose=5,
-    )
+    if flat_results is None:
+        flat_results = dispatch_parallel(
+            read_sample_calls(state),
+            n_workers=state.n_workers,
+            backend=state.backend,
+            desc=f"RUN {state.run_id} [rank {state.rank}] - {state.stream} (ZipStore)",
+            verbose=5,
+        )
     if state.target_source is not None:
         _fill_external_targets(state, flat_results)
 

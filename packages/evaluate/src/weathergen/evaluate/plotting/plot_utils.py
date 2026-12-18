@@ -380,7 +380,7 @@ def collect_channels(scores_dict: dict, metric: str, region: str, runs) -> list[
     list
         returns a list with all available channels
     """
-    channels = set()
+    channels: dict[str, None] = {}  # in order of appearance (a set's order varies per process)
     if metric not in scores_dict or region not in scores_dict[metric]:
         return []
     for _stream, run_data in scores_dict[metric][region].items():
@@ -388,7 +388,7 @@ def collect_channels(scores_dict: dict, metric: str, region: str, runs) -> list[
             if run_id not in run_data:
                 continue
             values = run_data[run_id]["channel"].values
-            channels.update([str(x) for x in np.atleast_1d(values)])
+            channels.update(dict.fromkeys(str(x) for x in np.atleast_1d(values)))
     return list(channels)
 
 

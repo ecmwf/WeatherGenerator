@@ -18,10 +18,13 @@ The drawing itself is done by ``LinePlots``, ``BarPlots``, ``ScoreCards`` and
 import logging
 from pathlib import Path
 
+import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
 import xarray as xr
+from joblib import delayed
 
+from weathergen.evaluate.io.data.io_orchestration import dispatch_parallel, get_num_workers
 from weathergen.evaluate.plotting.bar_plots import BarPlots
 from weathergen.evaluate.plotting.line_plots import LinePlots
 from weathergen.evaluate.plotting.pdf_merge import merge_pdf_subdirectories
@@ -110,6 +113,9 @@ def plot_scores(cfg: dict, scores_dict: dict, curves: dict, summary_dir: Path) -
     # Drawn with raw matplotlib: own directory and dpi default until it goes through LinePlots.
     init_hour_dir = summary_dir / "_".join(runs) / "score_by_init_hour"
     init_hour_dpi = plt_opt.get("dpi_val", 150)
+    # the by-init-hour and PSD figures (one per channel and step) are drawn in a loky pool
+    n_workers = get_num_workers(check_process_headroom=True, max_workers=cfg.get("max_workers"))
+    init_hour_calls = []
 
     # Map each resolved plot option to the subdir(s) it produces, so PDF merging
     # can reuse the same flags without re-deriving them from eval_opt.
@@ -146,7 +152,9 @@ def plot_scores(cfg: dict, scores_dict: dict, curves: dict, summary_dir: Path) -
             # time for all others.  The three curve metrics get no other score plot.
             if metric == "psd":
                 if do_metric_plots:
-                    psd_plot_metric_region(metric, region, runs, curves, scores_dict, plotter)
+                    psd_plot_metric_region(
+                        metric, region, runs, curves, scores_dict, plotter, n_workers
+                    )
                 continue
             if metric == "qq_analysis":
                 if do_metric_plots:
@@ -154,7 +162,9 @@ def plot_scores(cfg: dict, scores_dict: dict, curves: dict, summary_dir: Path) -
                 continue
             if metric == "rank_histogram":
                 if do_metric_plots:
-                    rank_histogram_plot_metric_region(metric, region, runs, curves, plotter)
+                    rank_histogram_plot_metric_region(
+                        metric, region, runs, curves, plotter, n_workers
+                    )
                 continue
 
             if do_metric_plots:
@@ -170,17 +180,32 @@ def plot_scores(cfg: dict, scores_dict: dict, curves: dict, summary_dir: Path) -
             if do_bar:
                 bar_plot_metric_region(metric, region, runs, scores_dict, br_plotter)
             if do_init_hour and region in curves.get(metric, {}):
-                init_hour_metric_region(
-                    metric,
-                    region,
-                    runs,
-                    curves,
-                    plot_cfg["image_format"],
-                    init_hour_dpi,
-                    init_hour_dir,
+                # the by_init_hour curves of this metric and region only: a loky task gets
+                # its arguments pickled, and the curves hold the score maps (``spatial``) too
+                by_init_hour = {
+                    stream: {
+                        run_id: ds[["by_init_hour"]]
+                        for run_id, ds in by_run.items()
+                        if "by_init_hour" in ds
+                    }
+                    for stream, by_run in curves[metric][region].items()
+                }
+                init_hour_calls.append(
+                    delayed(init_hour_metric_region)(
+                        metric,
+                        region,
+                        runs,
+                        {metric: {region: by_init_hour}},
+                        plot_cfg["image_format"],
+                        init_hour_dpi,
+                        init_hour_dir,
+                    )
                 )
 
-    if do_init_hour:
+    if init_hour_calls:
+        dispatch_parallel(
+            init_hour_calls, n_workers=n_workers, backend="loky", desc="Scores by init hour"
+        )
         _logger.info(f"Scores by initialisation hour plots saved to {init_hour_dir}.")
 
     # Merge individual PDFs into combined documents for easier browsing
@@ -563,10 +588,13 @@ def rank_histogram_plot_metric_region(
     runs: dict,
     curves: dict,
     plotter: object,
+    n_workers: int = 1,
 ) -> None:
     """Rank histograms of all runs on one figure, per stream, channel and forecast step,
     from the ``curves`` of ``rank_histogram`` (``curves[metric][region][stream][run_id]``:
-    ``rank_histogram`` over ``forecast_step``, ``channel`` and ``rank_bin``)."""
+    ``rank_histogram`` over ``forecast_step``, ``channel`` and ``rank_bin``).  The figures
+    are drawn by up to *n_workers* loky workers."""
+    calls = []
     for stream, by_run in curves.get(metric, {}).get(region, {}).items():
         channels = sorted(
             {str(c) for ds in by_run.values() for c in np.atleast_1d(ds.channel.values)}
@@ -596,9 +624,14 @@ def rank_histogram_plot_metric_region(
                     middle=sorted(set(run_ids)),
                     suffix=[stream, ch, f"fstep{fstep}"],
                 )
-                plotter.rank_histogram_plot(
-                    histograms, labels, tag=name, variable=ch, forecast_step=str(fstep)
+                calls.append(
+                    delayed(plotter.rank_histogram_plot)(
+                        histograms, labels, tag=name, variable=ch, forecast_step=str(fstep)
+                    )
                 )
+    dispatch_parallel(
+        calls, n_workers=n_workers, backend="loky", desc=f"Rank histogram plots {metric}"
+    )
     _logger.info(f"Rank histogram plots saved successfully into: {plotter.out_plot_dir_rank}")
 
 
@@ -609,14 +642,17 @@ def psd_plot_metric_region(
     curves: dict,
     scores_dict: dict,
     plotter: object,
+    n_workers: int = 1,
 ) -> None:
     """Create PSD plots for a given metric and region: one figure per stream, channel and
     forecast step with the spectra of every run (its own target when the runs' targets
     differ, e.g. on different grids; the initialisation-time period of the run's samples in
     the legend), from the ``curves`` of ``psd`` (``curves[metric][region][stream][run_id]``:
     ``psd_target`` / ``psd_prediction`` over ``forecast_step``, ``channel`` and
-    ``wavenumber``) and the ``init_times`` of the scores.
+    ``wavenumber``) and the ``init_times`` of the scores.  The figures are drawn by up to
+    *n_workers* loky workers.
     """
+    calls = []
     for stream, by_run in curves.get(metric, {}).get(region, {}).items():
         scores = scores_dict.get(metric, {}).get(region, {}).get(stream, {})
         channels = sorted(
@@ -653,9 +689,12 @@ def psd_plot_metric_region(
                     middle=sorted(set(run_ids)),
                     suffix=[stream, ch, f"fstep{fstep}"],
                 )
-                plotter.psd_plot(
-                    psd_datasets, labels, tag=name, variable=ch, forecast_step=str(fstep)
+                calls.append(
+                    delayed(plotter.psd_plot)(
+                        psd_datasets, labels, tag=name, variable=ch, forecast_step=str(fstep)
+                    )
                 )
+    dispatch_parallel(calls, n_workers=n_workers, backend="loky", desc=f"PSD plots {metric}")
     _logger.info(f"PSD plots saved successfully into: {plotter.out_plot_dir_psd}")
 
 
@@ -706,6 +745,7 @@ def init_hour_metric_region(
     out_dir : Path
         Directory to write the figures to.
     """
+    matplotlib.use("Agg")  # a loky worker
     out_dir.mkdir(parents=True, exist_ok=True)
 
     for stream, by_run in curves[metric][region].items():

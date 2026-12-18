@@ -9,10 +9,12 @@
 
 """Cutting one (run, stream) into chunks of samples × forecast steps.
 
-A chunk task is one ``_process_stream(**task, chunk=True)`` call on a copy of the run config
-whose stream windows are one chunk; ``_process_stream`` itself knows nothing about chunking.
-Scoring chunk tasks cover the stream's ``evaluation`` windows, plotting chunk tasks its
-``plotting`` windows.  The config block::
+A chunk task is one ``_process_stream(**task, chunk=window)`` call with ``window`` one chunk
+of the stream: ``{"mode": "evaluation" | "plotting", "sample": [...], "forecast_step": [...]}``,
+which replaces the ``sample`` / ``forecast_step`` of the config's ``mode`` block
+(``Reader.check_availability``); the run config itself is not touched, so every task of a
+run can use the same reader.  Scoring chunk tasks cover the stream's ``evaluation`` windows,
+plotting chunk tasks its ``plotting`` windows.  The config block::
 
     distributed:
       enabled: false        # auto | true | false
@@ -67,28 +69,6 @@ def windows(values: list, size: int | None) -> list[list]:
     return [values[i : i + size] for i in range(0, len(values), size)]
 
 
-def chunked_run_config(
-    run: dict,
-    stream: str,
-    mode: str,
-    samples: list[int],
-    fsteps: list[int],
-) -> oc.DictConfig:
-    """A copy of the run config in which *stream* covers one chunk, for one *mode*.
-
-    The stream's *mode* block (``evaluation`` or ``plotting``) gets ``sample`` /
-    ``forecast_step`` set to the chunk's lists and the other block is removed, so a
-    ``_process_stream`` call on the copy scores, or plots, exactly this chunk.  *run* is
-    not modified.
-    """
-    cfg = oc.OmegaConf.create(oc.OmegaConf.to_container(run, resolve=True))
-    stream_cfg = cfg.streams[stream]
-    stream_cfg.pop("plotting" if mode == "evaluation" else "evaluation", None)
-    stream_cfg[mode]["sample"] = list(samples)
-    stream_cfg[mode]["forecast_step"] = list(fsteps)
-    return cfg
-
-
 def build_scoring_chunk_tasks(
     task: dict,
     samples: list[int],
@@ -96,8 +76,8 @@ def build_scoring_chunk_tasks(
     metrics_to_compute: dict[str, dict],
     sample_size: int | None,
     fstep_size: int | None,
-) -> tuple[list[dict], list[list[int]]]:
-    """The ``_process_stream`` chunk tasks that score one (run, stream), and their steps.
+) -> list[dict]:
+    """The ``_process_stream`` chunk tasks that score one (run, stream).
 
     Parameters
     ----------
@@ -113,33 +93,27 @@ def build_scoring_chunk_tasks(
 
     Returns
     -------
-    tuple[list[dict], list[list[int]]]
-        The tasks, forecast-step-major so that consecutive tasks read the same files, and
-        per task the forecast steps it is responsible for.  With ``froct`` / ``troct`` a task
-        is scored with the first step of the next window too; ``merge_results`` drops it.
+    list[dict]
+        The tasks, forecast-step-major so that consecutive tasks read the same files.  A
+        chunk's ``forecast_step`` is the window it scores; what it loads is decided where
+        it loads (``_process_stream``: the step after the window too for ``froct`` /
+        ``troct``).
     """
     metrics = {m: p for by_metric in metrics_to_compute.values() for m, p in by_metric.items()}
-    next_step = any(m in ("froct", "troct") for m in metrics)
-    fstep_windows = windows(fsteps, fstep_size)
-    tasks, responsible = [], []
-    for i, window in enumerate(fstep_windows):
-        scored = window + (
-            fstep_windows[i + 1][:1] if next_step and i + 1 < len(fstep_windows) else []
-        )
-        for sample_window in windows(samples, sample_size):
-            tasks.append(
-                task
-                | {
-                    "run": chunked_run_config(
-                        task["run"], task["stream"], "evaluation", sample_window, scored
-                    ),
-                    "regions": list(metrics_to_compute),
-                    "metrics": metrics,
-                    "chunk": True,
-                }
-            )
-            responsible.append(list(window))
-    return tasks, responsible
+    return [
+        task
+        | {
+            "regions": list(metrics_to_compute),
+            "metrics": metrics,
+            "chunk": {
+                "mode": "evaluation",
+                "sample": list(sample_window),
+                "forecast_step": list(window),
+            },
+        }
+        for window in windows(fsteps, fstep_size)
+        for sample_window in windows(samples, sample_size)
+    ]
 
 
 def build_plotting_chunk_tasks(
@@ -196,9 +170,12 @@ def build_plotting_chunk_tasks(
     return [
         task
         | {
-            "run": chunked_run_config(task["run"], stream, "plotting", sample_window, fstep_window),
             "global_plotting_opts": global_plotting_opts,
-            "chunk": True,
+            "chunk": {
+                "mode": "plotting",
+                "sample": list(sample_window),
+                "forecast_step": list(fstep_window),
+            },
         }
         for fstep_window in fstep_windows
         for sample_window in sample_windows
@@ -206,15 +183,23 @@ def build_plotting_chunk_tasks(
 
 
 def chunk_colour_ranges(
-    task: dict, samples: list[int], fsteps: list[int], channels: list[str], ensemble: list[str]
+    task: dict,
+    run_id: str,
+    samples: list[int],
+    fsteps: list[int],
+    channels: list[str],
+    ensemble: list[str],
+    readers: dict | None = None,
 ) -> dict[str, dict]:
     """``data_colour_ranges`` of one chunk of the *task*'s (run, stream), loaded here.
 
     A task of ``run_tasks`` like the chunk tasks (``_run_stream_in_chunks``), run wherever
-    they run.  The reader comes from ``run_evaluation.get_reader``: the two modules import
-    each other as modules, not by name, since either may be imported first.
+    they run; *run_id* names the run so that whoever runs it hands over its *readers* (the
+    readers of that process, see ``run_evaluation.get_reader``).  The reader comes from
+    ``run_evaluation.get_reader``: the two modules import each other as modules, not by
+    name, since either may be imported first.
     """
-    run_id, run, stream = task["run_id"], task["run"], task["stream"]
+    run, stream = task["run"], task["stream"]
     reader = run_evaluation.get_reader(
         run.get("type", "zarr"),
         run,
@@ -222,6 +207,7 @@ def chunk_colour_ranges(
         task["private_paths"],
         task["regions"],
         task["metrics"],
+        readers,
     )
     data = reader.get_data(
         stream, fsteps=fsteps, samples=samples, channels=channels, ensemble=ensemble

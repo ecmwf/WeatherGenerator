@@ -792,10 +792,12 @@ class Plotter:
         matplotlib.collections.PathCollection
             The scatter artist, suitable for ``plt.colorbar``.
         """
+        # plain arrays: given a DataArray whose first values are NaN, matplotlib's search
+        # for the first finite colour value iterates it one element at a time (minutes)
         return ax.scatter(
-            data["lon"],
-            data["lat"],
-            c=data,
+            data["lon"].values,
+            data["lat"].values,
+            c=data.values,
             norm=norm,
             cmap=cmap,
             s=marker_size,
