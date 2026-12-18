@@ -79,6 +79,26 @@ LOSS_SPIKE_DETECTION_DEFAULTS = {
 # cfg_keys_to_filter = ["losses", "model_input", "target_input"]
 
 
+def loader_kwargs(data_loading_cfg, num_workers: int) -> dict:
+    """
+    DataLoader arguments for train, validation and inference.
+
+    data_loading.prefetch_factor sets how many batches each worker keeps in /dev/shm. Without
+    the key it is not passed, thus torch's default (2 with workers) is used.
+    """
+    kwargs = {
+        "batch_size": None,
+        "batch_sampler": None,
+        "shuffle": False,
+        "num_workers": num_workers,
+    }
+    prefetch_factor = data_loading_cfg.get("prefetch_factor", None)
+    # torch does not allow prefetch_factor without workers
+    if prefetch_factor is not None and num_workers > 0:
+        kwargs["prefetch_factor"] = prefetch_factor
+    return kwargs
+
+
 def _expand_targets_to_match_preds(preds, targets_and_auxs: dict) -> None:
     """
     Replicate per-fstep entries in each TargetAuxOutput so its ``physical`` and ``latent``
@@ -377,10 +397,7 @@ class Trainer(TrainerBase):
             self.test_cfg.samples_per_mini_epoch, cf.data_loading.get("num_workers_validation", 0)
         )
         loader_params = {
-            "batch_size": None,
-            "batch_sampler": None,
-            "shuffle": False,
-            "num_workers": loader_num_workers,
+            **loader_kwargs(cf.data_loading, loader_num_workers),
             "pin_memory": cf.data_loading.get("memory_pinning", False),
             "persistent_workers": cf.data_loading.get("persistent_workers", False),
         }
@@ -433,16 +450,10 @@ class Trainer(TrainerBase):
         self.dataset = MultiStreamDataSampler(cf, self.training_cfg, stage=TRAIN)
         self.dataset_val = MultiStreamDataSampler(cf, self.validation_cfg, stage=VAL)
 
-        loader_params = {
-            "batch_size": None,
-            "batch_sampler": None,
-            "shuffle": False,
-            "num_workers": cf.data_loading.num_workers,
-        }
+        loader_params = loader_kwargs(cf.data_loading, cf.data_loading.num_workers)
         self.data_loader = torch.utils.data.DataLoader(self.dataset, **loader_params, sampler=None)
-        loader_params["num_workers"] = cf.data_loading.get(
-            "num_workers_validation", cf.data_loading.num_workers
-        )
+        num_workers_val = cf.data_loading.get("num_workers_validation", cf.data_loading.num_workers)
+        loader_params = loader_kwargs(cf.data_loading, num_workers_val)
         self.data_loader_validation = torch.utils.data.DataLoader(
             self.dataset_val, **loader_params, sampler=None
         )
@@ -629,7 +640,10 @@ class Trainer(TrainerBase):
 
         # training loop
         self.t_start = time.time()
-        for bidx, batch in enumerate(dataset_iter):
+        # no enumerate: it keeps the last batch (/dev/shm) during the wait for the next
+        bidx = -1
+        for batch in dataset_iter:
+            bidx += 1
             with self.training_loop_annotation_context(f"batch_{bidx}"):
                 if cf.data_loading.get("memory_pinning", False):
                     # pin memory for faster CPU-GPU transfer
@@ -771,6 +785,9 @@ class Trainer(TrainerBase):
 
             self.cf.general.istep += 1
 
+            # free batch (/dev/shm) before waiting for the next
+            del batch, preds, targets_and_auxs
+
         self.dataset.advance()
 
     def validate(self, mini_epoch, mode_cfg, batch_size):
@@ -801,7 +818,10 @@ class Trainer(TrainerBase):
                 desc="validation samples",
                 position=0,
             ) as pbar:
-                for bidx, batch in enumerate(dataset_val_iter):
+                # no enumerate: it keeps the last batch (/dev/shm) during the wait for the next
+                bidx = -1
+                for batch in dataset_val_iter:
+                    bidx += 1
                     # in chunked inference the data is pushed to the device also in chunks
                     if not chunked:
                         batch.to_device(self.device)
@@ -898,6 +918,11 @@ class Trainer(TrainerBase):
                                         )
 
                     pbar.update(batch_size * self.cf.world_size)
+
+                    # free batch (/dev/shm) before waiting for the next; no preds when chunked
+                    del batch, targets_and_auxs
+                    if not chunked:
+                        del preds
 
                     if (bidx * batch_size) > mode_cfg.samples_per_mini_epoch:
                         break
