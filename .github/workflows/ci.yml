@@ -10,7 +10,7 @@ on:
       - "README.md"
 
 env:
-  UV_VERSION: "0.13.15"
+  UV_VERSION: "0.14.0"
 
 jobs:
   linting:
