@@ -144,6 +144,9 @@ data_loading :
 
   num_workers: 12
   rng_seed: ???
+  # fixed data seed for fresh runs. Necessary to compare two runs on the same samples.
+  # If null, a new seed from the clock per run
+  fixed_rng_seed: null
   repeat_data_in_mini_epoch : False
 
   # pin GPU memory for faster transfer; it is possible that enabling memory_pinning with 
