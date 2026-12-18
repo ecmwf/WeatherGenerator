@@ -195,16 +195,16 @@ def hpy_splits(
     # One split covers every token of every cell; the tokens of a cell are then a contiguous run
     if pad_tokens:
         tokens = torch.split(torch.from_numpy(flat), token_size)
+        lens = [token_size] * len(tokens)
     else:
         token_lens = np.full(int(tokens_per_cell.sum()), token_size, dtype=np.int64)
         filled = counts > 0
         token_starts_filled = (np.cumsum(tokens_per_cell) - tokens_per_cell)[filled]
         last = token_starts_filled + tokens_per_cell[filled] - 1
         token_lens[last] = counts[filled] - (tokens_per_cell[filled] - 1) * token_size
-        tokens = torch.split(torch.from_numpy(flat), token_lens.tolist())
+        lens = token_lens.tolist()
+        tokens = torch.split(torch.from_numpy(flat), lens)
 
-    # token lengths from numpy instead of len() of each token tensor
-    lens = [token_size] * len(tokens) if pad_tokens else token_lens.tolist()
     token_starts = (np.cumsum(tokens_per_cell) - tokens_per_cell).tolist()
     starts_nums = list(zip(token_starts, tokens_per_cell.tolist(), strict=True))
     idxs_ord = [list(tokens[start : start + num]) for start, num in starts_nums]
@@ -314,6 +314,8 @@ def tokenize_apply_mask_source(
     the cols the channels. Thereby mask_tokens acts on the rows, grouped according to the tokens as
     specified in idxs_cells and mask_channels acts on the columns.
 
+    Returns tokens_cells and tokens_per_cell. tokens_cells is one tensor (tokens, token size,
+    columns) if all tokens have the same length, else a tuple with one tensor per token.
     """
 
     def return_empty(rdata, idxs_cells_lens):
@@ -470,7 +472,12 @@ def get_source_coords_local(
     hpy_verts_rots: Tensor,
     masked_points_per_cell,
 ) -> list[Tensor]:
-    """Compute simple local coordinates for a set of 3D positions on the unit sphere."""
+    """
+    Compute simple local coordinates for a set of 3D positions on the unit sphere.
+
+    Previous version of get_source_coords_local_padded, no longer called in training or
+    inference. Kept so the tests can check that both give the same result.
+    """
 
     # remove padding from coords
     posr3 = s2tor3(*theta_phi_to_standard_coords(coords))

@@ -191,7 +191,7 @@ class StreamData:
         step: int,
         ss_raw: IOReaderData,
         ss_lens: torch.Tensor,
-        ss_cells: list,
+        ss_cells: list | torch.Tensor,
         is_spoof: bool,
     ) -> None:
         """
