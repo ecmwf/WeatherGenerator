@@ -75,7 +75,7 @@
     {
       "domain": "flash_attention",
       "color": "198A7A",
-      "module": "flash_attn",
+      "module": "flash_attn.cute",
       "functions": ["flash_attn_func","flash_attn_varlen_func"]
     },
     {

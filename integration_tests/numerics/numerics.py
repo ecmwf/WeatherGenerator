@@ -57,6 +57,7 @@ This must run on a GPU node (flash attention is required):
 import argparse
 import dataclasses
 import functools
+import importlib.metadata
 import io
 import json
 import logging
@@ -565,10 +566,8 @@ def _environment() -> dict:
     except Exception:
         commit = "unknown"
     try:
-        import flash_attn
-
-        flash_version = flash_attn.__version__
-    except ImportError:
+        flash_version = importlib.metadata.version("flash-attn-4")
+    except importlib.metadata.PackageNotFoundError:
         flash_version = None
     return {
         "commit": commit,
