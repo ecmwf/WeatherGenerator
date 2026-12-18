@@ -88,7 +88,7 @@ def collect_datasources(stream_datasets: list, idx: int, type: str, rng) -> IORe
 
 @dataclasses.dataclass
 class _Stream:
-    info: Config
+    stream_info: Config
     readers: list[DataReaderBase]
 
 
@@ -296,6 +296,7 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
 
             stream_info[str(self._stage) + "_source_channels"] = ds.source_channels
             stream_info[str(self._stage) + "_target_channels"] = ds.target_channels
+            stream_info["geoinfo_channels"] = ds.geoinfo_channels
             stream_info["target_channel_weights"] = (
                 ds.target_channel_weights
                 if ds.target_channel_weights is not None
@@ -415,10 +416,8 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
         return [ds.readers[0].get_target_num_channels() for ds in self.streams_datasets.values()]
 
     def get_targets_coords_size(self):
-        # TODO: avoid hard coding magic values
-        # +6 at the end for stream_id and time encoding
         return [
-            (ds.readers[0].get_geoinfo_size() + (5 * (3 * 5)) + 3 * 8) + 6
+            self.tokenizer.target_coords.get_size(ds.stream_info)
             for ds in self.streams_datasets.values()
         ]
 
