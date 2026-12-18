@@ -426,6 +426,13 @@ class Trainer(TrainerBase):
             torch.distributed.destroy_process_group()
 
     def run(self, cf, devices, run_id_contd=None, mini_epoch_contd=None):
+        checkpoint_every = self.train_logging.get("checkpoint")
+        if not isinstance(checkpoint_every, int) or checkpoint_every < 1:
+            raise ValueError(
+                "train_logging.checkpoint must be a positive integer (optimizer steps between"
+                f" _latest saves), got {checkpoint_every!r}."
+            )
+
         # general initalization
         self.init(cf, devices)
         cf = self.cf
