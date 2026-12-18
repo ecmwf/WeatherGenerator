@@ -21,7 +21,7 @@ from pathlib import Path
 
 import xarray as xr
 
-from weathergen.evaluate.io.io_reader import Reader, ReaderOutput
+from weathergen.evaluate.io.io_reader import DataAvailability, Reader, ReaderOutput
 from weathergen.evaluate.plotting.field_plots import plot_data
 from weathergen.evaluate.plotting.histograms import plot_histograms_across_samples
 from weathergen.evaluate.plotting.timeseries import plot_timeseries
@@ -33,6 +33,7 @@ def plot_stream_data(
     stream: str,
     global_plotting_opts: dict,
     output_data: ReaderOutput | None = None,
+    available_data: DataAvailability | None = None,
 ) -> dict[str, xr.Dataset]:
     """Field plots of one (run, stream): the maps and per-sample histograms are drawn; the
     plots across samples are returned as ``{name: Dataset}`` of per-sample quantities
@@ -48,8 +49,16 @@ def plot_stream_data(
         Global plotting options (applies to all run_ids).
     output_data : ReaderOutput | None
         Pre-loaded data; when provided ``reader.get_data()`` is skipped.
+    available_data : DataAvailability | None
+        The plotting availability (a chunk's window) when the caller has it.
     """
-    return plot_data(reader, stream, global_plotting_opts, output_data=output_data)
+    return plot_data(
+        reader,
+        stream,
+        global_plotting_opts,
+        output_data=output_data,
+        available_data=available_data,
+    )
 
 
 def plot_evaluation(

@@ -26,7 +26,7 @@ import xarray as xr
 from joblib import delayed
 
 from weathergen.evaluate.io.data.io_orchestration import dispatch_parallel, get_num_workers
-from weathergen.evaluate.io.io_reader import Reader, ReaderOutput
+from weathergen.evaluate.io.io_reader import DataAvailability, Reader, ReaderOutput
 from weathergen.evaluate.plotting.colour_ranges import plot_colour_ranges
 from weathergen.evaluate.plotting.histograms import histogram_counts
 from weathergen.evaluate.plotting.plot_utils import (
@@ -66,7 +66,7 @@ def _plot_single_sample(
     bias_config: dict,
     std_config: dict,
 ) -> None:
-    """Plot all maps/histograms for a single (fstep, sample) pair (loky worker)."""
+    """Plot all maps/histograms of *plot_chs* for a single (fstep, sample) pair (loky worker)."""
     matplotlib.use("Agg")
 
     maps_cfg = oc.OmegaConf.create(maps_config)
@@ -123,6 +123,7 @@ def plot_data(
     stream: str,
     global_plotting_opts: dict,
     output_data: ReaderOutput | None = None,
+    available_data: DataAvailability | None = None,
 ) -> dict[str, xr.Dataset]:
     """Plot prediction/target maps and per-sample histograms for a given run and stream;
     the plots across samples are returned instead of drawn, as ``{name: Dataset}`` of
@@ -144,6 +145,9 @@ def plot_data(
         Global plotting options (applies to all run_ids).
     output_data : ReaderOutput | None
         Pre-loaded data; when provided ``reader.get_data()`` is skipped.
+    available_data : DataAvailability | None
+        ``reader.check_availability(stream, mode="plotting")`` when the caller has it (a
+        chunk's window, ``_process_stream``); asked of the reader otherwise.
     """
     run_id = reader.run_id
     stream_cfg = reader.get_stream(stream)
@@ -160,7 +164,8 @@ def plot_data(
 
     apply_font_settings(plotter_cfg)
 
-    available_data = reader.check_availability(stream, mode="plotting")
+    if available_data is None:
+        available_data = reader.check_availability(stream, mode="plotting")
     if not available_data.score_availability:
         _logger.warning(f"RUN {reader.run_id} - {stream}: No plotting config. Skipping plots.")
         return {}
@@ -233,8 +238,12 @@ def plot_data(
 
     if not isinstance(global_plotting_opts.get(stream), oc.DictConfig):
         global_plotting_opts[stream] = oc.DictConfig({})
+    # the colour ranges of the plotting samples: the data may hold the evaluation ones too
+    plotted = ReaderOutput(da_tars, da_preds)
+    if plot_sample_set is not None:
+        plotted = plotted.subset(sorted(plot_sample_set))
     maps_config_dict, bias_config_dict, std_config_dict = plot_colour_ranges(
-        da_tars, da_preds, available_data.channels, global_plotting_opts[stream]
+        plotted.target, plotted.prediction, available_data.channels, global_plotting_opts[stream]
     )
 
     num_plot_workers = get_num_workers(
@@ -256,31 +265,37 @@ def plot_data(
 
         bias_data = (preds - tars) if plot_bias else None
 
+        # one task per (fstep, sample, channel) with only that slice of the data: every
+        # worker busy whatever the number of steps and samples, little pickled per task
         for sample in plot_samples:
-            tasks.append(
-                {
-                    "plotter_cfg": plotter_cfg,
-                    "output_basedir": output_dir,
-                    "tars": tars,
-                    "preds": preds,
-                    "bias_data": bias_data,
-                    "sample": sample,
-                    "fstep": fstep,
-                    "stream": stream,
-                    "plot_chs": plot_chs,
-                    "ensemble": list(available_data.ensemble),
-                    "plot_maps": plot_maps,
-                    "plot_bias": plot_bias,
-                    "plot_target": plot_target,
-                    "plot_histograms": plot_histograms,
-                    "maps_config": maps_config_dict,
-                    "bias_config": bias_config_dict,
-                    "std_config": std_config_dict,
-                }
-            )
+            sample_tars = select_samples(tars, [sample])
+            sample_preds = select_samples(preds, [sample])
+            sample_bias = select_samples(bias_data, [sample]) if plot_bias else None
+            for channel in plot_chs:
+                tasks.append(
+                    {
+                        "plotter_cfg": plotter_cfg,
+                        "output_basedir": output_dir,
+                        "tars": sample_tars.sel(channel=[channel]),
+                        "preds": sample_preds.sel(channel=[channel]),
+                        "bias_data": sample_bias.sel(channel=[channel]) if plot_bias else None,
+                        "sample": sample,
+                        "fstep": fstep,
+                        "stream": stream,
+                        "plot_chs": [channel],
+                        "ensemble": list(available_data.ensemble),
+                        "plot_maps": plot_maps,
+                        "plot_bias": plot_bias,
+                        "plot_target": plot_target,
+                        "plot_histograms": plot_histograms,
+                        "maps_config": maps_config_dict,
+                        "bias_config": bias_config_dict,
+                        "std_config": std_config_dict,
+                    }
+                )
 
     _logger.info(
-        f"Parallel plotting: dispatching {len(tasks)} (fstep, sample) tasks "
+        f"Parallel plotting: dispatching {len(tasks)} (fstep, sample, channel) tasks "
         f"across up to {num_plot_workers} loky workers."
     )
     calls = [delayed(_plot_single_sample)(**task) for task in tasks]
