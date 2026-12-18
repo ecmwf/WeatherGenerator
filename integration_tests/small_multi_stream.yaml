@@ -207,4 +207,4 @@ test_config:
   end_date: 2022-10-11T00:00
   output:
     num_samples: 10
-    streams_output: ["ERA5", "SurfaceCombined", "NPPATMS"]
+    streams_output: ["ERA5", "GHCNH", "NPPATMS"]
