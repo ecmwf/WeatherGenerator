@@ -332,6 +332,16 @@ class WeatherGenMergeReader(Reader):
         _logger.debug(f"Checking regular spacing for stream {stream}...")
         return all(reader.is_gridded_data(stream) for reader in self.readers)
 
+    def substep_labels(self, stream: str, fsteps: list[int]) -> list[int]:
+        """The forecast-step labels of the merged data: those of the readers, which must agree."""
+        labels = [reader.substep_labels(stream, fsteps) for reader in self.readers]
+        if any(lab != labels[0] for lab in labels):
+            raise ValueError(
+                f"RUN {self.run_id} - {stream}: the merged runs {self.run_ids} do not split "
+                f"the forecast steps into the same sub-steps: {labels}"
+            )
+        return labels[0]
+
     def _load_scores_json(self, stream, regions, metrics):
         "Concatenate the scores of all JSON readers along ``ens``"
 

@@ -224,11 +224,14 @@ class WeatherGenReader(Reader):
                     missing_metrics.setdefault(region, {}).update({metric: parameters})
                 else:
                     available_data = self.check_availability(stream, score, mode="evaluation")
-                    if available_data.score_availability:
+                    # the scores are kept per sub-step label, the config asks for zarr steps
+                    labels = self.substep_labels(stream, available_data.fsteps or [])
+                    in_file = set(int(f) for f in score.forecast_step.values)
+                    if available_data.score_availability and set(labels) <= in_file:
                         score = score.sel(
                             sample=available_data.samples,
                             channel=available_data.channels,
-                            forecast_step=available_data.fsteps,
+                            forecast_step=labels,
                         )
                         local_scores.setdefault(region, {})[metric] = score
                     else:
@@ -426,6 +429,7 @@ class WeatherGenZarrReader(WeatherGenReader):
         self._cached_samples: set[int] | None = None
         self._cached_ensemble: dict[str, list[str]] = {}
         self._cached_is_gridded: dict[str, bool] = {}
+        self._cached_substep_times: dict[str, set[str]] = {}
         self._rank_sample_map: dict[Path, tuple[list[int], int]] | None = None
 
         # Raw I/O worker config (direct zarr access)
@@ -743,10 +747,28 @@ class WeatherGenZarrReader(WeatherGenReader):
             _logger.warning(f"Stream {stream} is not gridded. Forecast times cannot be retrieved.")
             return set()
 
-        with self._open_any_rank_for_metadata() as zio:
-            dummy = zio.get_data(zio.samples[0], stream, zio.forecast_steps[0])
-            unique_lead = np.unique(dummy.valid_time.data)
-        return set(str(lt) for lt in unique_lead)
+        if stream not in self._cached_substep_times:
+            with self._open_any_rank_for_metadata() as zio:
+                dummy = zio.get_data(zio.samples[0], stream, zio.forecast_steps[0])
+                # the same split as io_workers._read_sample: one sub-step per unique time
+                unique_lead = np.unique(np.asarray(dummy.prediction.times))
+            self._cached_substep_times[stream] = set(str(lt) for lt in unique_lead)
+        return self._cached_substep_times[stream]
+
+    def substep_labels(self, stream: str, fsteps: list[int]) -> list[int]:
+        """The forecast-step labels of the data of the zarr forecast steps *fsteps*.
+
+        ``get_data`` splits a step of a gridded stream into its sub-steps (one per valid
+        time) and labels sub-step ``i`` of step ``fs`` as ``(fs - 1) * n_sub + i + 1``
+        (``io_orchestration._store_substep``); a stream without sub-steps keeps its steps.
+        """
+        n_sub = (
+            len(self.get_forecast_substep_valid_times(stream))
+            if self.is_gridded_data(stream)
+            else 1
+        )
+        n_sub = max(1, n_sub)
+        return [(f - 1) * n_sub + i + 1 for f in fsteps for i in range(n_sub)]
 
     def get_ensemble(self, stream: str | None = None) -> list[str]:
         """Get the list of ensemble member names for a given stream.
