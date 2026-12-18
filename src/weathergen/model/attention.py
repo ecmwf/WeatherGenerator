@@ -11,7 +11,6 @@ import logging
 from functools import partial
 
 import torch
-from flash_attn.cute import flash_attn_func, flash_attn_varlen_func
 from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 
 from weathergen.model.layers import LinearNormConditioning
@@ -24,25 +23,111 @@ Attention blocks used by WeatherGenerator.
 Some blocks optionally apply 2D RoPE. When enabled, the caller must provide per-token 2D
 coordinates aligned with the token order (lat, lon in radians).
 
-The flash attention blocks use FlashAttention-4 (`flash_attn.cute`). FA4 has no attention
-dropout, so `dropout_rate` has no effect in those blocks; `warn_no_attention_dropout` logs this
-once per process. The flex attention blocks keep their dropout on the attention output.
+The flash attention blocks compute attention with `varlen_attention` and `dense_attention`,
+which run one of two backends, chosen once per process by `attention_backend` in the config:
+
+- `fa4`: FlashAttention-4 (`flash_attn.cute`), for sm_90 and newer (Hopper, Blackwell).
+- `torch`: torch's built-in kernels, `torch.nn.attention.varlen.varlen_attn` for variable-length
+  batches and `scaled_dot_product_attention` for dense ones. On CUDA, `varlen_attn` uses cuDNN
+  attention on sm_90/sm_100 and torch's own flash kernels otherwise (e.g. A100, sm_80). It has
+  no softcap.
+- `auto` (default): `fa4` on sm_90 and newer when FlashAttention-4 is installed, else `torch`.
+
+Neither backend has attention dropout, so `dropout_rate` has no effect in the flash attention
+blocks; `warn_no_attention_dropout` logs this once per process. The flex attention blocks keep
+their dropout on the attention output.
 """
 
 logger = logging.getLogger(__name__)
 
+ATTENTION_BACKENDS = ("auto", "fa4", "torch")
+
+_requested_backend = "auto"
+_resolved_backend = None
 _warned_no_attention_dropout = False
 
 
 def warn_no_attention_dropout(dropout_rate):
-    """Log once that FlashAttention-4 ignores the attention dropout rate."""
+    """Log once that the flash attention blocks ignore the attention dropout rate."""
     global _warned_no_attention_dropout
     if dropout_rate > 0.0 and not _warned_no_attention_dropout:
         logger.warning(
             f"dropout_rate={dropout_rate} has no effect in the flash attention blocks: "
-            "FlashAttention-4 has no attention dropout."
+            "their attention backends (FlashAttention-4, torch varlen_attn) have no attention "
+            "dropout."
         )
         _warned_no_attention_dropout = True
+
+
+def set_attention_backend(name):
+    """Request an attention backend (one of ATTENTION_BACKENDS); it is resolved at first use."""
+    global _requested_backend, _resolved_backend
+    if name not in ATTENTION_BACKENDS:
+        raise ValueError(f"attention_backend must be one of {ATTENTION_BACKENDS}, got {name!r}")
+    _requested_backend, _resolved_backend = name, None
+
+
+def _fa4_installed():
+    try:
+        import flash_attn.cute  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def attention_backend(device):
+    """The backend for this process, resolved once from the requested one and the device."""
+    global _resolved_backend
+    if _resolved_backend is None:
+        backend = _requested_backend
+        if backend == "auto":
+            is_cuda = device.type == "cuda"
+            hopper_or_newer = is_cuda and torch.cuda.get_device_capability(device)[0] >= 9
+            backend = "fa4" if hopper_or_newer and _fa4_installed() else "torch"
+        logger.info(f"Attention backend: {backend} (attention_backend={_requested_backend})")
+        _resolved_backend = backend
+    return _resolved_backend
+
+
+def varlen_attention(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, softcap=0.0):
+    """Attention over packed sequences, layout (total tokens, heads, head dim)."""
+    if attention_backend(q.device) == "fa4":
+        from flash_attn.cute import flash_attn_varlen_func
+
+        return flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
+            softcap=softcap,
+        )[0]
+    if softcap > 0.0:
+        raise ValueError("softcap needs attention_backend fa4: torch's varlen_attn has no softcap")
+    if q.device.type != "cuda":
+        raise NotImplementedError(
+            f"Variable-length attention needs a CUDA GPU (device {q.device}): "
+            "torch's varlen_attn runs only with cuDNN or flash kernels."
+        )
+    from torch.nn.attention.varlen import varlen_attn
+
+    return varlen_attn(q, k, v, cu_seqlens_q, cu_seqlens_k, int(max_seqlen_q), int(max_seqlen_k))
+
+
+def dense_attention(q, k, v, softcap=0.0):
+    """Attention over equal-length sequences, layout (batch, seq, heads, head dim)."""
+    if attention_backend(q.device) == "fa4":
+        from flash_attn.cute import flash_attn_func
+
+        return flash_attn_func(q, k, v, softcap=softcap)[0]
+    if softcap > 0.0:
+        raise ValueError("softcap needs attention_backend fa4")
+    out = torch.nn.functional.scaled_dot_product_attention(
+        q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+    )
+    return out.transpose(1, 2)
 
 
 def _apply_xsa(attn_out: torch.Tensor, self_values: torch.Tensor) -> torch.Tensor:
@@ -144,15 +229,8 @@ class MultiSelfAttentionHeadVarlen(torch.nn.Module):
         cum_x_lens = torch.cumsum(x_lens, 0, dtype=torch.int32)
         max_q, max_kv = max_lens if max_lens is not None else (x_lens.max(), x_lens.max())
         # ordering of tensors (seq, heads, embed) (which differs from torch's flash attention implt)
-        outs, _ = flash_attn_varlen_func(
-            qs,
-            ks,
-            vs,
-            cu_seqlens_q=cum_x_lens,
-            cu_seqlens_k=cum_x_lens,
-            max_seqlen_q=max_q,
-            max_seqlen_k=max_kv,
-            softcap=self.softcap,
+        outs = varlen_attention(
+            qs, ks, vs, cum_x_lens, cum_x_lens, max_q, max_kv, softcap=self.softcap
         )
 
         if self.use_xsa:
@@ -471,15 +549,8 @@ class MultiCrossAttentionHeadVarlen(torch.nn.Module):
             cum_x_q_lens = torch.cumsum(x_q_lens, 0, dtype=torch.int32)
             cum_x_kv_lens = torch.cumsum(x_kv_lens, 0, dtype=torch.int32)
             max_q, max_kv = max_lens if max_lens is not None else (x_q_lens.max(), x_kv_lens.max())
-            outs, _ = flash_attn_varlen_func(
-                qs,
-                ks,
-                vs,
-                cu_seqlens_q=cum_x_q_lens,
-                cu_seqlens_k=cum_x_kv_lens,
-                max_seqlen_q=max_q,
-                max_seqlen_k=max_kv,
-                softcap=self.softcap,
+            outs = varlen_attention(
+                qs, ks, vs, cum_x_q_lens, cum_x_kv_lens, max_q, max_kv, softcap=self.softcap
             )
         else:
             assert False
@@ -586,16 +657,16 @@ class MultiCrossAttentionHeadVarlenSlicedQ(torch.nn.Module):
         outs = []
         for _i, qs_i in enumerate(qs):
             outs += [
-                flash_attn_varlen_func(
+                varlen_attention(
                     qs_i,
                     ks,
                     vs,
-                    cu_seqlens_q=cum_x_q_lens,
-                    cu_seqlens_k=cum_x_kv_lens,
-                    max_seqlen_q=x_q_lens.max(),
-                    max_seqlen_k=x_kv_lens.max(),
+                    cum_x_q_lens,
+                    cum_x_kv_lens,
+                    x_q_lens.max(),
+                    x_kv_lens.max(),
                     softcap=self.softcap,
-                )[0]
+                )
             ]
 
         outs = self.proj_out(torch.stack(outs).transpose(1, 0).flatten(-2, -1))
@@ -724,7 +795,7 @@ class MultiSelfAttentionHead(torch.nn.Module):
             qs, ks = rotary_pos_emb_2d(qs, ks, coords, base=self.rope_2d_base, unsqueeze_dim=2)
 
         # ordering of tensors (seq, heads, embed) (which differs from torch's flash attention implt)
-        outs, _ = flash_attn_func(qs, ks, vs, softcap=self.softcap)
+        outs = dense_attention(qs, ks, vs, softcap=self.softcap)
 
         if self.use_xsa:
             outs = _apply_xsa(outs, vs)
