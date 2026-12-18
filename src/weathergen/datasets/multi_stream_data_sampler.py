@@ -33,7 +33,7 @@ from weathergen.datasets.utils import (
     get_tokens_lens,
 )
 from weathergen.readers_extra.registry import get_extra_reader
-from weathergen.train.utils import TRAIN, VAL, Stage, get_batch_size_from_config
+from weathergen.train.utils import TEST, TRAIN, VAL, Stage, get_batch_size_from_config
 from weathergen.utils.distributed import is_root
 from weathergen.utils.utils import is_stream_diagnostic, is_stream_forcing
 
@@ -243,7 +243,15 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
         return np.arange(self.max_input_steps, perms_len)
 
     def _init_stream_datasets(self, cf) -> dict[StreamName, _Stream]:
-        """Load dataset readers for all streams from config."""
+        """
+        Load dataset readers for all streams from config.
+
+        The selected channels are written to the stream configs as <stage>_source_channels and
+        <stage>_target_channels. The model, masking, losses and output only read the train and
+        val channels, so in the test stage missing val channels are filled in from the test
+        channels. They are missing when inference reloads the streams from a streams_directory
+        instead of using those saved with the trained model.
+        """
         streams_datasets: dict[StreamName, _Stream] = {}
         for stream_name, stream_info in cf.streams.items():
             stream_info["data_paths"] = cf.get("data_paths", [])
@@ -296,6 +304,10 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
 
             stream_info[str(self._stage) + "_source_channels"] = ds.source_channels
             stream_info[str(self._stage) + "_target_channels"] = ds.target_channels
+            if self._stage == TEST:
+                for kind in ("source", "target"):
+                    if stream_info.get(f"val_{kind}_channels") is None:
+                        stream_info[f"val_{kind}_channels"] = stream_info[f"test_{kind}_channels"]
             stream_info["target_channel_weights"] = (
                 ds.target_channel_weights
                 if ds.target_channel_weights is not None
@@ -891,6 +903,9 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
 
         Return :
             batch of data
+
+        Raises :
+            ValueError if one full pass over the dataset yields no valid batch
         """
         iter_start, iter_end = self.worker_workset()
         logger.info(f"iter_start={iter_start}, iter_end={iter_end}, len={self.len}")
@@ -907,9 +922,9 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
             # (amortized through data parallel training)
             num_forecast_steps = perms_num_forecast_steps[i]
 
-            # use while loop due to the scattered nature of the data in time and to
+            # try up to all samples due to the scattered nature of the data in time and to
             # ensure batches are not empty
-            while True:
+            for _ in range(perms.shape[0]):
                 idx: TIndex = perms[idx_raw % perms.shape[0]]
                 idx_raw += 1
 
@@ -928,6 +943,12 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
                     logger.warning(f"Skipping empty batch with idx={idx}.")
                 else:
                     break
+            else:
+                raise ValueError(
+                    f"No valid batch in the {self._stage} stage: all {perms.shape[0]} samples "
+                    "are empty or NaN. Check the dates and the source and target channels of the "
+                    "streams."
+                )
 
             yield batch
 
