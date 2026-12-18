@@ -13,6 +13,7 @@ import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
+import numpy as np
 import omegaconf as oc
 
 # Third-party
@@ -38,6 +39,37 @@ class ReaderOutput:
 
     target: dict[str, xr.Dataset]
     prediction: dict[str, xr.Dataset]
+
+    def subset(self, samples: list[int], fsteps: list[int] | None = None) -> "ReaderOutput":
+        """
+        The data of some of the samples, over some of the forecast steps.
+
+        Parameters
+        ----------
+        samples : list[int]
+            The samples to keep (``sample`` coordinate, a dimension or along the points).
+        fsteps : list[int] | None
+            The forecast steps (sub-step labels) to keep; all of them if None.
+
+        Returns
+        -------
+        ReaderOutput
+            Views of the arrays when the samples kept are contiguous, copies otherwise.
+        """
+        subset = {}
+        for name, by_fstep in (("target", self.target), ("prediction", self.prediction)):
+            subset[name] = {}
+            for fstep, da in by_fstep.items():
+                if fsteps is not None and fstep not in fsteps:
+                    continue
+                dim = da.sample.dims[0]  # "sample" of gridded data, the points of scatter data
+                positions = np.flatnonzero(np.isin(da.sample.values, samples))
+                contiguous = len(positions) > 0 and (
+                    positions[-1] - positions[0] + 1 == len(positions)
+                )
+                selection = slice(positions[0], positions[-1] + 1) if contiguous else positions
+                subset[name][fstep] = da.isel({dim: selection})
+        return ReaderOutput(**subset)
 
 
 @dataclass
@@ -153,8 +185,20 @@ class Reader(ABC):
         return self.eval_cfg.streams.get(stream, {})
 
     @abstractmethod
-    def get_samples(self) -> set[int]:
-        """Placeholder implementation of sample getter. Override in subclass."""
+    def get_samples(self, up_to: int | None = None) -> set[int]:
+        """The samples of the run.  Override in subclass.
+
+        Parameters
+        ----------
+        up_to : int or None
+            The caller needs the samples up to this index only; a reader whose sample index
+            is expensive to build may stop there and leave out the samples beyond it.
+
+        Returns
+        -------
+        set[int]
+            The sample indices.
+        """
         pass
 
     @abstractmethod
@@ -205,6 +249,7 @@ class Reader(ABC):
         stream: str,
         available_data: dict | None = None,
         mode: str = "evaluation",
+        window: dict | None = None,
     ) -> DataAvailability:
         """
         Check if requested channels, forecast steps and samples are
@@ -223,6 +268,11 @@ class Reader(ABC):
             Available data loaded from metric file.
         mode : str
             Mode string. Can be 'evaluation' or 'plotting'.
+        window : dict or None
+            ``{"sample": [...], "forecast_step": [...]}`` of one chunk of the stream
+            (``distributed.chunking``): replaces the ``sample`` / ``forecast_step`` of the
+            config's *mode* block, whose other entries still apply; a window with one of
+            the two keys replaces that one only.
 
         Returns
         -------
@@ -235,7 +285,7 @@ class Reader(ABC):
         """
 
         # Fill requested info for channels, fsteps, samples, ensemble
-        requested_data = self._get_channels_fsteps_samples(stream, mode)
+        requested_data = self._get_channels_fsteps_samples(stream, mode, window)
 
         if not requested_data.score_availability:
             return requested_data
@@ -278,7 +328,10 @@ class Reader(ABC):
         # Extract actual reader data (from source)
         reader_data = {
             "fstep": set(int(f) for f in self.get_forecast_steps()),
-            "sample": set(int(s) for s in self.get_samples()),
+            "sample": set(
+                int(s)
+                for s in self.get_samples(max(requested["sample"]) if requested["sample"] else None)
+            ),
             "channel": set(self.get_channels(stream)),
             "ensemble": set(self.get_ensemble(stream)),
         }
@@ -353,7 +406,9 @@ class Reader(ABC):
             ensemble=sorted(list(requested["ensemble"])),
         )
 
-    def _get_channels_fsteps_samples(self, stream: str, mode: str) -> DataAvailability:
+    def _get_channels_fsteps_samples(
+        self, stream: str, mode: str, window: dict | None = None
+    ) -> DataAvailability:
         """
         Get channels, fsteps and samples for a given run and stream from the config.
         Replace 'all' with None.
@@ -364,6 +419,9 @@ class Reader(ABC):
             The stream considered.
         mode: str
             if plotting or evaluation mode
+        window: dict or None
+            A chunk's ``sample`` / ``forecast_step`` lists, in place of the config's; the
+            keys it has.
 
         Returns
         -------
@@ -415,6 +473,9 @@ class Reader(ABC):
 
         samples = stream_cfg[mode].get("sample", None)
         fsteps = stream_cfg[mode].get("forecast_step", None)
+        if window is not None:
+            samples = list(window["sample"]) if "sample" in window else samples
+            fsteps = list(window["forecast_step"]) if "forecast_step" in window else fsteps
         channels = stream_cfg.get("channels", None)
         ensemble = stream_cfg[mode].get("ensemble", None)
 

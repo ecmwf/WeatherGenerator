@@ -53,8 +53,8 @@ def calc_bounds(data_tars, data_preds, var, bound):
     for da_tars, da_preds in zip(data_tars.values(), data_preds.values(), strict=False):
         list_bound.extend(
             (
-                calc_val(da_tars.where(da_tars.channel == var, drop=True), bound),
-                calc_val(da_preds.where(da_preds.channel == var, drop=True), bound),
+                calc_val(da_tars.sel(channel=[var]), bound),
+                calc_val(da_preds.sel(channel=[var]), bound),
             )
         )
     return list_bound
