@@ -19,7 +19,7 @@ from torch.distributed.fsdp import (
 )
 from torch.distributed.tensor import distribute_tensor
 
-from weathergen.common.config import Config, get_path_model, merge_configs
+from weathergen.common.config import Config, checkpoint_name, get_path_model, merge_configs
 from weathergen.model.attention import (
     MultiCrossAttentionHeadVarlen,
     MultiCrossAttentionHeadVarlenSlicedQ,
@@ -308,10 +308,8 @@ def load_model(cf, model, device, run_id: str, with_ddp: bool, with_fsdp: bool, 
     """
 
     path_run = get_path_model(cf, run_id=run_id)
-    mini_epoch_id = (
-        f"chkpt{mini_epoch:05d}" if mini_epoch != -1 and mini_epoch is not None else "latest"
-    )
-    filename = f"{run_id}_{mini_epoch_id}.chkpt"
+    checkpoint = checkpoint_name(mini_epoch)
+    filename = f"{run_id}_{checkpoint}.chkpt"
 
     params = torch.load(
         path_run / filename, map_location=torch.device("cpu"), mmap=True, weights_only=True
@@ -415,10 +413,8 @@ def load_part_from_checkpoint(
         logger.info(f"Loading {part} weights from id={run_id} at mini_epoch {mini_epoch}.")
 
     path_run = get_path_model(run_id=run_id)
-    mini_epoch_id = (
-        f"chkpt{mini_epoch:05d}" if mini_epoch != -1 and mini_epoch is not None else "latest"
-    )
-    filename = f"{run_id}_{mini_epoch_id}.chkpt"
+    checkpoint = checkpoint_name(mini_epoch)
+    filename = f"{run_id}_{checkpoint}.chkpt"
 
     params = torch.load(
         path_run / filename, map_location=torch.device("cpu"), mmap=True, weights_only=True
