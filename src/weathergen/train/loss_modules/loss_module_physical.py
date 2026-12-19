@@ -169,7 +169,7 @@ class LossPhysical(LossModuleBase):
             return [1.0 for _ in range(len_forecast_steps)]
         weights_timestep_fct = getattr(loss_fns, list(timestep_weight_config.keys())[0])
         decay_factor = list(timestep_weight_config.values())[0]["decay_factor"]
-        return weights_timestep_fct(len_forecast_steps, decay_factor)
+        return list(weights_timestep_fct(len_forecast_steps, decay_factor))
 
     def _get_location_weights(self, stream_info, target_coords, substep_masks):
         location_weight_type = stream_info.get("location_weight", None)
