@@ -43,7 +43,8 @@ class TargetCoords:
     """
 
     def __init__(self, healpix_level: int):
-        ref = torch.tensor([1.0, 0.0, 0.0])
+        # reference point: the rotation of each cell point maps the cell point to it
+        self.ref = torch.tensor([1.0, 0.0, 0.0])
 
         # healpix cell vertices and center with respective rotation matrices
         verts00, verts00_rots = healpix_verts_rots(healpix_level, 0.0, 0.0)
@@ -78,7 +79,7 @@ class TargetCoords:
             # shape: <healpix, 3, 3> @ <healpix, 4, 3> -> <healpix, 4, 3>
             # Needs to transpose first to <healpix, 3, 4> then transpose back.
             t1 = torch.bmm(rot, verts.transpose(-1, -2)).transpose(-2, -1)
-            t2 = ref - t1
+            t2 = self.ref - t1
             verts_local.append(t2)
 
         # positions of the other 4 cell points relative to each of the 5 cell points
@@ -215,8 +216,6 @@ class TargetCoords:
         Each set enabled in local_coords_cfg adds its features.
         """
 
-        ref = torch.tensor([1.0, 0.0, 0.0])
-
         # reference points selected in the stream config
         ref_points = local_coords_cfg.get("relative_to_reference_point", "all")
         if ref_points == "all":
@@ -232,7 +231,7 @@ class TargetCoords:
             if point in ref_points:
                 # positions of the target points relative to this cell point
                 local_coords.append(
-                    ref - _rotate_points_per_cell(rots, target_coords, points_per_cell)
+                    self.ref - _rotate_points_per_cell(rots, target_coords, points_per_cell)
                 )
 
             if local_coords_cfg.get("cell_shape", True) is True:
@@ -260,7 +259,7 @@ class TargetCoords:
                 target_coords.unsqueeze(0).unsqueeze(-1).expand(n_nbors, -1, -1, -1),
             ).squeeze(-1)
             # one <points, 3> tensor per neighbor
-            nbor_local_coords = list(ref - rotated_nbors)
+            nbor_local_coords = list(self.ref - rotated_nbors)
 
         # normalization, neighbors with twice the spread
         if local_coords_cfg.get("normalization", True):
