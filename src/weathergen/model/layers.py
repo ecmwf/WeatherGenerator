@@ -27,6 +27,7 @@
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from weathergen.model.norms import AdaLayerNorm, AdaLNZero, RMSNorm, SwiGLU
 
@@ -102,6 +103,11 @@ class MLP(torch.nn.Module):
             # Align with the standard LLaMA-style SwiGLU hidden-width rule.
             dim_hidden = max(1, int(2 * dim_hidden / 3))
 
+        # set from config mlp_pad_hidden at the end of Model.create():
+        # zero pad swiglu hidden width to a multiple of 64 in forward
+        self.pad_hidden = False
+        self.hidden_pad = (-dim_hidden) % 64
+
         self.layers = torch.nn.ModuleList()
 
         norm = torch.nn.LayerNorm if norm_type == "LayerNorm" else RMSNorm
@@ -168,8 +174,14 @@ class MLP(torch.nn.Module):
         x_in = x
         x, gate = self._apply_conditioning(x, emb=emb, ada_ln_aux=ada_ln_aux)
 
-        for layer in self.layers:
-            x = layer(x, ada_ln_aux) if isinstance(layer, AdaLayerNorm) else layer(x)
+        if self.pad_hidden and self.hidden_pad > 0 and self.mlp_type == "swiglu":
+            # last 4 layers are fc1, swiglu, dropout, fc2: run them padded
+            for layer in self.layers[:-4]:
+                x = layer(x, ada_ln_aux) if isinstance(layer, AdaLayerNorm) else layer(x)
+            x = self._forward_swiglu_padded(x)
+        else:
+            for layer in self.layers:
+                x = layer(x, ada_ln_aux) if isinstance(layer, AdaLayerNorm) else layer(x)
 
         if self.with_residual:
             # gate is 1 (no-op) unless this is a DIT block, so this is unconditional.
@@ -181,6 +193,19 @@ class MLP(torch.nn.Module):
                 x = x + x_in.repeat([*[1 for _ in x.shape[:-1]], x.shape[-1] // x_in.shape[-1]])
 
         return x
+
+    def _forward_swiglu_padded(self, x):
+        """Last swiglu stage (fc1, swiglu, dropout, fc2) with hidden width padded with zeros to a
+        multiple of 64. Odd widths (e.g. 5461) run slow GPU kernels, multiples of 64 fast ones.
+        Padded units are 0 * silu(0) = 0 and fc2 gets zero columns for them, thus the output is
+        the same. Padding is done in forward only, weights are unchanged thus same checkpoints"""
+        fc1, act, drop, fc2 = self.layers[-4:]
+        h, p = fc2.in_features, self.hidden_pad
+        # pad each half of fc1 (silu input and gate) thus chunk in swiglu still splits them right
+        w1 = F.pad(fc1.weight.unflatten(0, (2, h)), (0, 0, 0, p)).flatten(0, 1)
+        b1 = None if fc1.bias is None else F.pad(fc1.bias.unflatten(0, (2, h)), (0, p)).flatten()
+        x = drop(act(F.linear(x, w1, b1)))
+        return F.linear(x, F.pad(fc2.weight, (0, p)), fc2.bias)
 
 
 # NOTE: Inspired by GenCast/DiT.
