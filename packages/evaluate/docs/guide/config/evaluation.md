@@ -19,7 +19,7 @@ evaluation:
 | Key | Type | Optional | Default | Description |
 |-----|------|----------|---------|-------------|
 | `metrics` | list | no | - | Metrics to compute. Each item is either a metric name string or a single-key dict `{name: {param: value}}`. See [Metrics Reference](metrics.md). |
-| `regions` | list[str] | yes | `["global"]` | Regions over which scores are computed. Overrides any region set on individual streams. See [Regions Reference](regions.md). |
+| `regions` | list[str] | yes | `["global"]` | Regions over which scores are computed, for the streams that do not set their own `regions`. See [Regions Reference](regions.md). |
 | `summary_dir` | str | yes | `<repo_root>/plots/` | Output directory for summary plots. |
 | `score_plots` | list[str] | yes | `[]` | Score visualizations to produce. See values below. |
 | `baseline` | str | yes | - | `run_id` used as reference for ratio and improvement calculations. |
@@ -38,11 +38,43 @@ evaluation:
 | `heatmap` | Heat-map plots over lead time and channel. |
 | `scorecard` | Score-card summaries. |
 | `bar` | Bar plots of scores. |
-| `score_map` | 2D spatial maps per forecast step (zarr only). |
+| `score_map` | 2D spatial maps per forecast step (gridded zarr streams only). |
 | `score_animation` | Animations from score maps. |
-| `init_hour` | Score vs initialization hour (zarr only). |
+| `init_hour` | Score vs initialization hour (gridded zarr streams only). |
 
-`psd` and `qq_analysis` require `metric_plots` to render their dedicated outputs.
+`psd`, `qq_analysis` and `rank_histogram` have a figure of their own, drawn with `metric_plots`:
+one per stream, region, channel and forecast step, with all the runs on it. They are left out of
+every other score plot.
+
+## Output folders
+
+The summary plots go to a folder named after the runs of the config, joined by `_`:
+
+```text
+<summary_dir>/<run_id>_<run_id>.../
+    line_plots/<metric>/<region>/
+    ratio_plots/<metric>/<region>/
+    heat_maps/<metric>/<region>/
+    score_cards/<metric>/<region>/
+    bar_plots/<metric>/<region>/
+    psd/<region>/
+    qq_analysis/<region>/
+    rank_histogram/<region>/
+    score_by_init_hour/
+    timeseries/
+```
+
+The maps, histograms and score maps of a single run are written under the `runplot_base_dir` of
+that run, with the run id in the file names:
+
+```text
+<runplot_base_dir>/plots/<stream>/
+    maps/
+    histograms/
+    score_maps/
+```
+
+## Deprecated flags
 
 Deprecated boolean flags are still read if `score_plots` is absent (with warnings):
 

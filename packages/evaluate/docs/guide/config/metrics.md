@@ -47,9 +47,16 @@ evaluation:
 | `acc` | Anomaly Correlation Coefficient |
 | `rps` | Ranked Probability Score |
 | `rpss` | Ranked Probability Skill Score |
-| `fact` | Forecast Activity |
-| `tact` | Target Activity |
+| `fact` | Forecast Activity (see the note below) |
+| `tact` | Target Activity (see the note below) |
 | `seeps` | Stable Equitable Error in Probability Space, reported as skill `1 - SEEPS_error` (higher is better). |
+
+A stream without a climatology skips `acc`, `rps`, `rpss` and `seeps`, with a warning. See
+[Climatology](runs-and-streams.md#climatology).
+
+!!! note
+    `fact` and `tact` do not load the climatology by themselves. List them together with one of
+    the other metrics of this table, e.g. `acc`.
 
 ## Probabilistic metrics (require ensemble dimension)
 
@@ -62,20 +69,29 @@ evaluation:
 
 ## Special output metrics
 
+The figures of these three metrics need `metric_plots` in
+[`score_plots`](evaluation.md#score_plots-values).
+
 ### psd
+
+The figure shows the spectra of the prediction and the target. The score is the mean squared
+difference of their logarithms. Streams that are not gridded are skipped, with a warning.
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `psd_method` | `"sht"` | `"sht"` for spherical harmonics, `"fft"` for zonal FFT (regular grid required). |
+| `psd_method` | `"sht"` | `"sht"` for spherical harmonics, `"fft"` for a zonal FFT, after regridding to a regular grid. |
 | `psd_regrid_resolution` | `1.0` | Regrid resolution in degrees for FFT path. |
 
 ### qq_analysis
 
-Distributional comparison plot between predictions and targets.
+The figure compares the quantiles of the prediction and the target. The quantiles are computed for
+each sample and averaged over the samples. The score is the mean absolute difference between them.
 
 ### rank_histogram
 
-Ensemble calibration diagnostic (flat is ideal).
+Ensemble calibration diagnostic. The figure shows how often the target falls at each rank among the
+ensemble members; flat is ideal. The score is the RMS deviation of these frequencies from a flat
+histogram, relative to the flat frequency: `0` means calibrated.
 
 ## Metric parameters
 

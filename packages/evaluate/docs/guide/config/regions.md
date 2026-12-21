@@ -32,4 +32,9 @@ default_streams:
     regions: ["europe"]
 ```
 
-Precedence (highest to lowest): per-stream `regions` -> `evaluation.regions` -> `global_plotting_options.regions`.
+Scores and field plots look the regions up in different places. The first one set is used:
+
+| Used for | Order |
+|----------|-------|
+| Scores and all plots made from them | per-stream `regions`, `evaluation.regions`, `["global"]` |
+| Maps, histograms and time series of the data | `global_plotting_options.regions`, per-stream `regions`, `["global"]` |
