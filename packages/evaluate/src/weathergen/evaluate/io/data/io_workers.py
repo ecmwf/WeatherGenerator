@@ -114,6 +114,7 @@ def _read_sample(
     read_coords: bool = False,
     is_gridded: bool = True,
     read_target: bool = True,
+    group: str = "prediction",
 ) -> tuple[list[NDArray], list[NDArray | None], list[NDArray], dict]:
     """
     Read all forecast steps for one sample via direct zarr array access.
@@ -186,11 +187,11 @@ def _read_sample(
             base = f"{sample}/{stream}/{fs}"
             for group_name in ("target", "prediction"):
                 try:
-                    group = ds[f"{base}/{group_name}"]
+                    zarr_group = ds[f"{base}/{group_name}"]
                 except KeyError:
                     continue
 
-                source_interval_attr = group.attrs.get("source_interval")
+                source_interval_attr = zarr_group.attrs.get("source_interval")
                 if source_interval_attr:
                     source_interval = dict(source_interval_attr)
                     break
@@ -202,11 +203,11 @@ def _read_sample(
 
         # Direct array access — bypasses OutputDataset/as_xarray/dask entirely.
         # Channels are selected in the zarr read so unneeded chunks are never decoded.
-        pred_data = _read_channels(ds[f"{base}/prediction/data"], channel_idxs)
-        target_data = (
-            _read_channels(ds[f"{base}/target/data"], channel_idxs) if read_target else None
-        )
-        times_data = np.asarray(ds[f"{base}/prediction/times"])
+        pred_data = _read_channels(ds[f"{base}/{group}/data"], channel_idxs)
+        target_data = pred_data if group == "source" else None
+        if read_target and group != "source":
+            target_data = _read_channels(ds[f"{base}/target/data"], channel_idxs)
+        times_data = np.asarray(ds[f"{base}/{group}/times"])
 
         # Handle sub-steps (gridded data with multiple valid_times per fstep).
         # For scatter/observation data each observation has its own timestamp,
@@ -242,7 +243,7 @@ def _read_sample(
         for fs in fsteps:
             try:
                 base_c = f"{sample}/{stream}/{fs}"
-                per_fstep_coords.append(np.asarray(ds[f"{base_c}/prediction/coords"]))
+                per_fstep_coords.append(np.asarray(ds[f"{base_c}/{group}/coords"]))
             except (KeyError, AttributeError):
                 per_fstep_coords.append(None)
     else:
@@ -259,52 +260,12 @@ def _read_sample(
     return preds_all, targets_all, times_all, meta
 
 
-def _read_source(
-    zarr_path: str, stream: str, sample: int, channels: list[str], is_zip: bool
-) -> tuple[NDArray, list[str], NDArray, NDArray] | None:
-    """
-    Read the source (the model input) of one sample, stored once at forecast step 0.
-
-    Parameters
-    ----------
-    zarr_path : str
-        Path to the zarr store (.zarr directory or .zip file).
-    stream : str
-        Stream name.
-    sample : int
-        Local sample index in the store.
-    channels : list[str]
-        Channels wanted; the ones the source does not have are left out.
-    is_zip : bool
-        Whether the store is a zip file.
-
-    Returns
-    -------
-    tuple or None
-        ``(data, channels, times, coords)`` with *data* of shape ``(ipoints, channels)``, as
-        stored (normalised); ``None`` when the sample has no source or an empty one.
-    """
-    store = (
-        zarr.storage.ZipStore(zarr_path, mode="r") if is_zip else zarr.storage.LocalStore(zarr_path)
-    )
-    ds = zarr.open_group(store=store, mode="r")
-    path = f"{sample}/{stream}/0/source"
-    source = None
-    if path in ds and ds[f"{path}/data"].shape[0] > 0:
-        group = ds[path]
-        stored = list(group.attrs["channels"])
-        found = [ch for ch in stored if ch in channels]
-        data = _read_channels(group["data"], [stored.index(ch) for ch in found])
-        source = (data, found, np.asarray(group["times"]), np.asarray(group["coords"]))
-    store.close()
-    return source
-
-
 def _read_coords_and_meta(
     zarr_path: str,
     stream: str,
     fstep: int,
     is_zip: bool,
+    group: str = "prediction",
 ) -> tuple[NDArray, list[str], NDArray]:
     """
     Read coordinates and channel names from the zarr store (once).
@@ -323,11 +284,11 @@ def _read_coords_and_meta(
         ds = zarr.open_group(store=store, mode="r")
 
     base = f"0/{stream}/{fstep}"
-    coords = np.asarray(ds[f"{base}/prediction/coords"])
-    times_ref = np.asarray(ds[f"{base}/prediction/times"])
+    coords = np.asarray(ds[f"{base}/{group}/coords"])
+    times_ref = np.asarray(ds[f"{base}/{group}/times"])
 
     # Read channel names from group attributes
-    pred_group = ds[f"{base}/prediction"]
+    pred_group = ds[f"{base}/{group}"]
     channels = list(pred_group.attrs.get("channels", []))
 
     with contextlib.suppress(Exception):

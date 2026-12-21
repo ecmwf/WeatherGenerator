@@ -1090,7 +1090,7 @@ class Plotter:
             *valid_time* is ``None``.
         tag : str
             Plot tag. When ``"targets"``, ``" (target)"`` is appended
-            to the title; when ``"source"``, ``" (source, normalised)"``.
+            to the title.
 
         Returns
         -------

@@ -50,7 +50,6 @@ _DATA_PLOTS_EXAMPLE = """\
         predictions: [image, video]
         target: [image]
         bias: [image, video]
-        source: [image]
     - histograms_per_sample        # or histograms_per_sample: [image, video]
     - timeseries"""
 

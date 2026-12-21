@@ -87,6 +87,7 @@ class IOState:
     )
     sample_labels: list[int] | None = None  # global sample indices for coordinate labeling
     target_source: AnemoiTargetSource | None = None  # if set, targets come from here, not zarr
+    group: str = "prediction"  # the zarr group read: "source" for the model input (step 0)
 
     def get_sample_labels(self) -> list[int]:
         """Return global sample labels (falls back to local samples if not set)."""
@@ -250,15 +251,6 @@ def dispatch_parallel(
     return results
 
 
-def build_regridder(stream_cfg: dict, is_gridded: bool) -> Regridder | None:
-    """The ``Regridder`` of the stream's ``regrid`` options; ``None`` when they are not set or
-    the stream is not gridded."""
-    regrid_opts = stream_cfg.get("regrid") if is_gridded else {}
-    if isinstance(regrid_opts, bool) and regrid_opts:
-        regrid_opts = {"target_grid": [1.5, 1.5]}
-    return Regridder(regrid_opts) if regrid_opts else None
-
-
 def build_io_state(
     run_id: str,
     fname_zarr: Path,
@@ -276,6 +268,7 @@ def build_io_state(
     sample_labels: list[int] | None = None,
     target_source: AnemoiTargetSource | None = None,
     coords_meta: tuple | None = None,
+    group: str = "prediction",
 ) -> IOState:
     """Resolve all I/O parameters that are shared between the two impl paths.
 
@@ -287,7 +280,7 @@ def build_io_state(
 
     # ---- Read coordinates and channel names from zarr (once) ----
     if coords_meta is None:
-        coords_meta = _read_coords_and_meta(zarr_path, stream, fsteps[0], is_zip)
+        coords_meta = _read_coords_and_meta(zarr_path, stream, fsteps[0], is_zip, group)
     coords, zarr_channels, _ = coords_meta
     read_channels: list[str] = zarr_channels if zarr_channels else all_channels
     channel_idxs: list[int] | None = None if zarr_channels else list(range(len(all_channels)))
@@ -301,6 +294,12 @@ def build_io_state(
 
     lat = coords[:, 0]
     lon = coords[:, 1]
+
+    regrid_opts = stream_cfg.get("regrid") if is_gridded else {}
+    if isinstance(regrid_opts, bool) and regrid_opts:
+        regrid_opts = {"target_grid": [1.5, 1.5]}
+
+    regridder = Regridder(regrid_opts) if regrid_opts else None
 
     return IOState(
         run_id=run_id,
@@ -322,9 +321,10 @@ def build_io_state(
         n_workers=n_io_workers,
         rank=rank,
         offset=offset,
-        regridder=build_regridder(stream_cfg, is_gridded),
+        regridder=regridder,
         sample_labels=sample_labels,
         target_source=target_source,
+        group=group,
     )
 
 
@@ -341,6 +341,7 @@ def _parallel_read(
     backend: str,
     label: str,
     read_target: bool = True,
+    group: str = "prediction",
 ) -> tuple[list, bool]:
     """Dispatch _read_sample over samples, with parallel→sequential fallback.
 
@@ -359,6 +360,7 @@ def _parallel_read(
         read_coords=need_coords,
         is_gridded=is_gridded,
         read_target=read_target,
+        group=group,
     )
 
     calls = [delayed(_read_sample)(sample=s, **kwargs) for s in samples]
@@ -507,7 +509,7 @@ def _assemble_substep(
         da_tar, da_pred, state.stream, state.channels, state.stream_cfg
     )
 
-    if state.is_gridded:
+    if state.is_gridded and state.group != "source":  # normalised: no unit to scale
         da_tar = add_lead_time_coord(da_tar)
         da_pred = add_lead_time_coord(da_pred)
         da_pred = scale_z_channels(da_pred, state.stream)
@@ -594,6 +596,7 @@ def get_data_dirstore(state: IOState) -> ReaderOutput:
             backend=state.backend,
             label=f"RUN {state.run_id} [rank {state.rank}] - {state.stream} fstep {fs}",
             read_target=state.target_source is None,
+            group=state.group,
         )
         if state.target_source is not None:
             _fill_external_targets(state, results)
@@ -673,6 +676,7 @@ def read_sample_calls(state: IOState) -> list:
         read_coords=not state.is_gridded,
         is_gridded=state.is_gridded,
         read_target=state.target_source is None,
+        group=state.group,
     )
     return [
         delayed(_read_sample)(sample=s, fsteps=[fs], **kwargs)

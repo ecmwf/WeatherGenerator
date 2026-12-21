@@ -55,12 +55,7 @@ def build_animations(
     hist_videos = spec.histogram_videos()
 
     # Frame directories with a video option on, as written by Plotter and plot_score_maps.
-    map_dirs = {
-        "predictions": "preds*",
-        "target": "targets",
-        "bias": "bias*",
-        "source": "source",
-    }
+    map_dirs = {"predictions": "preds*", "target": "targets", "bias": "bias*", "source": "source"}
     frame_dirs = [d for kind in spec.map_videos() for d in (plot_dir / "maps").glob(map_dirs[kind])]
     if hist_videos:
         frame_dirs.append(plot_dir / "histograms")
@@ -104,7 +99,7 @@ def videos_of(frames: list[Path], global_plotting_opts: dict) -> dict[Path, list
     videos: dict[Path, list[Path]] = {}
     for frame in frames:
         stem = re.sub(r"_\d{4}-\d{2}-\d{2}T\d{4}(?=_)", "", frame.stem)
-        stem = re.sub(r"_\d{3}$", "", stem).split("_", 1)[1]
+        stem = re.sub(r"_(\d{3}|-\d{2})$", "", stem).split("_", 1)[1]
         video = frame.parent / f"animation_{stem}.{animation_format}"
         videos.setdefault(video, []).append(frame)
     return videos

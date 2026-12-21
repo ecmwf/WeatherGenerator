@@ -27,7 +27,7 @@ from joblib import delayed
 
 from weathergen.evaluate.io.data.io_orchestration import dispatch_parallel, get_num_workers
 from weathergen.evaluate.io.io_reader import DataAvailability, Reader, ReaderOutput
-from weathergen.evaluate.plotting.colour_ranges import plot_colour_ranges, source_ranges
+from weathergen.evaluate.plotting.colour_ranges import data_colour_ranges, plot_colour_ranges
 from weathergen.evaluate.plotting.histograms import histogram_counts
 from weathergen.evaluate.plotting.plot_utils import (
     apply_font_settings,
@@ -65,6 +65,7 @@ def _plot_single_sample(
     maps_config: dict,
     bias_config: dict,
     std_config: dict,
+    target_tag: str = "targets",
 ) -> None:
     """Plot all maps/histograms of *plot_chs* for a single (fstep, sample) pair (loky worker)."""
     matplotlib.use("Agg")
@@ -78,7 +79,7 @@ def _plot_single_sample(
 
     # Prediction, target and bias maps are enabled independently.
     if plot_target:
-        plotter.create_maps_per_sample(tars, plot_chs, data_selection, "targets", maps_cfg)
+        plotter.create_maps_per_sample(tars, plot_chs, data_selection, target_tag, maps_cfg)
 
     # Plot bias once if it doesn't carry an ensemble dimension,
     # otherwise it will be sliced per member inside the loop below.
@@ -118,69 +119,6 @@ def _plot_single_sample(
     plotter.clean_data_selection()
 
 
-def _plot_single_source(
-    plotter_cfg: dict, output_basedir: str, stream: str, source: xr.DataArray, map_config: dict
-) -> None:
-    """Draw the source maps of one array of ``get_source``, one channel (loky worker)."""
-    matplotlib.use("Agg")
-    Plotter(plotter_cfg, Path(output_basedir)).create_maps_per_sample(
-        source,
-        source.channel.values.tolist(),
-        {"sample": int(source.sample), "stream": stream, "forecast_step": 0},
-        "source",
-        oc.OmegaConf.create(map_config),
-    )
-
-
-def plot_source_maps(reader: Reader, stream: str, global_plotting_opts: dict) -> None:
-    """Draw the maps of the source (the model input) of the plotting samples of one (run,
-    stream), when ``data_plots`` asks for them; the source is not read otherwise.
-
-    It is stored once per sample, not per forecast step, so the maps are drawn once for the
-    whole (run, stream), chunked or not.
-
-    Parameters
-    ----------
-    reader : Reader
-        Reader of the run.
-    stream : str
-        Stream name.
-    global_plotting_opts : dict
-        Global plotting options (applies to all run_ids).
-    """
-    stream_cfg = reader.get_stream(stream)
-    if "source" not in parse_data_plots(stream_cfg.get("plotting", {})).maps:
-        return
-    available = reader.check_availability(stream, mode="plotting")
-    if not available.samples or not available.channels:
-        return
-    sources = reader.get_source(stream, list(available.samples), list(available.channels))
-    plotter_cfg = build_plotter_cfg(
-        global_plotting_opts,
-        stream_cfg,
-        tokenize_spacetime=reader.get_inference_stream_attr(stream, "tokenize_spacetime", False),
-    )
-    map_config = oc.OmegaConf.to_container(
-        source_ranges(sources, global_plotting_opts.get(stream) or oc.OmegaConf.create({})),
-        resolve=True,
-    )
-    calls = [
-        delayed(_plot_single_source)(
-            plotter_cfg, str(reader.runplot_dir), stream, source.sel(channel=[ch]), map_config
-        )
-        for source in sources
-        for ch in source.channel.values.tolist()
-    ]
-    dispatch_parallel(
-        calls,
-        n_workers=get_num_workers(
-            check_process_headroom=True, max_workers=reader.eval_cfg.get("max_workers", None)
-        ),
-        backend="loky",
-        desc=f"Source maps {reader.run_id} - {stream}",
-    )
-
-
 def plot_data(
     reader: Reader,
     stream: str,
@@ -216,8 +154,7 @@ def plot_data(
     stream_cfg = reader.get_stream(stream)
     plot_settings = stream_cfg.get("plotting", {})
     spec = parse_data_plots(plot_settings)
-    # the source maps are drawn on their own (plot_source_maps)
-    if not (spec.maps.keys() - {"source"} or spec.histograms or spec.timeseries):
+    if not spec:
         return {}
 
     plotter_cfg = build_plotter_cfg(
@@ -357,6 +294,34 @@ def plot_data(
                         "std_config": std_config_dict,
                     }
                 )
+
+    # the source: one per sample, at forecast step 0, drawn as the target of a task without
+    # predictions (by the chunk that has the first plotting step)
+    first_fstep = reader.check_availability(stream, mode="plotting").fsteps[0]
+    if tasks and "source" in spec.maps and first_fstep in available_data.fsteps:
+        source = reader.get_data(
+            stream, available_data.samples, [0], available_data.channels, group="source"
+        ).target
+        for sample in available_data.samples if source else []:
+            das = {fs: select_samples(da, [sample]) for fs, da in source.items()}
+            channels = next(iter(das.values())).channel.values.tolist()
+            ranges = data_colour_ranges(das, das, channels)
+            tasks += [
+                tasks[0]
+                | {
+                    "tars": da.sel(channel=[channel]),
+                    "sample": sample,
+                    "fstep": fstep,
+                    "plot_chs": [channel],
+                    "ensemble": [],
+                    "plot_bias": False,
+                    "plot_target": True,
+                    "maps_config": ranges,
+                    "target_tag": "source",
+                }
+                for fstep, da in das.items()
+                for channel in channels
+            ]
 
     _logger.info(
         f"Parallel plotting: dispatching {len(tasks)} (fstep, sample, channel) tasks "

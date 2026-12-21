@@ -19,7 +19,6 @@ import fnmatch
 
 import numpy as np
 import omegaconf as oc
-import xarray as xr
 
 from weathergen.evaluate.utils.array_utils import calc_bounds
 
@@ -223,41 +222,3 @@ def bias_ranges(
             abs_max = data_ranges[var]["bias_vmax"]
         bias_config.update({var: {"vmax": abs_max, "vmin": -abs_max}})
     return bias_config
-
-
-def source_ranges(
-    sources: list[xr.DataArray], global_plotting_opts_stream: oc.DictConfig
-) -> oc.DictConfig:
-    """Colour ranges of the source maps per channel: min / max over all the *sources*.
-
-    The source is stored normalised, so the options of the stream that are in the units of
-    the target (``vmin``, ``vmax``, ``levels`` with their ``colors``, ``colorbar_scale``)
-    are left out; the others (markers, colormap, ...) are kept.
-
-    Parameters
-    ----------
-    sources : list[xr.DataArray]
-        ``WeatherGenZarrReader.get_source(...)``.
-    global_plotting_opts_stream : oc.DictConfig
-        The stream's entry of the global plotting options.
-
-    Returns
-    -------
-    oc.DictConfig
-        The plotting options of the source maps, with ``vmin`` / ``vmax`` for every channel.
-    """
-    in_target_units = ("vmin", "vmax", "levels", "colors", "colorbar_scale")
-    options = {}
-    for key, value in global_plotting_opts_stream.items():
-        if isinstance(value, oc.DictConfig):
-            options[key] = {k: v for k, v in value.items() if k not in in_target_units}
-        elif key not in in_target_units:
-            options[key] = value
-    for source in sources:
-        for ch in source.channel.values.tolist():
-            values = source.sel(channel=ch).values
-            if np.isfinite(values).any():
-                entry = options.setdefault(ch, {})
-                entry["vmin"] = min(entry.get("vmin", np.inf), float(np.nanmin(values)))
-                entry["vmax"] = max(entry.get("vmax", -np.inf), float(np.nanmax(values)))
-    return oc.OmegaConf.create(options)

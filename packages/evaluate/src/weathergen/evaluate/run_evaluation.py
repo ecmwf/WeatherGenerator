@@ -41,7 +41,6 @@ from weathergen.evaluate.plotting.colour_ranges import (
     data_colour_ranges,
     merge_colour_ranges,
 )
-from weathergen.evaluate.plotting.field_plots import plot_source_maps
 from weathergen.evaluate.plotting.plot_orchestration import plot_evaluation, plot_stream_data
 from weathergen.evaluate.plotting.score_maps import plot_score_maps, score_map_ranges
 from weathergen.evaluate.scores.init_hour import compute_scores_by_init_hour
@@ -415,7 +414,6 @@ def _process_stream(
         if do_score_maps and computed:
             plot_score_maps(reader, stream, computed, global_plotting_options=global_plotting_opts)
         if reads_data:
-            plot_source_maps(reader, stream, global_plotting_opts)
             build_animations(reader, stream, global_plotting_opts, plot_score_options)
 
     for region, by_metric in computed.items():
@@ -638,8 +636,8 @@ def _run_stream_in_chunks(
     plotting chunk tasks with the colour ranges of the whole (run, stream) (their data
     statistics merged), then
     ``finish_stream``: the score maps, one scoring window at a time with the colour ranges
-    of the whole stream, and last the source maps and the videos.  A run whose reader does
-    not load data has nothing to chunk and goes through ``_process_stream`` as it is.
+    of the whole stream, and last the videos.  A run whose reader does not load data has
+    nothing to chunk and goes through ``_process_stream`` as it is.
 
     The colour ranges are those of the plotting samples over the plotting forecast steps,
     as in a serial run: loaded by the scoring chunks with their evaluation data when the
@@ -776,15 +774,7 @@ def _run_stream_in_chunks(
                 for i, window in enumerate(score_windows)
             ]
         )
-    run_tasks(
-        [
-            (
-                finish_stream,
-                task,
-                f"RUN {run_id} - {stream}: source maps and videos of the whole stream",
-            )
-        ]
-    )
+    run_tasks([(finish_stream, task, f"RUN {run_id} - {stream}: videos of the whole stream")])
     return run_id, stream, results, {}, statistics
 
 
@@ -803,8 +793,8 @@ def finish_stream(
     readers: dict | None = None,
 ) -> None:
     """Score maps of *computed* (a window of the stream's forecast steps, drawn with the
-    colour ranges *score_ranges* of the whole stream) and / or the source maps and the videos
-    of one (run, stream), once all its other frames are on disk.
+    colour ranges *score_ranges* of the whole stream) and / or the videos of one (run,
+    stream), once all its frames are on disk.
 
     What a serial ``_process_stream`` call does at its end; here with a reader of its own
     (from *readers*, the readers of this process by run id, when given), so that it can run
@@ -822,7 +812,6 @@ def finish_stream(
             score_ranges=score_ranges,
         )
     if animations:
-        plot_source_maps(reader, stream, global_plotting_opts)
         build_animations(reader, stream, global_plotting_opts, plot_score_options)
 
 

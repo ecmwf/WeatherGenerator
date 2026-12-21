@@ -68,9 +68,7 @@ processed at the same time.
    computes its part, and the parts are then put together.
 4. **Draw the score maps**, if `score_map` is in `score_plots`. They are made from the scores of
    step 1.
-5. **Draw the source maps and make the videos**, if any are requested. There is one source per sample,
-   whatever the forecast steps, so it is not cut into chunks. The videos are made from the images
-   already saved.
+5. **Make the videos**, if any are requested, from the images saved in steps 3 and 4.
 
 When all the streams of all the runs are finished, the figures that compare the runs are drawn: line
 plots, heat maps, score cards, time series, ... With `--push-metrics`, the scores are uploaded to
@@ -90,7 +88,7 @@ chunks: {forecast_step: 10, sample: 50}
 | 2. Colour ranges | none, they are known from step 1 |
 | 3. Maps and histograms | 4: 4 windows of forecast steps x 1 window with the 2 samples |
 | 4. Score maps | 8, as in step 1 |
-| 5. Source maps and videos | not cut |
+| 5. Videos | not cut |
 
 ### If the run stops early
 

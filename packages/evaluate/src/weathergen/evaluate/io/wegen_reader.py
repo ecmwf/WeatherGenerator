@@ -31,14 +31,13 @@ from weathergen.common.io import zarrio_reader
 from weathergen.evaluate.io.data.dataarray_builders import EnsembleSelect
 from weathergen.evaluate.io.data.io_orchestration import (
     build_io_state,
-    build_regridder,
     dispatch_parallel,
     get_data_dirstore,
     get_data_zipstore,
     get_num_workers,
     read_sample_calls,
 )
-from weathergen.evaluate.io.data.io_workers import _read_coords_and_meta, _read_source
+from weathergen.evaluate.io.data.io_workers import _read_coords_and_meta
 from weathergen.evaluate.io.data.target_sources import AnemoiTargetSource
 from weathergen.evaluate.io.io_reader import Reader, ReaderOutput
 from weathergen.evaluate.scores.score_utils import to_list
@@ -692,6 +691,7 @@ class WeatherGenZarrReader(WeatherGenReader):
         fsteps: list[int] | None = None,
         channels: list[str] | None = None,
         ensemble: list[str] | None = None,
+        group: str = "prediction",
     ) -> ReaderOutput:
         """Load prediction and target data via direct zarr array access.
 
@@ -705,12 +705,20 @@ class WeatherGenZarrReader(WeatherGenReader):
             Stream name to retrieve data for.
         samples, fsteps, channels, ensemble
             Optional filters; ``None`` means "all".
+        group : str
+            ``"source"`` with ``fsteps=[0]`` loads the model input instead, as stored
+            (normalised), as both target and prediction.
 
         Returns
         -------
         ReaderOutput
             target/prediction dicts of xarray DataArrays keyed by forecast step.
         """
+        zio = self._meta_zio
+        if group == "source" and f"{zio.samples[0]}/{stream}/0/source" not in zio.data_root:
+            _logger.warning(f"RUN {self.run_id} - {stream}: no source in the output.")
+            return ReaderOutput(target={}, prediction={})
+
         resolved_ensemble = to_list(ensemble or self.get_ensemble(stream))
         ens_select = EnsembleSelect.from_names(resolved_ensemble, self.get_ensemble(stream))
         resolved_fsteps = sorted(int(f) for f in (fsteps or self.get_forecast_steps()))
@@ -747,10 +755,10 @@ class WeatherGenZarrReader(WeatherGenReader):
 
         # coordinates and channel names of the rank files not read yet, in parallel (each
         # read parses the zip's central directory), then kept for the next get_data calls
-        missing = [rf for rf, _, _ in loads if (rf, stream) not in self._cached_coords_meta]
+        missing = [rf for rf, _, _ in loads if (rf, stream, group) not in self._cached_coords_meta]
         coords_calls = [
             delayed(_read_coords_and_meta)(
-                str(rf), stream, resolved_fsteps[0], str(rf).endswith(".zip")
+                str(rf), stream, resolved_fsteps[0], str(rf).endswith(".zip"), group
             )
             for rf in missing
         ]
@@ -761,7 +769,7 @@ class WeatherGenZarrReader(WeatherGenReader):
             desc=f"RUN {self.run_id} - {stream}: coordinates of {len(missing)} rank file(s)",
         )
         for rank_file, coords_meta in zip(missing, coords_metas, strict=True):
-            self._cached_coords_meta[(rank_file, stream)] = coords_meta
+            self._cached_coords_meta[(rank_file, stream, group)] = coords_meta
 
         states = [
             build_io_state(
@@ -779,8 +787,9 @@ class WeatherGenZarrReader(WeatherGenReader):
                 ens_select,
                 rank=rank_file.stem.split("rank")[-1],
                 sample_labels=rank_global_labels,
-                target_source=self._get_target_source(stream),
-                coords_meta=self._cached_coords_meta[(rank_file, stream)],
+                target_source=self._get_target_source(stream) if group != "source" else None,
+                coords_meta=self._cached_coords_meta[(rank_file, stream, group)],
+                group=group,
             )
             for rank_file, rank_local_to_load, rank_global_labels in loads
         ]
@@ -823,98 +832,6 @@ class WeatherGenZarrReader(WeatherGenReader):
             f"({ranks_skipped} skipped)."
         )
         return ReaderOutput(target=merged_targets, prediction=merged_predictions)
-
-    def get_source(
-        self, stream: str, samples: list[int], channels: list[str]
-    ) -> list[xr.DataArray]:
-        """Load the source (the model input) of some samples, as stored: normalised.
-
-        Parameters
-        ----------
-        stream : str
-            Stream name.
-        samples : list[int]
-            Global sample indices.
-        channels : list[str]
-            Channels wanted; the ones the source does not have are left out.
-
-        Returns
-        -------
-        list[xr.DataArray]
-            One array ``(ipoint, channel)`` per sample and sub-step (valid time) of a gridded
-            stream, one per sample otherwise, with ``sample`` and ``forecast_step`` (0) as
-            scalar coordinates.  Regridded like the targets when the source is on their grid.
-            Samples without source are left out.
-        """
-        is_gridded = self.is_gridded_data(stream)
-        wanted, calls = [], []
-        for rank_file, (local_samples, offset) in self._get_rank_sample_map(max(samples)).items():
-            for sample in samples:
-                if offset <= sample < offset + len(local_samples):
-                    wanted.append(sample)
-                    calls.append(
-                        delayed(_read_source)(
-                            str(rank_file),
-                            stream,
-                            local_samples[sample - offset],
-                            channels,
-                            str(rank_file).endswith(".zip"),
-                        )
-                    )
-        read = dispatch_parallel(
-            calls,
-            n_workers=self._num_io_workers,
-            backend="loky",
-            desc=f"RUN {self.run_id} - {stream}: source of {len(calls)} sample(s)",
-        )
-        sources = dict(zip(wanted, read, strict=True))
-        without = [sample for sample, source in sources.items() if source is None]
-        if without:
-            _logger.warning(
-                f"RUN {self.run_id} - {stream}: no source stored for samples {without}."
-            )
-        missing = {
-            ch for s in sources.values() if s is not None for ch in channels if ch not in s[1]
-        }
-        if missing:
-            _logger.warning(
-                f"RUN {self.run_id} - {stream}: channels {sorted(missing)} are not in the source."
-            )
-
-        regridder = build_regridder(self.get_stream(stream), is_gridded)
-        # the points of one valid time of the predictions: the grid the regridding is for
-        n_grid = self._metadata_group(stream, 0, 0)["data"].shape[0]
-        if is_gridded:
-            n_grid //= max(1, len(self.get_forecast_substep_valid_times(stream)))
-        arrays = []
-        for sample, source in sources.items():
-            if source is None:
-                continue
-            data, found, times, coords = source
-            # sub-steps of gridded data as in io_workers._read_sample: one per valid time
-            masks = [times == t for t in np.unique(times)] if is_gridded else [slice(None)]
-            for mask in masks:
-                values, valid_time = data[mask], times[mask]
-                lat, lon = coords[mask, 0], coords[mask, 1]
-                if regridder is not None and len(values) == n_grid:
-                    (values,), _, lat, lon = regridder.regrid_dataarrays([values], [])
-                    valid_time = np.full(len(values), valid_time[0])
-                arrays.append(
-                    xr.DataArray(
-                        values,
-                        dims=("ipoint", "channel"),
-                        coords={
-                            "ipoint": np.arange(len(values)),
-                            "channel": found,
-                            "lat": ("ipoint", lat),
-                            "lon": ("ipoint", lon),
-                            "valid_time": ("ipoint", valid_time.astype("datetime64[ns]")),
-                            "sample": sample,
-                            "forecast_step": 0,
-                        },
-                    )
-                )
-        return arrays
 
     def get_stream(self, stream: str):
         """Return the config dictionary for a particular stream.
