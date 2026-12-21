@@ -55,7 +55,12 @@ def build_animations(
     hist_videos = spec.histogram_videos()
 
     # Frame directories with a video option on, as written by Plotter and plot_score_maps.
-    map_dirs = {"predictions": "preds*", "target": "targets", "bias": "bias*"}
+    map_dirs = {
+        "predictions": "preds*",
+        "target": "targets",
+        "bias": "bias*",
+        "source": "source",
+    }
     frame_dirs = [d for kind in spec.map_videos() for d in (plot_dir / "maps").glob(map_dirs[kind])]
     if hist_videos:
         frame_dirs.append(plot_dir / "histograms")

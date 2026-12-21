@@ -19,7 +19,7 @@ _logger = logging.getLogger(__name__)
 
 # ── Supported values ─────────────────────────────────────────────────────────
 
-MAP_KINDS = ("predictions", "target", "bias")
+MAP_KINDS = ("predictions", "target", "bias", "source")
 PLOT_FORMATS = ("image", "video")
 # data_plots histogram entries -> histogram kinds they produce
 HISTOGRAM_ENTRIES = {
@@ -50,6 +50,7 @@ _DATA_PLOTS_EXAMPLE = """\
         predictions: [image, video]
         target: [image]
         bias: [image, video]
+        source: [image]
     - histograms_per_sample        # or histograms_per_sample: [image, video]
     - timeseries"""
 

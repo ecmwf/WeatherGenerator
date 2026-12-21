@@ -259,6 +259,47 @@ def _read_sample(
     return preds_all, targets_all, times_all, meta
 
 
+def _read_source(
+    zarr_path: str, stream: str, sample: int, channels: list[str], is_zip: bool
+) -> tuple[NDArray, list[str], NDArray, NDArray] | None:
+    """
+    Read the source (the model input) of one sample, stored once at forecast step 0.
+
+    Parameters
+    ----------
+    zarr_path : str
+        Path to the zarr store (.zarr directory or .zip file).
+    stream : str
+        Stream name.
+    sample : int
+        Local sample index in the store.
+    channels : list[str]
+        Channels wanted; the ones the source does not have are left out.
+    is_zip : bool
+        Whether the store is a zip file.
+
+    Returns
+    -------
+    tuple or None
+        ``(data, channels, times, coords)`` with *data* of shape ``(ipoints, channels)``, as
+        stored (normalised); ``None`` when the sample has no source or an empty one.
+    """
+    store = (
+        zarr.storage.ZipStore(zarr_path, mode="r") if is_zip else zarr.storage.LocalStore(zarr_path)
+    )
+    ds = zarr.open_group(store=store, mode="r")
+    path = f"{sample}/{stream}/0/source"
+    source = None
+    if path in ds and ds[f"{path}/data"].shape[0] > 0:
+        group = ds[path]
+        stored = list(group.attrs["channels"])
+        found = [ch for ch in stored if ch in channels]
+        data = _read_channels(group["data"], [stored.index(ch) for ch in found])
+        source = (data, found, np.asarray(group["times"]), np.asarray(group["coords"]))
+    store.close()
+    return source
+
+
 def _read_coords_and_meta(
     zarr_path: str,
     stream: str,

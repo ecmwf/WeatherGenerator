@@ -1090,7 +1090,7 @@ class Plotter:
             *valid_time* is ``None``.
         tag : str
             Plot tag. When ``"targets"``, ``" (target)"`` is appended
-            to the title.
+            to the title; when ``"source"``, ``" (source, normalised)"``.
 
         Returns
         -------
@@ -1100,6 +1100,8 @@ class Plotter:
         title = f"{self.stream}, {var} : fstep = {self.fstep:03}"
         if tag == "targets":
             title += " (target)"
+        elif tag == "source":
+            title += " (source, normalised)"
         if valid_time is not None:
             title += f" ({format_datetime(valid_time)})"
         elif "valid_time" in data.coords:

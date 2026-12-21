@@ -250,6 +250,15 @@ def dispatch_parallel(
     return results
 
 
+def build_regridder(stream_cfg: dict, is_gridded: bool) -> Regridder | None:
+    """The ``Regridder`` of the stream's ``regrid`` options; ``None`` when they are not set or
+    the stream is not gridded."""
+    regrid_opts = stream_cfg.get("regrid") if is_gridded else {}
+    if isinstance(regrid_opts, bool) and regrid_opts:
+        regrid_opts = {"target_grid": [1.5, 1.5]}
+    return Regridder(regrid_opts) if regrid_opts else None
+
+
 def build_io_state(
     run_id: str,
     fname_zarr: Path,
@@ -293,12 +302,6 @@ def build_io_state(
     lat = coords[:, 0]
     lon = coords[:, 1]
 
-    regrid_opts = stream_cfg.get("regrid") if is_gridded else {}
-    if isinstance(regrid_opts, bool) and regrid_opts:
-        regrid_opts = {"target_grid": [1.5, 1.5]}
-
-    regridder = Regridder(regrid_opts) if regrid_opts else None
-
     return IOState(
         run_id=run_id,
         zarr_path=zarr_path,
@@ -319,7 +322,7 @@ def build_io_state(
         n_workers=n_io_workers,
         rank=rank,
         offset=offset,
-        regridder=regridder,
+        regridder=build_regridder(stream_cfg, is_gridded),
         sample_labels=sample_labels,
         target_source=target_source,
     )

@@ -158,6 +158,25 @@ sub-steps.
 
 Maps and histograms, and their videos, are drawn separately for each run.
 
+The `source` maps show the input of the model, for the runs whose Zarr output holds it:
+
+```yaml
+data_plots:
+  - maps:
+      source: [image]
+      target: [image]
+```
+
+- They are drawn for the `sample` list of the plotting block, whatever its `forecast_step`: the
+  source is the input of the whole forecast.
+- **Gridded streams** have one map per sub-step, i.e. per valid time in the input window.
+  **Observations** have one map with the whole window.
+- **The values are normalised**, as the model sees them, and not in the units of the target. The
+  colours are set from the source itself: `vmin`, `vmax`, `levels`, `colors` and `colorbar_scale` of
+  the config are not used.
+- Samples without a source, and channels that are not in it, are skipped with a warning.
+- The source is only read when these maps are requested.
+
 The time series have one figure per initialisation time, with every run that has a plotting sample
 starting at that time:
 
@@ -171,7 +190,7 @@ different forecast steps: the line of a shorter run stops earlier.
 
 | Entry | Options | Runs in a figure | Produces |
 |-------|---------|------------------|----------|
-| `maps` | map kind -> formats (`predictions`, `target`, `bias`) | One | 2D scatter maps. |
+| `maps` | map kind -> formats (`predictions`, `target`, `bias`, `source`) | One | 2D scatter maps. |
 | `histograms` | formats (default `[image]`) | One | Target vs prediction histograms. |
 | `histograms_per_sample` | formats (default `[image]`) | One | One histogram per sample. |
 | `histograms_across_samples` | formats (default `[image]`) | One | One histogram across the `sample` subset of the plotting block (not the scoring samples), per forecast step; its statistics panel is read off the binned counts. |
