@@ -199,4 +199,4 @@ Limitations:
 
 - Gridded data: climatology may be interpolated to model grid.
 - Non-gridded/HEALPix data: climatology must already match point layout.
-- No climatology found for the stream: `acc`, `rps`, `rpss` and `seeps` are skipped, with a warning.
+- No climatology found for the stream: these metrics are skipped, with a warning.

@@ -47,16 +47,12 @@ evaluation:
 | `acc` | Anomaly Correlation Coefficient |
 | `rps` | Ranked Probability Score |
 | `rpss` | Ranked Probability Skill Score |
-| `fact` | Forecast Activity (see the note below) |
-| `tact` | Target Activity (see the note below) |
+| `fact` | Forecast Activity |
+| `tact` | Target Activity |
 | `seeps` | Stable Equitable Error in Probability Space, reported as skill `1 - SEEPS_error` (higher is better). |
 
-A stream without a climatology skips `acc`, `rps`, `rpss` and `seeps`, with a warning. See
+A stream without a climatology skips these metrics, with a warning. See
 [Climatology](runs-and-streams.md#climatology).
-
-!!! note
-    `fact` and `tact` do not load the climatology by themselves. List them together with one of
-    the other metrics of this table, e.g. `acc`.
 
 ## Probabilistic metrics (require ensemble dimension)
 
