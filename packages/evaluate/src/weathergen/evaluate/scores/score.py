@@ -1595,7 +1595,12 @@ class Scores:
         Returns
         -------
         xr.DataArray
-            Rank histogram data array averaged over the provided dimensions
+            One number per field (the score arrays hold no histogram axis): the root mean
+            square deviation of the rank frequencies from the flat histogram of a
+            calibrated ensemble, relative to the flat frequency (0 = flat).  The
+            histogram itself, averaged over the samples, travels as the score's
+            ``curves`` (``rank_histogram`` over ``rank_bin`` and the other dims), as the
+            quantiles of the Q-Q analysis.
         """
 
         # unstack stacked time-dimension beforehand if required (time may be stacked for forecast
@@ -1631,9 +1636,9 @@ class Scores:
                     da.random.random(size=fcst_stacked.shape, chunks=fcst_stacked.chunks)
                     * noise_fac
                 )
-        # preserve the other coordinates
+        # preserve the other coordinates, with their dimensions (e.g. init_times along sample)
         preserved_coords = {
-            c: obs_stacked[c].values
+            c: (obs_stacked[c].dims, obs_stacked[c].values)
             for c in obs_stacked.coords
             if all(dim not in {self._ens_dim, "npoints"} for dim in obs_stacked[c].dims)
         }
@@ -1657,11 +1662,18 @@ class Scores:
             rank_counts = rank_counts.assign_coords({coord_name: coord_values})
 
         # provide normalized rank counts if desired
+        npoints = len(fcst_stacked["npoints"])
         if norm:
-            npoints = len(fcst_stacked["npoints"])
             rank_counts = rank_counts / npoints
 
-        return rank_counts
+        frequencies = rank_counts if norm else rank_counts / npoints
+        flat = 1.0 / frequencies.sizes["rank_bin"]
+        score = np.sqrt(((frequencies - flat) ** 2).mean(dim="rank_bin")) / flat
+        curves = xr.Dataset({"rank_histogram": frequencies})
+        if "sample" in curves.dims:
+            curves = curves.mean("sample")
+        score.attrs["curves"] = curves
+        return score
 
     def calc_rank_histogram_xskillscore(self, p: xr.DataArray, gt: xr.DataArray) -> xr.DataArray:
         """
@@ -1807,7 +1819,8 @@ class Scores:
         Returns
         -------
         xr.DataArray
-            Dataset containing Q-Q analysis results with the following variables:
+            The overall Q-Q score per sample; its ``attrs["curves"]`` is a Dataset, averaged
+            over the samples, with the following variables:
             - 'quantile': Theoretical quantile levels (0 to 1)
             - 'p_quantiles': Quantile values from prediction data
             - 'gt_quantiles': Quantile values from ground truth data
@@ -1822,7 +1835,7 @@ class Scores:
                 "Cannot calculate Q-Q analysis without aggregation dimensions (agg_dims=None)."
             )
 
-        _logger.info(f"Starting Q-Q analysis with {n_quantiles} quantiles")
+        _logger.debug(f"Starting Q-Q analysis with {n_quantiles} quantiles")
 
         # Generate quantile levels
         if focus_extremes:
@@ -1876,23 +1889,28 @@ class Scores:
         # Calculate overall Q-Q score (mean absolute deviation across all quantiles)
         overall_qq_score = qq_deviation.mean(dim="quantile")
 
-        # Store Q-Q data as xarray attributes for automatic JSON serialization
-        overall_qq_score.attrs.update(
+        # The quantiles travel as the score's ``curves``, one Dataset over the quantile
+        # levels and the other dims; the orchestration takes them out of the attrs.  Only
+        # their mean over the samples, which is what the figure draws: the per-sample
+        # quantiles would grow with the length of the run (the score stays per sample).
+        curves = xr.Dataset(
             {
-                "p_quantiles": p_quantiles.values.tolist(),
-                "gt_quantiles": gt_quantiles.values.tolist(),
-                "qq_deviation": qq_deviation.values.tolist(),
-                "qq_deviation_normalized": qq_deviation_normalized.values.tolist(),
-                "extreme_low_mse": extreme_low_mse.values.tolist(),
-                "extreme_high_mse": extreme_high_mse.values.tolist(),
-                "quantile_levels": quantile_levels.tolist(),
-                "extreme_percentiles": list(extreme_percentiles),
-                "iqr_percentiles": list(iqr_percentiles),
+                "p_quantiles": p_quantiles,
+                "gt_quantiles": gt_quantiles,
+                "qq_deviation": qq_deviation,
+                "qq_deviation_normalized": qq_deviation_normalized,
+                "extreme_low_mse": extreme_low_mse,
+                "extreme_high_mse": extreme_high_mse,
             }
         )
-
-        _logger.info(f"Q-Q analysis completed with {len(overall_qq_score.attrs)} attributes")
-
+        if "sample" in curves.dims:
+            curves = curves.mean("sample")
+        curves.attrs = {
+            "extreme_percentiles": list(extreme_percentiles),
+            "iqr_percentiles": list(iqr_percentiles),
+        }
+        overall_qq_score.attrs["curves"] = curves
+        _logger.debug("Q-Q analysis completed")
         return overall_qq_score
 
     def calc_psd(
@@ -1979,39 +1997,31 @@ class Scores:
         other_dims = [d for d in gt.dims if d != spatial_dim]
         preserve_dims = [d for d in other_dims if d not in ("sample", "ens")]
 
+        # The spectra travel as the score's ``curves`` (a Dataset over the preserved dims and
+        # the wavenumber); the orchestration takes them out of the attrs.
         if not preserve_dims:
             gt_np, p_np = self._stack_for_psd(gt, p, spatial_dim, n_points)
-            slice_score, slice_attrs = compute_psd_score(gt=gt_np, p=p_np, **psd_kwargs)
+            slice_score, spectra = compute_psd_score(gt=gt_np, p=p_np, **psd_kwargs)
             score = xr.DataArray(slice_score)
-            score.attrs.update(slice_attrs)
-            score.attrs["psd_method"] = psd_method
+            if spectra:
+                score.attrs["curves"] = _psd_curves([spectra], (), (), {}, psd_method)
             return score
 
-        # Iterate over preserved dims (typically per channel)
         shape = tuple(gt.sizes[d] for d in preserve_dims)
         score_values = np.empty(shape)
-        all_attrs: dict = {}
-
+        all_spectra = []
         for idx in np.ndindex(*shape):
             sel = dict(zip(preserve_dims, idx, strict=False))
-            gt_slice = gt.isel(**sel)
-            p_slice = p.isel(**sel)
-            gt_np, p_np = self._stack_for_psd(gt_slice, p_slice, spatial_dim, n_points)
-
-            slice_score, slice_attrs = compute_psd_score(gt=gt_np, p=p_np, **psd_kwargs)
+            gt_np, p_np = self._stack_for_psd(gt.isel(**sel), p.isel(**sel), spatial_dim, n_points)
+            slice_score, spectra = compute_psd_score(gt=gt_np, p=p_np, **psd_kwargs)
             score_values[idx] = slice_score
-
-            key = "_".join(
-                str(gt.coords[d].values[i]) if d in gt.coords else str(i) for d, i in sel.items()
-            )
-            for k, v in slice_attrs.items():
-                all_attrs[f"{key}/{k}"] = v
-
+            all_spectra.append(spectra)
         coords = {d: gt.coords[d] for d in preserve_dims if d in gt.coords}
         score = xr.DataArray(score_values, dims=preserve_dims, coords=coords)
-        all_attrs["psd_method"] = psd_method
-        all_attrs["preserve_dims"] = preserve_dims
-        score.attrs.update(all_attrs)
+        if all(all_spectra):
+            score.attrs["curves"] = _psd_curves(
+                all_spectra, shape, tuple(preserve_dims), coords, psd_method
+            )
         return score
 
     @staticmethod
@@ -2078,3 +2088,21 @@ class Scores:
             gt_np = gt.values.reshape(1, -1)
             p_np = p.values.reshape(1, -1)
         return gt_np, p_np
+
+
+def _psd_curves(
+    spectra: list[dict], shape: tuple, preserve_dims: tuple, coords: dict, psd_method: str
+) -> xr.Dataset:
+    """The PSD curves of the slices *spectra* (``compute_psd_score`` dicts, in ``np.ndindex``
+    order of *shape*, the sizes of *preserve_dims*) as one Dataset: ``psd_target`` and
+    ``psd_prediction`` over the preserved dims and ``wavenumber`` (the frequencies, the same
+    for every slice)."""
+    dims = preserve_dims + ("wavenumber",)
+    curves = {}
+    for name in ("psd_target", "psd_prediction"):
+        stacked = np.stack([np.asarray(sp[name]) for sp in spectra]).reshape(shape + (-1,))
+        curves[name] = xr.DataArray(stacked, dims=dims, coords=coords)
+    # the frequencies of the spectra (the fft path returns one more than the spectrum has)
+    n = curves["psd_target"].sizes["wavenumber"]
+    frequencies = np.asarray(spectra[0]["frequencies"])[:n]
+    return xr.Dataset(curves, coords={"wavenumber": frequencies}, attrs={"psd_method": psd_method})
