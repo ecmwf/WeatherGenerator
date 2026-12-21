@@ -31,20 +31,40 @@ evaluation:
 
 ## `score_plots` values
 
-| Value | Produces |
-|-------|----------|
-| `metric_plots` | Standard metric plot per region x stream x channel. |
-| `ratio` | Ratio plots relative to `baseline`. |
-| `heatmap` | Heat-map plots over lead time and channel. |
-| `scorecard` | Score-card summaries. |
-| `bar` | Bar plots of scores. |
-| `score_map` | 2D spatial maps per forecast step (gridded zarr streams only). |
-| `score_animation` | Animations from score maps. |
-| `init_hour` | Score vs initialization hour (gridded zarr streams only). |
+Most of these plots show all the runs of the config in the same figure. Only the score maps and
+their animations are drawn separately for each run.
 
-`psd`, `qq_analysis` and `rank_histogram` have a figure of their own, drawn with `metric_plots`:
-one per stream, region, channel and forecast step, with all the runs on it. They are left out of
-every other score plot.
+| Value | Produces | Runs in a figure | One figure per |
+|-------|----------|------------------|----------------|
+| `metric_plots` | Score vs lead time. `psd`, `qq_analysis` and `rank_histogram` have a figure of their own, see below. | All, one line per run | metric, region, stream, channel |
+| `ratio` | Scores relative to `baseline`, for every channel. | All, one line per run except the baseline | metric, region, stream, forecast step |
+| `heatmap` | Heat maps over lead time and channel. | All, one panel per run | metric, region, stream |
+| `scorecard` | Score-card summaries, compared with `baseline`. | All, one column per run except the baseline | metric, region, stream |
+| `bar` | Bar plots of the scores, compared with `baseline`. | All, one panel per run except the baseline | metric, region, stream |
+| `init_hour` | Score vs initialization hour (gridded zarr streams only). | All, one line per run | metric, region, stream, channel, forecast step |
+| `score_map` | 2D spatial maps of the score (gridded zarr streams only). | **One** | run, metric, region, stream, channel, forecast step |
+| `score_animation` | Animations from score maps. | **One** | run, metric, region, stream, channel |
+
+With `metric_plots`, these metrics are drawn in their own form. They are left out of every other
+score plot.
+
+| Metric | Produces | Runs in a figure | One figure per |
+|--------|----------|------------------|----------------|
+| `psd` | Power spectra of the prediction and the target. | All, one set of spectra per run | region, stream, channel, forecast step |
+| `qq_analysis` | Q-Q plot. | All, one curve per run | region, stream, channel, forecast step |
+| `rank_histogram` | Rank histogram. | All, one histogram per run | region, stream, channel, forecast step |
+
+The maps, histograms and time series of the data are set per stream, see
+[data_plots entries](runs-and-streams.md#data_plots-entries).
+
+### When a run is missing from a figure
+
+A run is left out of a figure when it has no valid scores for it, for example because it was not
+scored on that region or does not have that channel. The file name lists the runs in the figure.
+
+- If only one run is left, `scorecard` draws nothing, and `ratio` and `bar` show the scores
+  themselves. The `ratio` files are then named `scores_...` instead of `ratio_plot_...`.
+- If the `baseline` is the run left out, or is not set, the first run in the figure is the reference.
 
 ## Output folders
 

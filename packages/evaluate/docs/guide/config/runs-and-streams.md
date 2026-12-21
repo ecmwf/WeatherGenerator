@@ -156,13 +156,16 @@ sub-steps.
 
 #### data_plots entries
 
-| Entry | Options | Produces |
-|-------|---------|----------|
-| `maps` | map kind -> formats (`predictions`, `target`, `bias`) | 2D scatter maps. |
-| `histograms` | formats (default `[image]`) | Target vs prediction histograms. |
-| `histograms_per_sample` | formats (default `[image]`) | One histogram per sample. |
-| `histograms_across_samples` | formats (default `[image]`) | One histogram across the `sample` subset of the plotting block (not the scoring samples), per forecast step; its statistics panel is read off the binned counts. |
-| `timeseries` | - | Timeseries of the prediction and the target averaged over each region, one figure per initialisation time of the `sample` subset with every run of the config on it, written under `summary_dir/<run_ids>/timeseries/`. |
+Maps and histograms, and their videos, are drawn separately for each run. The time series show all
+the runs in the same figure.
+
+| Entry | Options | Runs in a figure | Produces |
+|-------|---------|------------------|----------|
+| `maps` | map kind -> formats (`predictions`, `target`, `bias`) | One | 2D scatter maps. |
+| `histograms` | formats (default `[image]`) | One | Target vs prediction histograms. |
+| `histograms_per_sample` | formats (default `[image]`) | One | One histogram per sample. |
+| `histograms_across_samples` | formats (default `[image]`) | One | One histogram across the `sample` subset of the plotting block (not the scoring samples), per forecast step; its statistics panel is read off the binned counts. |
+| `timeseries` | - | All | Timeseries of the prediction and the target averaged over each region, one figure per initialisation time of the `sample` subset with every run of the config on it, written under `summary_dir/<run_ids>/timeseries/`. |
 
 ### Regridding
 
