@@ -750,8 +750,15 @@ def get_path_results(
     model_config: Config,
     mini_epoch: int | None = None,
     step: int | None = None,
+    name: str = "validation",
 ) -> Path:
-    """Get the path for run results. Returns the results directory when mini_epoch is None."""
+    """
+    Get the path for run results. Returns the results directory when mini_epoch is None.
+
+    The file name is given by the template `output_name` (placeholders: {name}, {epoch}, {step},
+    {rank}) or defaults to `<name>_chkpt<epoch>_rank<rank>.<ext>`. `name` distinguishes
+    different output files, e.g. of output stream collections.
+    """
     base_path = _get_path_output(
         model_config, "path_results", "results", get_run_id_from_config(model_config)
     )
@@ -759,13 +766,14 @@ def get_path_results(
         return base_path
 
     ext = StoreType(model_config.zarr_store).value  # validate extension
-    default_name = f"validation_chkpt{mini_epoch:05d}_rank{model_config.rank:04d}.{ext}"
+    default_name = f"{name}_chkpt{mini_epoch:05d}_rank{model_config.rank:04d}.{ext}"
     fname_template = model_config.get("output_name")
     if fname_template is None:
         fname = default_name
     else:
         try:
             fname = fname_template.format(
+                name=name,
                 epoch=mini_epoch,
                 step=step,
                 rank=model_config.rank,
