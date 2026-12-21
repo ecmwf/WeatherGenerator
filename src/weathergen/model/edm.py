@@ -93,7 +93,7 @@ class EDMForecastEngine(DiffusionForecastEngineBase):
         tokens: torch.Tensor,
         fstep: int,
         meta_info: dict,
-        coords: torch.Tensor = None,
+        coords: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         Model forward call during training. Unpacks the conditioning c = [x_{t-k}, ..., x_{t}], the
@@ -136,7 +136,7 @@ class EDMForecastEngine(DiffusionForecastEngineBase):
         c: torch.Tensor,
         sigma: torch.Tensor,
         fstep: int,
-        coords: torch.Tensor = None,
+        coords: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         The actual diffusion step, where the model removes noise from the input x under

@@ -316,7 +316,7 @@ class FlowMatchingForecastEngine(DiffusionForecastEngineBase):
         tokens: torch.Tensor,
         fstep: int,
         meta_info: dict,
-        coords: torch.Tensor = None,
+        coords: torch.Tensor | None = None,
     ) -> torch.Tensor:
         c = self._get_conditioning(meta_info)
 

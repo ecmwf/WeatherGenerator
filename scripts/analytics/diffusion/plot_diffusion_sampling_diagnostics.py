@@ -4,7 +4,8 @@
 
 Reads the ``diffusion_sampling_diagnostics.jsonl`` file produced during inference when
 ``fe_diffusion_log_analytics: true`` is set (see weathergen.model.edm.EDMForecastEngine,
-weathergen.model.flow_matching.FlowMatchingForecastEngine and weathergen.utils.inference_logger.ScalarSeriesJSONLWriter), and recreates the sampling
+weathergen.model.flow_matching.FlowMatchingForecastEngine and
+weathergen.utils.inference_logger.ScalarSeriesJSONLWriter), and recreates the sampling
 diagnostics figure that used to be plotted inline during inference.
 
 The file holds one JSON line per inference call, each a flat ``dict[str, list[float]]`` of
@@ -174,21 +175,41 @@ def plot_flow_diagnostics(
 
         # 1) RMSE to target: noisy state vs denoised estimate
         if has_target:
-            axes[i].semilogy(steps, series["rmse_x_t"][sl], "o-", ms=3, color="tab:blue",
-                             label=label + r"rmse($x_t$, $z$)  (noisy state)")
-            axes[i].semilogy(steps, series["rmse_x0_hat"][sl], "s-", ms=3, color="tab:red",
-                             label=label + r"rmse($\hat{x}_0(x_t)$, $z$)  (denoised estimate)")
+            axes[i].semilogy(
+                steps,
+                series["rmse_x_t"][sl],
+                "o-",
+                ms=3,
+                color="tab:blue",
+                label=label + r"rmse($x_t$, $z$)  (noisy state)",
+            )
+            axes[i].semilogy(
+                steps,
+                series["rmse_x0_hat"][sl],
+                "s-",
+                ms=3,
+                color="tab:red",
+                label=label + r"rmse($\hat{x}_0(x_t)$, $z$)  (denoised estimate)",
+            )
             axes[i].set_ylabel("RMSE to target")
             i += 1
 
         # 2) std: noisy state vs denoised estimate
-        axes[i].plot(steps, series["x_t_std"][sl], "o-", ms=3, color="tab:blue",
-                     label=label + r"std($x_t$)")
-        axes[i].plot(steps, series["x0_hat_std"][sl], "s-", ms=3, color="tab:red",
-                     label=label + r"std($\hat{x}_0(x_t)$)")
+        axes[i].plot(
+            steps, series["x_t_std"][sl], "o-", ms=3, color="tab:blue", label=label + r"std($x_t$)"
+        )
+        axes[i].plot(
+            steps,
+            series["x0_hat_std"][sl],
+            "s-",
+            ms=3,
+            color="tab:red",
+            label=label + r"std($\hat{x}_0(x_t)$)",
+        )
         if "target_std" in series:
-            axes[i].axhline(series["target_std"][0], color="grey", ls="--", lw=0.8,
-                            label="target std")
+            axes[i].axhline(
+                series["target_std"][0], color="grey", ls="--", lw=0.8, label="target std"
+            )
         axes[i].set_ylabel("std")
         axes[i].set_yscale("log")
         i += 1
