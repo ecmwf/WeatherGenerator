@@ -53,21 +53,49 @@ Only runs that read model output are cut: the types `zarr` and `anemoi-target`. 
 
 ## What happens to a stream
 
-```text
-1. score      one task per chunk          ->  merge  ->  write the JSON score files
-2. ranges     colour ranges of the maps, per chunk (only when step 1 did not provide them)
-3. plot       one task per chunk          ->  merge the time series and histograms
-4. score maps one task per scoring chunk  (only with the score_map option)
-5. videos     one task, from the images on disk
+Each stream goes through the steps below, in this order. A step starts when all the chunks of the
+previous one are finished. Within a step the chunks do not depend on each other, so several can be
+processed at the same time.
 
-then, once for all runs and streams: summary plots and MLflow upload
+1. **Compute the scores.** Each chunk loads its samples and forecast steps and computes their scores.
+   When all the chunks are done, their scores are put together and written to the JSON score files.
+2. **Find the colour ranges.** All the maps of a channel must use the same colours, whichever chunk
+   draws them. The minimum and maximum over all the chunks are therefore needed before drawing. They
+   are usually known from step 1. If not, for example because the scores were already in the cache,
+   the data to plot is read once more to find them.
+3. **Draw the maps and histograms.** Each chunk draws the figures of its own samples and forecast
+   steps. For the time series and the histograms across samples, which need all the chunks, it only
+   computes its part, and the parts are then put together.
+4. **Draw the score maps**, if `score_map` is in `score_plots`. They are made from the scores of
+   step 1.
+5. **Make the videos**, if any are requested, from the images saved in steps 3 and 4.
+
+When all the streams of all the runs are finished, the figures that compare the runs are drawn: line
+plots, heat maps, score cards, time series, ... With `--push-metrics`, the scores are uploaded to
+MLflow just before.
+
+### Example
+
+A stream with 40 forecast steps and 100 samples to score, and 2 samples to plot at every step, with
+
+```yaml
+chunks: {forecast_step: 10, sample: 50}
 ```
 
-Two consequences:
+| Step | Chunks |
+|------|--------|
+| 1. Scores | 8: 4 windows of forecast steps x 2 windows of samples |
+| 2. Colour ranges | none, they are known from step 1 |
+| 3. Maps and histograms | 4: 4 windows of forecast steps x 1 window with the 2 samples |
+| 4. Score maps | 8, as in step 1 |
+| 5. Videos | not cut |
 
-- The maps of all chunks share the same colour ranges, those of the whole stream.
-- The score files of a stream are written once, after all its scoring chunks. A run that stops
-  before that point leaves no partial scores and starts that stream again.
+### If the run stops early
+
+The score files of a stream are written at the end of step 1. If the run stops before that, the
+scores of that stream are lost and are computed again the next time. If it stops later, they are
+read from the [cache](../config/score-caching.md), unless `score_map` or `init_hour` is requested:
+these need the data, so the scores are computed again.
 
 ## Choosing the window sizes
 
@@ -104,30 +132,62 @@ distributed:
 The memory needed grows with `workers`. With `workers: 1` the chunks of a run share one reader,
 so the metadata of the zarr store is read once; with more, each chunk reads it again.
 
-## What is exact after merging
+## Does cutting change the results?
 
-Cutting the **forecast steps** changes no result.
+**Cutting the forecast steps never changes the results.** You get the same scores and the same plots
+as without chunks.
 
-Cutting the **samples** leaves these unchanged:
+**Cutting the samples changes only two things:** the score maps and init-hour plots of some metrics,
+and the number stored as the `psd` score. Everything else is the same as without chunks, up to
+rounding.
 
-- the scores in the JSON files and all plots made from them, except for `psd`: they are kept per
-  sample. The `psd` score is one value per chunk, given to every sample of the chunk.
-- the time series and the histograms across samples, which are merged from per-sample statistics.
+| Output | If you cut the samples |
+|--------|------------------------|
+| Scores of all metrics but `psd`, and their line plots, ratio plots, heat maps, score cards and bar plots | same |
+| Spectra in the `psd` plots | same |
+| Q-Q plots and rank histograms | same |
+| Maps, histograms and time series of the data | same |
+| Score maps and init-hour plots of `rmse`, `mae`, `mse`, `bias` | same |
+| Score maps and init-hour plots of ratio and correlation scores, e.g. `fbi`, `acc`, `froct`, `troct` | **slightly different** |
+| `psd` score: the number in the JSON files and in MLflow | **different** |
 
-The other results are averages over the samples. Each chunk computes its own average, and the
-chunks are averaged with their sample counts as weights:
+### Why most scores do not change
 
-| Result | After cutting the samples |
-|--------|---------------------------|
-| PSD spectra | exact |
-| Q-Q quantiles | exact |
-| Rank histogram | exact |
-| Score maps and scores by init hour of `rmse` and of plain means (`mae`, `mse`, `bias`, ...) | exact |
-| Score maps and scores by init hour of ratio and correlation scores (`fbi`, `acc`, `froct`, `troct`, ...) | approximate |
+A score such as `rmse` is computed for each sample on its own. It does not matter which chunk the
+sample is in.
 
-"Exact" means equal to the serial result up to rounding.
+### Why the psd score changes
 
-The log then contains, for every metric that has such results, including the exact ones:
+`psd` gives two things, a plot and a number:
+
+- **The plot** shows the spectra averaged over all the samples. The averages of the chunks are
+  combined into the average over all the samples, so the plot does not change.
+- **The number**, the `psd` score, measures how far the average spectrum of the prediction is from
+  the one of the target. It is not computed for each sample, but once from the average spectra.
+  Without chunks, that is the average over all the samples. With chunks, each chunk uses the average
+  over its own samples only, and gets its own number.
+
+For example, with 100 samples:
+
+| `chunks.sample` | `psd` score, for each channel and forecast step |
+|-----------------|-------------------------------------------------|
+| `all` | one number, from the average spectra of the 100 samples |
+| `50` | two numbers: one from samples 0 to 49, one from samples 50 to 99 |
+
+The JSON file has one entry per sample, so the number of a chunk is repeated for all its samples.
+
+Compare the `psd` scores of two runs only if both were made with the same `chunks.sample`.
+
+### Why some score maps change
+
+A score map shows, at each point, the score over all the samples. With chunks, each chunk makes its
+own map and the maps are averaged, giving more weight to the chunks with more samples. For `rmse`,
+`mae`, `mse` and `bias` this gives the same map as using all the samples at once. For scores that are
+a ratio or a correlation it does not: the average of two ratios is not the ratio of the totals. The
+init-hour plots work in the same way.
+
+The log contains a line like this one for every metric combined in this way, also when the result is
+the same as without chunks:
 
 ```text
 rmse: the curves of 2 sample chunks of a window were merged: means over the samples averaged
@@ -135,8 +195,7 @@ with the sample counts as weights (exact for means and rmse; approximate for rat
 correlation scores).
 ```
 
-If you need exact score maps of `fbi` or `acc`, keep `chunks.sample: all` and cut the forecast
-steps instead.
+To avoid both differences, keep `chunks.sample: all` and cut only the forecast steps.
 
 !!! note
     With `score_map`, cutting the samples repeats work: the maps of a window of steps are drawn

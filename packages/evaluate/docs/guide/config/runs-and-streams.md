@@ -156,8 +156,18 @@ sub-steps.
 
 #### data_plots entries
 
-Maps and histograms, and their videos, are drawn separately for each run. The time series show all
-the runs in the same figure.
+Maps and histograms, and their videos, are drawn separately for each run.
+
+The time series have one figure per initialisation time, with every run that has a plotting sample
+starting at that time:
+
+- runs with the same initialisation times are in the same figures;
+- runs with different initialisation times are all drawn, but in separate figures;
+- runs that share only some of them are together in the figures of the shared times, and alone in
+  the others.
+
+It is the initialisation time that counts, not the sample number. The runs of a figure can have
+different forecast steps: the line of a shorter run stops earlier.
 
 | Entry | Options | Runs in a figure | Produces |
 |-------|---------|------------------|----------|
@@ -165,7 +175,7 @@ the runs in the same figure.
 | `histograms` | formats (default `[image]`) | One | Target vs prediction histograms. |
 | `histograms_per_sample` | formats (default `[image]`) | One | One histogram per sample. |
 | `histograms_across_samples` | formats (default `[image]`) | One | One histogram across the `sample` subset of the plotting block (not the scoring samples), per forecast step; its statistics panel is read off the binned counts. |
-| `timeseries` | - | All | Timeseries of the prediction and the target averaged over each region, one figure per initialisation time of the `sample` subset with every run of the config on it, written under `summary_dir/<run_ids>/timeseries/`. |
+| `timeseries` | - | All with the same initialisation time | Timeseries of the prediction and the target averaged over each region, one figure per initialisation time of the `sample` subset, written under `summary_dir/<run_ids>/timeseries/`. |
 
 ### Regridding
 

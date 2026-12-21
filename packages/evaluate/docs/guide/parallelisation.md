@@ -68,5 +68,5 @@ number of processes (`ulimit -u`).
 ## Next
 
 - [Chunked evaluation](parallelisation/chunking.md): the `distributed` block, choosing the
-  window sizes, and what is exact after merging.
+  window sizes, and which results change.
 - [Evaluation over MPI](parallelisation/mpi.md): installation, a batch script, logs and errors.

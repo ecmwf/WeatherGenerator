@@ -17,45 +17,91 @@ Predefined bounding boxes `(lat_min, lat_max, lon_min, lon_max)`:
 
 ## Where to set the regions
 
-There are three places to set `regions`. Two of them are general settings, one for the scores and
-one for the plots of the data. The third belongs to a single stream and is used for both.
+`regions` can be set in three places of the config file. The examples below use the same two streams,
+`ERA5` and `CERRA`, and show what each place does.
 
-| Setting | Applies to | Used for |
-|---------|------------|----------|
-| `evaluation.regions` | all streams | scores, and the plots made from them (line plots, score maps, ...) |
-| `global_plotting_options.regions` | all streams | plots of the data: maps, histograms and time series |
-| `regions` in a stream block | that stream | both |
+Two kinds of output have regions:
 
-If a stream has its own `regions` and the general setting is there too, only one of them is used.
-The lists are not combined.
+- **Scores**, and every plot made from them: line plots, heat maps, score maps, ...
+- **Data plots**: the maps, histograms and time series of the prediction and the target.
 
-- **For the scores, the stream wins.** `evaluation.regions` is only used for streams without their
-  own `regions`.
-- **For the plots of the data, the general setting wins.** The `regions` of the stream are only used
-  when `global_plotting_options.regions` is not set.
-
-When neither is set, the region is `global`.
-
-### Example
+### 1. In `evaluation`: the scores of all streams
 
 ```yaml
-global_plotting_options:
-  regions: ["global"]
-
 evaluation:
+  metrics: ["rmse"]
   regions: ["nhem", "tropics"]
 
 default_streams:
   ERA5:
-    channels: ["2t"]        # no regions of its own
+    channels: ["2t"]
   CERRA:
+    channels: ["t_850"]
+```
+
+Both streams are scored on `nhem` and on `tropics`. The data plots do not use this setting, so they
+are drawn on the default region, `global`.
+
+| Stream | Scores | Data plots |
+|--------|--------|------------|
+| `ERA5` | `nhem`, `tropics` | `global` |
+| `CERRA` | `nhem`, `tropics` | `global` |
+
+### 2. In `global_plotting_options`: the data plots of all streams
+
+```yaml
+global_plotting_options:
+  regions: ["europe"]
+
+evaluation:
+  metrics: ["rmse"]
+
+default_streams:
+  ERA5:
+    channels: ["2t"]
+  CERRA:
+    channels: ["t_850"]
+```
+
+The maps, histograms and time series of both streams are drawn on `europe`. The scores do not use
+this setting, so they are computed on the default region, `global`.
+
+| Stream | Scores | Data plots |
+|--------|--------|------------|
+| `ERA5` | `global` | `europe` |
+| `CERRA` | `global` | `europe` |
+
+### 3. In a stream: the scores and the data plots of that stream
+
+```yaml
+evaluation:
+  metrics: ["rmse"]
+
+default_streams:
+  ERA5:
+    channels: ["2t"]
+  CERRA:
+    channels: ["t_850"]
     regions: ["europe"]
 ```
 
-| Stream | Scores | Maps, histograms and time series |
-|--------|--------|----------------------------------|
-| `ERA5` | `nhem`, `tropics` | `global` |
-| `CERRA` | `europe` | `global` |
+`CERRA` is scored and plotted on `europe`. `ERA5` has no `regions`, so it uses the default, `global`,
+for both.
 
-To get the maps of `CERRA` over Europe, remove `regions` from `global_plotting_options`. The maps of
-`ERA5` stay `global`, the default.
+| Stream | Scores | Data plots |
+|--------|--------|------------|
+| `ERA5` | `global` | `global` |
+| `CERRA` | `europe` | `europe` |
+
+### Setting more than one
+
+When a stream has its own `regions` and a general setting is there too, only one list is used. They
+are not combined.
+
+- **Scores:** the `regions` of the stream replace `evaluation.regions`.
+- **Data plots:** `global_plotting_options.regions` replaces the `regions` of the stream.
+
+For example, if you add `regions: ["europe"]` to `CERRA` in example 1, `CERRA` is scored on `europe`
+only, and `ERA5` still on `nhem` and `tropics`. If you add `regions: ["global"]` to
+`global_plotting_options` in example 3, the data plots of `CERRA` are drawn on `global` and no longer
+on `europe`.
