@@ -26,6 +26,7 @@ The `WeatherGenerator-FastEvaluation` module has the following features:
 - compute performance metrics and diagnostics for forecast or model outputs  
 - produce maps, time‑series, and other visualizations for qualitative & quantitative evaluation  
 - handle gridded and non gridded data (observations / reanalysis) 
+- run in parallel on one node, in [chunks](./guide/parallelisation.md) that limit the memory needed, or over several nodes with MPI
 - export the WeatherGenerator output into grib/netCDF files suitable to be used by the project partners.  
 
 
@@ -61,9 +62,9 @@ After the inference step you can run evaluation (on CPUs) as:
 uv run evaluate --config <path to config file>
 ```
 
-The default config file is at: `WeatherGenerator/configs/evaluate/eval_config.yml`
+A template config file is at: `WeatherGenerator/config/evaluate/eval_config.yml`
 
-More instructions can be found under [Configuration File](./guide/config.md)
+More instructions can be found under [Configuration File](./guide/config.md). For large evaluations, see [Parallelisation](./guide/parallelisation.md).
 
 ---
 

@@ -17,6 +17,13 @@ Path pattern:
 
 If JSON exists for a requested combination, cached scores are loaded.
 
+The files also hold what the figures of some metrics need: the scores by init hour, the PSD
+spectra, the Q-Q quantiles and the rank histogram. Score maps are not stored. When `score_map` or
+`init_hour` is requested, the data is loaded and the scores are computed again.
+
+A [chunked or MPI run](../parallelisation.md) writes the same files, once per stream, after all
+its scoring chunks are merged.
+
 ## Cache invalidation
 
 Automatic recomputation when these change:

@@ -132,18 +132,30 @@ def plot_timeseries(
     for stream, by_run in timeseries.items():
         for init_time in sorted({t for ds in by_run.values() for t in ds.init_times.values}):
             at = _runs_at(by_run, init_time)
-            first = next(iter(at.values()))
-            for region in [str(r) for r in first.region.values]:
-                for channel in [str(c) for c in first.channel.values]:
-                    predictions = {
-                        run_id: ds.prediction.sel(region=region, channel=channel)
+            # the regions and channels of all the runs: a run may have others than the first one
+            for region in dict.fromkeys(str(r) for ds in at.values() for r in ds.region.values):
+                for channel in dict.fromkeys(
+                    str(c) for ds in at.values() for c in ds.channel.values
+                ):
+                    selected = {
+                        run_id: ds.sel(region=region, channel=channel)
                         for run_id, ds in at.items()
                         if region in ds.region.values and channel in ds.channel.values
                     }
-                    target = first.target.sel(region=region, channel=channel)
+                    if not selected:
+                        continue
+                    predictions = {run_id: ds.prediction for run_id, ds in selected.items()}
+                    targets = [ds.target for ds in selected.values()]
                     for ens in _members(predictions):
                         _draw(
-                            output_dir, stream, region, channel, init_time, predictions, target, ens
+                            output_dir,
+                            stream,
+                            region,
+                            channel,
+                            init_time,
+                            predictions,
+                            targets,
+                            ens,
                         )
                         n_figures += 1
     _logger.info(
@@ -174,21 +186,28 @@ def _draw(
     channel: str,
     init_time,
     predictions: dict[str, xr.DataArray],
-    target: xr.DataArray,
+    targets: list[xr.DataArray],
     ens,
 ) -> None:
     """One figure: every run's prediction (member *ens* when the predictions have members)
-    and the target along the valid time of one initialisation time."""
-    valid_times = np.atleast_1d(target.valid_time.values)
+    along its own valid times, as the runs may have different forecast steps, and the target
+    along the valid times of all the runs (from the first run that has each)."""
+    target_times, first_index = np.unique(
+        np.concatenate([np.atleast_1d(t.valid_time.values) for t in targets]), return_index=True
+    )
+    target_values = np.concatenate([np.atleast_1d(t.values) for t in targets])[first_index]
     has_ens = ens is not None and ens != "mean"
     init = np.datetime_as_string(np.datetime64(init_time), unit="m")
     fig, ax = plt.subplots(figsize=(15, 7))
     for run_id, prediction in predictions.items():
         if ens is not None and "ens" in prediction.dims:
+            if ens not in prediction.ens.values:
+                continue  # a run with fewer members
             prediction = prediction.sel(ens=ens)
         label = run_id if not has_ens else f"{run_id} (ens {ens})"
+        valid_times = np.atleast_1d(prediction.valid_time.values)
         ax.plot(valid_times, np.atleast_1d(prediction.values), label=label)
-    ax.plot(valid_times, np.atleast_1d(target.values), label=stream, linestyle="--", color="k")
+    ax.plot(target_times, target_values, label=stream, linestyle="--", color="k")
     fig.suptitle(
         f"Timeseries Average - {region.capitalize()} - {stream} - initialised {init}",
         fontsize="x-large",
