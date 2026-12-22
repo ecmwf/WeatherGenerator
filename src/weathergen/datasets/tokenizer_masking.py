@@ -23,6 +23,7 @@ from weathergen.datasets.tokenizer_utils import (
     tokenize_space,
     tokenize_spacetime,
 )
+from weathergen.train.utils import TRAIN
 from weathergen.utils.utils import is_stream_diagnostic
 
 
@@ -194,8 +195,9 @@ class TokenizerMasking(Tokenizer):
             encode_times_target,
         )
 
+        # only used to write validation and inference output, StreamData drops it in training
         idxs_ord_inv = None
-        if coords.numel() > 0:
+        if self.masker.stage != TRAIN and coords.numel() > 0:
             # flatten per-token indices into one flat list
             idxs_flat = torch.cat([idxs for idxs_cell in idxs_cells for idxs in idxs_cell])
             # compute indices for inversion
