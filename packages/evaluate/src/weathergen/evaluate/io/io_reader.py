@@ -39,8 +39,8 @@ class ReaderOutput:
         Dictionary of xarray Datasets for the model input, indexed by forecast step.
     """
 
-    target: dict[str, xr.Dataset]
-    prediction: dict[str, xr.Dataset]
+    target: dict[str, xr.Dataset] = field(default_factory=dict)
+    prediction: dict[str, xr.Dataset] = field(default_factory=dict)
     source: dict[str, xr.Dataset] = field(default_factory=dict)
 
     def subset(self, samples: list[int], fsteps: list[int] | None = None) -> "ReaderOutput":

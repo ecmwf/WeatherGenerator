@@ -113,8 +113,8 @@ def _read_sample(
     is_zip: bool,
     read_coords: bool = False,
     is_gridded: bool = True,
-    groups: tuple[str | None, ...] = ("prediction", "target"),
-) -> tuple[list[NDArray], list[NDArray | None], list[NDArray], dict]:
+    groups: tuple[str, ...] = ("prediction", "target"),
+) -> tuple[dict[str, list[NDArray]], list[NDArray], dict]:
     """
     Read all forecast steps for one sample via direct zarr array access.
 
@@ -143,17 +143,15 @@ def _read_sample(
         with multiple forecast sub-steps per fstep).  If False (scatter/obs data),
         keep all observations in a single array per fstep — each observation has
         its own time and splitting would create one array per observation.
-    groups : tuple[str | None, ...]
-        The zarr groups to read: ``("prediction", "target")``, or ``("source",)`` alone. A
-        ``None`` target is filled later by an :class:`AnemoiTargetSource`.
+    groups : tuple[str, ...]
+        The zarr groups to read (``prediction``, ``target``, ``source``), all the same way;
+        the times and coordinates are those of the first.
 
     Returns
     -------
-    preds_all : list[np.ndarray]
-        Per-fstep prediction arrays, shape (ipoints, channels[, ens]).
+    data_all : dict[str, list[np.ndarray]]
+        Per group, the per-fstep arrays, shape (ipoints, channels[, ens]).
         For sub-steps, multiple arrays per fstep (one per unique valid_time).
-    targets_all : list[np.ndarray]
-        Per-fstep target arrays, shape (ipoints, channels).
     times_all : list[np.ndarray]
         Per-fstep time arrays (unique times per entry).
     meta : dict
@@ -168,7 +166,8 @@ def _read_sample(
         store = zarr.storage.LocalStore(zarr_path)
         ds = zarr.open_group(store=store, mode="r")
 
-    preds_all, targets_all, times_all = [], [], []
+    data_all: dict[str, list] = {g: [] for g in groups}
+    times_all = []
     n_substeps = []  # track how many sub-steps per fstep
     source_interval = None
 
@@ -202,8 +201,7 @@ def _read_sample(
 
         # Direct array access — bypasses OutputDataset/as_xarray/dask entirely.
         # Channels are selected in the zarr read so unneeded chunks are never decoded.
-        data = {g: _read_channels(ds[f"{base}/{g}/data"], channel_idxs) for g in groups if g}
-        pred_data, target_data = data[groups[0]], data.get(groups[-1])
+        data = {g: _read_channels(ds[f"{base}/{g}/data"], channel_idxs) for g in groups}
         times_data = np.asarray(ds[f"{base}/{groups[0]}/times"])
 
         # Handle sub-steps (gridded data with multiple valid_times per fstep).
@@ -215,14 +213,14 @@ def _read_sample(
             count = 0
             for ut in unique_times:
                 mask = times_data == ut
-                preds_all.append(pred_data[mask])
-                targets_all.append(None if target_data is None else target_data[mask])
+                for g, group_data in data.items():
+                    data_all[g].append(group_data[mask])
                 count += 1
             times_all.append(unique_times)
             n_substeps.append(count)
         else:
-            preds_all.append(pred_data)
-            targets_all.append(target_data)
+            for g, group_data in data.items():
+                data_all[g].append(group_data)
             # For scatter data, keep the full per-observation times array
             # so the DataArray builder can assign per-ipoint valid_time.
             # For gridded data with 1 unique time, unique_times suffices.
@@ -254,7 +252,7 @@ def _read_sample(
         "n_substeps": n_substeps,
         "coords": per_fstep_coords,
     }
-    return preds_all, targets_all, times_all, meta
+    return data_all, times_all, meta
 
 
 def _read_coords_and_meta(

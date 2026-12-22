@@ -77,12 +77,11 @@ def _plot_single_sample(
 
     data_selection = {"sample": sample, "stream": stream, "forecast_step": fstep}
 
-    # Prediction, target, bias and source maps are enabled independently.
-    if plot_target:
-        plotter.create_maps_per_sample(tars, plot_chs, data_selection, "targets", maps_cfg)
-
-    if source is not None:
-        plotter.create_maps_per_sample(source, plot_chs, data_selection, "source", maps_cfg)
+    # Prediction, target, bias and source maps are enabled independently; the target and
+    # source maps (no ensemble) are drawn the same way.
+    for tag, data in (("targets", tars if plot_target else None), ("source", source)):
+        if data is not None:
+            plotter.create_maps_per_sample(data, plot_chs, data_selection, tag, maps_cfg)
 
     # Plot bias once if it doesn't carry an ensemble dimension,
     # otherwise it will be sliced per member inside the loop below.
@@ -303,7 +302,7 @@ def plot_data(
     first_fstep = reader.check_availability(stream, mode="plotting").fsteps[0]
     if tasks and "source" in spec.maps and first_fstep in available_data.fsteps:
         source = reader.get_data(
-            stream, available_data.samples, channels=available_data.channels, source=True
+            stream, available_data.samples, [0], available_data.channels, groups=("source",)
         ).source
         for sample in available_data.samples if source else []:
             das = {fs: select_samples(da, [sample]) for fs, da in source.items()}
