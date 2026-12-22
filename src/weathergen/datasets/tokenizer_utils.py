@@ -8,7 +8,6 @@ from weathergen.common.io import IOReaderData
 from weathergen.datasets.utils import (
     r3tos2,
     s2tor3,
-    vecs_to_rots,
 )
 
 # on some clusters our numpy version is pinned to be 1.x.x where the np.argsort does not
@@ -343,17 +342,14 @@ def tokenize_apply_mask_source(
 
 
 def tokenize_apply_mask_target(
-    stream_id,
-    hl,
+    stream_info,
     idxs_cells,
     idxs_cells_lens,
     mask_tokens,
     mask_channels,
     rdata,
     time_win,
-    hpy_verts_rots,
-    hpy_verts_local,
-    hpy_nctrs,
+    target_coords,
     enc_time,
 ):
     """
@@ -411,16 +407,8 @@ def tokenize_apply_mask_target(
 
     # compute encoding of target coordinates used in prediction network
     if torch.tensor(idxs_lens).sum() > 0:
-        coords_local = get_target_coords_local(
-            stream_id,
-            hl,
-            masked_points_per_cell,
-            coords,
-            geoinfos,
-            datetimes_enc,
-            hpy_verts_rots,
-            hpy_verts_local,
-            hpy_nctrs,
+        coords_local = target_coords.encode(
+            stream_info, masked_points_per_cell, coords, geoinfos, datetimes_enc
         )
         coords_local.requires_grad = False
     else:
@@ -436,11 +424,7 @@ def get_source_coords_local(
 ) -> list[Tensor]:
     """Compute simple local coordinates for a set of 3D positions on the unit sphere."""
 
-    # remove padding from coords
     posr3 = s2tor3(*theta_phi_to_standard_coords(coords))
-    posr3[0, 0] = 0.0
-    posr3[0, 1] = 0.0
-    posr3[0, 2] = 0.0
 
     rots = torch.repeat_interleave(hpy_verts_rots, masked_points_per_cell, dim=0)
     # BMM only works for b x n x m and b x m x 1
@@ -451,128 +435,3 @@ def get_source_coords_local(
     # TODO: vec_scaled are small -> should they be normalized/rescaled?
 
     return vec_scaled
-
-
-def _rotate_points_per_cell(cell_rots, points, points_per_cell):
-    """Apply each healpix cell's 3x3 rotation to the points that belong to it.
-
-    ``points`` is already concatenated; ``points_per_cell[i]`` is the number of rows
-    that belong to cell ``i`` (zero for empty cells). Equivalent to concatenating a
-    per-cell list and then ``locs_to_cell_coords_ctrs``, but without building that list.
-    """
-    cell_index = torch.repeat_interleave(
-        torch.arange(points_per_cell.shape[0], device=points.device),
-        points_per_cell.to(device=points.device, dtype=torch.int64),
-    )
-    return torch.bmm(cell_rots[cell_index], points.unsqueeze(-1)).squeeze(-1)
-
-
-def get_target_coords_local(
-    stream_id,
-    hlc,
-    masked_points_per_cell,
-    coords,
-    target_geoinfos,
-    target_times,
-    verts_rots,
-    verts_local,
-    nctrs,
-):
-    """Generate local coordinates for target coords w.r.t healpix cell vertices and
-    and for healpix cell vertices themselves
-    """
-
-    target_coords = s2tor3(*theta_phi_to_standard_coords(coords))
-
-    if target_coords.shape[0] == 0:
-        return torch.tensor([])
-
-    verts00_rots, verts10_rots, verts11_rots, verts01_rots, vertsmm_rots = verts_rots
-
-    a = torch.zeros(
-        [
-            *target_coords.shape[:-1],
-            1 + target_geoinfos.shape[1] + target_times.shape[1] + 5 * (3 * 5) + 3 * 8,
-        ]
-    )
-    a[..., 0] = stream_id
-    geoinfo_offset = 1
-    a[..., geoinfo_offset : geoinfo_offset + target_times.shape[1]] = target_times
-    geoinfo_offset += target_times.shape[1]
-    a[..., geoinfo_offset : geoinfo_offset + target_geoinfos.shape[1]] = target_geoinfos
-    geoinfo_offset += target_geoinfos.shape[1]
-
-    ref = torch.tensor([1.0, 0.0, 0.0])
-    counts = masked_points_per_cell
-
-    occupied = counts > 0
-    vls = torch.repeat_interleave(verts_local[occupied], counts[occupied], dim=0).transpose(0, 1)
-
-    zi = 0
-    a[..., (geoinfo_offset + zi) : (geoinfo_offset + zi + 3)] = ref - _rotate_points_per_cell(
-        verts00_rots, target_coords, counts
-    )
-
-    zi = 3
-    a[..., (geoinfo_offset + zi) : (geoinfo_offset + zi + vls.shape[-1])] = vls[0]
-
-    zi = 15
-    a[..., (geoinfo_offset + zi) : (geoinfo_offset + zi + 3)] = ref - _rotate_points_per_cell(
-        verts10_rots, target_coords, counts
-    )
-
-    zi = 18
-    a[..., (geoinfo_offset + zi) : (geoinfo_offset + zi + vls.shape[-1])] = vls[1]
-
-    zi = 30
-    a[..., (geoinfo_offset + zi) : (geoinfo_offset + zi + 3)] = ref - _rotate_points_per_cell(
-        verts11_rots, target_coords, counts
-    )
-
-    zi = 33
-    a[..., (geoinfo_offset + zi) : (geoinfo_offset + zi + vls.shape[-1])] = vls[2]
-
-    zi = 45
-    a[..., (geoinfo_offset + zi) : (geoinfo_offset + zi + 3)] = ref - _rotate_points_per_cell(
-        verts01_rots, target_coords, counts
-    )
-
-    zi = 48
-    a[..., (geoinfo_offset + zi) : (geoinfo_offset + zi + vls.shape[-1])] = vls[3]
-
-    zi = 60
-    a[..., (geoinfo_offset + zi) : (geoinfo_offset + zi + 3)] = ref - _rotate_points_per_cell(
-        vertsmm_rots, target_coords, counts
-    )
-
-    zi = 63
-    a[..., (geoinfo_offset + zi) : (geoinfo_offset + zi + vls.shape[-1])] = vls[4]
-
-    # Eight neighbor-center frames: one vecs_to_rots + batched matmul instead of
-    # eight list-split round trips through locs_to_ctr_coords.
-    n_nbors, n_cells, _ = nctrs.shape
-    nbor_rots = vecs_to_rots(nctrs.reshape(-1, 3)).to(torch.float32).reshape(n_nbors, n_cells, 3, 3)
-    cell_index = torch.repeat_interleave(
-        torch.arange(n_cells, device=target_coords.device),
-        counts.to(device=target_coords.device, dtype=torch.int64),
-    )
-    rotated_nbors = torch.matmul(
-        nbor_rots[:, cell_index],
-        target_coords.unsqueeze(0).unsqueeze(-1).expand(n_nbors, -1, -1, -1),
-    ).squeeze(-1)
-    tcs_ctrs = (ref - rotated_nbors).permute(1, 0, 2).reshape(target_coords.shape[0], -1)
-    zi = 75
-    a[..., (geoinfo_offset + zi) : (geoinfo_offset + zi + (3 * 8))] = tcs_ctrs
-
-    # remaining geoinfos (zenith angle etc)
-    zi = 99
-    a[..., (geoinfo_offset + zi) :] = target_coords[..., (geoinfo_offset + 2) :]
-
-    # Careful when merging develop-ssl into develop.
-    # This is not to be merged in to develop.
-    a[..., 98] = np.sin(coords[:, 0])
-    a[..., 97] = np.cos(coords[:, 0])
-    a[..., 96] = np.sin(coords[:, 1])
-    a[..., 95] = np.cos(coords[:, 1])
-
-    return a
