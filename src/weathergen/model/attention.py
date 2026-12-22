@@ -8,9 +8,11 @@
 # nor does it submit to any jurisdiction.
 
 import logging
+from contextlib import nullcontext
 from functools import partial
 
 import torch
+from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 from torch.nn.attention.varlen import varlen_attn
 
@@ -34,9 +36,9 @@ which run one of two backends, chosen once per process by `attention_backend` in
   no softcap.
 - `auto` (default): `fa4` on sm_90 and newer when FlashAttention-4 is installed, else `torch`.
 
-Neither backend has attention dropout, so `dropout_rate` has no effect in the flash attention
-blocks; `warn_no_attention_dropout` logs this once per process. The flex attention blocks keep
-their dropout on the attention output.
+Only the dense blocks on the `torch` backend apply attention dropout. The varlen blocks and the
+`fa4` backend have none, so `dropout_rate` has no effect there; `warn_no_attention_dropout` logs
+this once per process. The flex attention blocks keep their dropout on the attention output.
 """
 
 logger = logging.getLogger(__name__)
@@ -49,13 +51,12 @@ _warned_no_attention_dropout = False
 
 
 def warn_no_attention_dropout(dropout_rate):
-    """Log once that the flash attention blocks ignore the attention dropout rate."""
+    """Log once that the attention dropout rate is ignored (varlen blocks, FlashAttention-4)."""
     global _warned_no_attention_dropout
     if dropout_rate > 0.0 and not _warned_no_attention_dropout:
         logger.warning(
-            f"dropout_rate={dropout_rate} has no effect in the flash attention blocks: "
-            "their attention backends (FlashAttention-4, torch varlen_attn) have no attention "
-            "dropout."
+            f"dropout_rate={dropout_rate} has no effect in the varlen attention blocks, nor in the "
+            "dense ones with FlashAttention-4: these kernels have no attention dropout."
         )
         _warned_no_attention_dropout = True
 
@@ -112,19 +113,25 @@ def varlen_attention(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seql
             f"Variable-length attention needs a CUDA GPU (device {q.device}): "
             "torch's varlen_attn runs only with cuDNN or flash kernels."
         )
-    return varlen_attn(q, k, v, cu_seqlens_q, cu_seqlens_k, int(max_seqlen_q), int(max_seqlen_k))
+    # The cuDNN backward is not deterministic and varlen_attn does not check for that
+    deterministic = torch.are_deterministic_algorithms_enabled()
+    with sdpa_kernel(SDPBackend.FLASH_ATTENTION) if deterministic else nullcontext():
+        return varlen_attn(
+            q, k, v, cu_seqlens_q, cu_seqlens_k, int(max_seqlen_q), int(max_seqlen_k)
+        )
 
 
-def dense_attention(q, k, v, softcap=0.0):
+def dense_attention(q, k, v, softcap=0.0, dropout_p=0.0):
     """Attention over equal-length sequences, layout (batch, seq, heads, head dim)."""
     if attention_backend(q.device) == "fa4":
         from flash_attn.cute import flash_attn_func
 
+        warn_no_attention_dropout(dropout_p)
         return flash_attn_func(q, k, v, softcap=softcap)[0]
     if softcap > 0.0:
         raise ValueError("softcap needs attention_backend fa4")
     out = torch.nn.functional.scaled_dot_product_attention(
-        q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+        q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), dropout_p=dropout_p
     )
     return out.transpose(1, 2)
 
@@ -707,7 +714,6 @@ class MultiSelfAttentionHead(torch.nn.Module):
         self.with_flash = with_flash
         self.softcap = softcap
         self.dropout_rate = dropout_rate
-        warn_no_attention_dropout(dropout_rate)
         self.with_residual = with_residual
         self.use_xsa = use_xsa
         self.with_2d_rope = with_2d_rope
@@ -793,8 +799,11 @@ class MultiSelfAttentionHead(torch.nn.Module):
                 raise ValueError("coords must be provided when with_2d_rope=True")
             qs, ks = rotary_pos_emb_2d(qs, ks, coords, base=self.rope_2d_base, unsqueeze_dim=2)
 
+        # attention dropout only in training mode
+        dropout_rate = self.dropout_rate if self.training else 0.0
+
         # ordering of tensors (seq, heads, embed) (which differs from torch's flash attention implt)
-        outs = dense_attention(qs, ks, vs, softcap=self.softcap)
+        outs = dense_attention(qs, ks, vs, softcap=self.softcap, dropout_p=dropout_rate)
 
         if self.use_xsa:
             outs = _apply_xsa(outs, vs)
