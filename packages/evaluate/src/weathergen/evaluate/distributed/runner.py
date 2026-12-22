@@ -244,8 +244,9 @@ def master(cfg: dict, mlflow_client: MlflowClient | None, comm) -> None:
 def worker(comm) -> None:
     """Call the tasks the master sends until it says stop.
 
-    The readers the tasks build are kept by run id and handed to the next task of the run
-    (``get_reader``): the metadata of a run is read once per worker, not once per task.
+    Each worker keeps a cache of readers by run id. The first task of a run builds the reader;
+    later tasks of that run on the same worker reuse it. The metadata of a run is therefore
+    read once per worker, not once per chunk task.
     """
     comm.send(socket.gethostname(), 0, Tag.READY)
     readers: dict = {}
