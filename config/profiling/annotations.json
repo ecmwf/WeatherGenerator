@@ -75,8 +75,8 @@
     {
       "domain": "flash_attention",
       "color": "198A7A",
-      "module": "flash_attn",
-      "functions": ["flash_attn_func","flash_attn_varlen_func"]
+      "module": "weathergen.model.attention",
+      "functions": ["dense_attention","varlen_attention"]
     },
     {
       "domain": "PyTorch_flash_attention",
