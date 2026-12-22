@@ -23,6 +23,7 @@ from weathergen.datasets.tokenizer_utils import (
     tokenize_space,
     tokenize_spacetime,
 )
+from weathergen.utils.utils import is_stream_diagnostic
 
 
 def readerdata_to_torch(rdata: IOReaderData) -> IOReaderData:
@@ -130,6 +131,18 @@ class TokenizerMasking(Tokenizer):
         # create tokenization index
         (idxs_cells, idxs_cells_lens) = idxs_cells_data
 
+        # Force-keep one populated source cell so a fully-masked (but non-empty) stream still
+        # produces tokens. Otherwise its per-stream embedding is never called, leaving those
+        # parameters without gradient and crashing DDP. Diagnostic streams are never a model
+        # input (Identity embed, no params), so they are intentionally left fully masked.
+        # cell_mask may be a numpy array or a torch tensor depending on the masking strategy.
+        if not is_stream_diagnostic(stream_info, self.masker.stage):
+            populated = np.array([len(lens_cell) > 0 for lens_cell in idxs_cells_lens], dtype=bool)
+            kept = np.asarray(cell_mask, dtype=bool)
+            if populated.any() and not (kept & populated).any():
+                cell_mask = cell_mask.clone() if torch.is_tensor(cell_mask) else cell_mask.copy()
+                cell_mask[int(np.argmax(populated))] = True
+
         # select strategy from XXX depending on stream and if student or teacher
 
         (mask_tokens, mask_channels) = self.cell_to_token_mask(
@@ -166,7 +179,7 @@ class TokenizerMasking(Tokenizer):
         )
 
         # TODO: split up
-        _, _, _, coords_local, coords_per_cell = tokenize_apply_mask_target(
+        _, datetimes, coords, coords_local, coords_per_cell = tokenize_apply_mask_target(
             stream_info["stream_id"],
             self.hl_target,
             idxs_cells,
@@ -181,7 +194,14 @@ class TokenizerMasking(Tokenizer):
             encode_times_target,
         )
 
-        return (coords_local, coords_per_cell)
+        idxs_ord_inv = None
+        if coords.numel() > 0:
+            # flatten per-token indices into one flat list
+            idxs_flat = torch.cat([idxs for idxs_cell in idxs_cells for idxs in idxs_cell])
+            # compute indices for inversion
+            _, idxs_ord_inv = torch.sort(idxs_flat)
+
+        return (datetimes, coords, coords_local, coords_per_cell, idxs_ord_inv)
 
     def get_target_values(
         self,
@@ -213,11 +233,4 @@ class TokenizerMasking(Tokenizer):
             encode_times_target,
         )
 
-        idxs_ord_inv = None
-        if data.numel() > 0:
-            # flatten per-token indices into one flat list
-            idxs_flat = torch.cat([idxs for idxs_cell in idxs_cells for idxs in idxs_cell])
-            # compute indices for inversion
-            _, idxs_ord_inv = torch.sort(idxs_flat)
-
-        return (data, datetimes, coords, idxs_ord_inv)
+        return (data, datetimes, coords)

@@ -89,8 +89,6 @@ def infer_multi_stream(run_id):
             run_id,
             "--run-id",
             run_id,
-            "--config",
-            f"{WEATHERGEN_HOME}/integration_tests/small_multi_stream.yaml",
         ]
     )
 
