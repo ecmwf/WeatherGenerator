@@ -223,6 +223,8 @@ def dispatch_parallel(
         return []
 
     effective = min(n_workers, n_tasks)
+    # what the pool is about, before joblib's own progress lines
+    _logger.info(f"{desc}: {n_tasks} task(s) on {effective} {backend} worker(s).")
 
     # skip Parallel entirely when sequential loky to avoid pool-creation overhead
     if effective <= 1 and backend == "loky":
@@ -264,13 +266,20 @@ def build_io_state(
     rank: str = "",
     sample_labels: list[int] | None = None,
     target_source: AnemoiTargetSource | None = None,
+    coords_meta: tuple | None = None,
 ) -> IOState:
-    """Resolve all I/O parameters that are shared between the two impl paths."""
+    """Resolve all I/O parameters that are shared between the two impl paths.
+
+    *coords_meta* is ``_read_coords_and_meta`` of this rank file and stream when the caller
+    has it already (the reader caches it across its ``get_data`` calls); read here otherwise.
+    """
     zarr_path = str(fname_zarr)
     is_zip = zarr_path.endswith(".zip")
 
     # ---- Read coordinates and channel names from zarr (once) ----
-    coords, zarr_channels, _ = _read_coords_and_meta(zarr_path, stream, fsteps[0], is_zip)
+    if coords_meta is None:
+        coords_meta = _read_coords_and_meta(zarr_path, stream, fsteps[0], is_zip)
+    coords, zarr_channels, _ = coords_meta
     read_channels: list[str] = zarr_channels if zarr_channels else all_channels
     channel_idxs: list[int] | None = None if zarr_channels else list(range(len(all_channels)))
     offset = stream_cfg.get("offset")
@@ -522,22 +531,21 @@ def _store_substep(
     da_tar: xr.DataArray,
     da_pred: xr.DataArray,
     n_sub: int,
-    fs: int,
-    fstep_counter: int,
+    label: int,
     da_tars_dict: dict,
     da_preds_dict: dict,
-) -> int:
-    """Store one sub-step into the output dicts; return the next fstep_counter."""
+) -> None:
+    """Store one sub-step into the output dicts under its forecast-step *label*.
+
+    Sub-step ``i`` of forecast step ``fs`` is labelled ``(fs - 1) * n_sub + i + 1``: the
+    same label whichever forecast steps are loaded with it, so the chunks of a chunked
+    evaluation merge (``build_scoring_chunk_tasks``).  Without sub-steps the label is ``fs``.
+    """
     if n_sub > 1:
-        da_tar = da_tar.assign_coords(forecast_step=fstep_counter)
-        da_pred = da_pred.assign_coords(forecast_step=fstep_counter)
-        da_tars_dict[fstep_counter] = da_tar
-        da_preds_dict[fstep_counter] = da_pred
-        return fstep_counter + 1
-    else:
-        da_tars_dict[int(fs)] = da_tar
-        da_preds_dict[int(fs)] = da_pred
-        return fstep_counter
+        da_tar = da_tar.assign_coords(forecast_step=label)
+        da_pred = da_pred.assign_coords(forecast_step=label)
+    da_tars_dict[label] = da_tar
+    da_preds_dict[label] = da_pred
 
 
 # ---------------------------------------------------------------------------
@@ -560,7 +568,7 @@ def get_data_dirstore(state: IOState) -> ReaderOutput:
 
     da_tars_dict: dict = {}
     da_preds_dict: dict = {}
-    fstep_counter = 1
+    n_sub_stream: int | None = None
     init_times: NDArray | None = None
     n_workers = state.n_workers
 
@@ -594,13 +602,21 @@ def get_data_dirstore(state: IOState) -> ReaderOutput:
             init_times = _extract_init_times(results, state.samples, state.offset)
 
         n_sub = results[0][3]["n_substeps"][0]
+        n_sub_stream = n_sub_stream or n_sub
+        # the sub-step labels (_store_substep) hold only with as many sub-steps everywhere
+        if any(r[3]["n_substeps"][0] != n_sub_stream for r in results):
+            raise ValueError(
+                f"RUN {state.run_id} - {state.stream}: forecast step {fs} does not have "
+                f"{n_sub_stream} sub-steps in every sample; sub-steps must be the same in "
+                "all forecast steps and samples."
+            )
 
         for sub_idx in range(n_sub):
             tars_list = [results[i][1][sub_idx] for i in range(len(state.samples))]
             preds_list = [results[i][0][sub_idx] for i in range(len(state.samples))]
             per_sample_valid_times = _collect_substep_valid_times(results, n_sub, sub_idx, 0)
 
-            fs_val = fs if n_sub == 1 else fstep_counter
+            label = (int(fs) - 1) * n_sub + sub_idx + 1
             da_tar, da_pred = _assemble_substep(
                 state,
                 results,
@@ -608,13 +624,11 @@ def get_data_dirstore(state: IOState) -> ReaderOutput:
                 preds_list,
                 per_sample_valid_times,
                 init_times,
-                fs_val,
+                label,
                 0,
             )
             del tars_list, preds_list
-            fstep_counter = _store_substep(
-                da_tar, da_pred, n_sub, fs, fstep_counter, da_tars_dict, da_preds_dict
-            )
+            _store_substep(da_tar, da_pred, n_sub, label, da_tars_dict, da_preds_dict)
 
         del results
 
@@ -633,13 +647,57 @@ def get_data_dirstore(state: IOState) -> ReaderOutput:
 # ---------------------------------------------------------------------------
 
 
-def get_data_zipstore(state: IOState) -> ReaderOutput:
+def read_sample_calls(state: IOState) -> list:
+    """The ``_read_sample`` calls of *state*, one per (sample, forecast step), in the order
+    ``get_data_zipstore`` expects their results.  The calls of several rank files can share
+    one pool (``WeatherGenZarrReader.get_data``).
+
+    Parameters
+    ----------
+    state : IOState
+        The read request of one rank file (``build_io_state``).
+
+    Returns
+    -------
+    list
+        ``joblib.delayed`` calls, sample-major, for ``dispatch_parallel``.
+    """
+    kwargs = dict(
+        zarr_path=state.zarr_path,
+        stream=state.stream,
+        channel_idxs=state.channel_idxs,
+        is_zip=state.is_zip,
+        read_coords=not state.is_gridded,
+        is_gridded=state.is_gridded,
+        read_target=state.target_source is None,
+    )
+    return [
+        delayed(_read_sample)(sample=s, fsteps=[fs], **kwargs)
+        for s in state.samples
+        for fs in state.fsteps
+    ]
+
+
+def get_data_zipstore(state: IOState, flat_results: list | None = None) -> ReaderOutput:
     """ZipStore fast-path: dispatch *all* (sample, fstep) pairs in parallel.
 
     Each worker opens its own ZipStore handle, so the zip central-directory
     is parsed once per worker (not once per task) thanks to loky worker
     reuse.  With ``samples × fsteps`` tasks the pool utilises all available
     workers instead of being capped at ``len(samples)``.
+
+    Parameters
+    ----------
+    state : IOState
+        The read request of one rank file (``build_io_state``).
+    flat_results : list or None
+        The results of ``read_sample_calls(state)`` when the caller ran them (with those
+        of other rank files in one pool); read here otherwise.
+
+    Returns
+    -------
+    ReaderOutput
+        The targets and predictions of the request, per forecast step (sub-steps split).
     """
     n_total = len(state.samples) * len(state.fsteps)
     _logger.info(
@@ -651,27 +709,14 @@ def get_data_zipstore(state: IOState) -> ReaderOutput:
     )
 
     # --- Dispatch every (sample, fstep) pair as a separate task -----------
-    kwargs = dict(
-        zarr_path=state.zarr_path,
-        stream=state.stream,
-        channel_idxs=state.channel_idxs,
-        is_zip=state.is_zip,
-        read_coords=not state.is_gridded,
-        is_gridded=state.is_gridded,
-        read_target=state.target_source is None,
-    )
-    calls = [
-        delayed(_read_sample)(sample=s, fsteps=[fs], **kwargs)
-        for s in state.samples
-        for fs in state.fsteps
-    ]
-    flat_results = dispatch_parallel(
-        calls,
-        n_workers=state.n_workers,
-        backend=state.backend,
-        desc=f"RUN {state.run_id} [rank {state.rank}] - {state.stream} (ZipStore)",
-        verbose=5,
-    )
+    if flat_results is None:
+        flat_results = dispatch_parallel(
+            read_sample_calls(state),
+            n_workers=state.n_workers,
+            backend=state.backend,
+            desc=f"RUN {state.run_id} [rank {state.rank}] - {state.stream} (ZipStore)",
+            verbose=5,
+        )
     if state.target_source is not None:
         _fill_external_targets(state, flat_results)
 
@@ -686,11 +731,22 @@ def get_data_zipstore(state: IOState) -> ReaderOutput:
 
     da_tars_dict: dict = {}
     da_preds_dict: dict = {}
-    fstep_counter = 1
+    n_sub_stream: int | None = None
 
     for fi, fs in enumerate(state.fsteps):
         # Each (sample, fstep) result has n_substeps for that single fstep
         n_sub = flat_results[fi][3]["n_substeps"][0]  # from first sample
+        n_sub_stream = n_sub_stream or n_sub
+        # the sub-step labels (_store_substep) hold only with as many sub-steps everywhere
+        if any(
+            flat_results[si * n_fsteps + fi][3]["n_substeps"][0] != n_sub_stream
+            for si in range(len(state.samples))
+        ):
+            raise ValueError(
+                f"RUN {state.run_id} - {state.stream}: forecast step {fs} does not have "
+                f"{n_sub_stream} sub-steps in every sample; sub-steps must be the same in "
+                "all forecast steps and samples."
+            )
 
         for sub_idx in range(n_sub):
             tars_list = [
@@ -710,7 +766,7 @@ def get_data_zipstore(state: IOState) -> ReaderOutput:
                 else:
                     per_sample_valid_times.append(np.datetime64("NaT", "ns"))
 
-            fs_val = fs if n_sub == 1 else fstep_counter
+            label = (int(fs) - 1) * n_sub + sub_idx + 1
             # Build a per-sample results list compatible with _assemble_substep
             per_sample_results = [
                 flat_results[si * n_fsteps + fi] for si in range(len(state.samples))
@@ -722,13 +778,11 @@ def get_data_zipstore(state: IOState) -> ReaderOutput:
                 preds_list,
                 per_sample_valid_times,
                 init_times,
-                fs_val,
+                label,
                 0,  # fstep_idx is always 0 since each result has a single fstep
             )
             del tars_list, preds_list
-            fstep_counter = _store_substep(
-                da_tar, da_pred, n_sub, fs, fstep_counter, da_tars_dict, da_preds_dict
-            )
+            _store_substep(da_tar, da_pred, n_sub, label, da_tars_dict, da_preds_dict)
 
     del flat_results
 

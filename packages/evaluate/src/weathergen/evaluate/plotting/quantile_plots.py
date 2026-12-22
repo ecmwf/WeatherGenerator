@@ -32,14 +32,13 @@ class QuantilePlots:
         self.image_format = plotter_cfg.get("image_format")
         self.dpi_val = plotter_cfg.get("dpi_val")
         self.fig_size = plotter_cfg.get("fig_size")
-        self._base_dir = Path(output_basedir) / "quantile_plots"
+        self._base_dir = Path(output_basedir) / "qq_analysis"
         self.out_plot_dir = self._base_dir
-        os.makedirs(self.out_plot_dir, exist_ok=True)
 
     def set_subdir(self, metric: str, region: str) -> None:
-        """Set a metric/region subdirectory for output."""
-        self.out_plot_dir = self._base_dir / metric / region
-        os.makedirs(self.out_plot_dir, exist_ok=True)
+        """Set the region subdirectory for output (``<basedir>/qq_analysis/<region>/``),
+        created when a figure is saved into it."""
+        self.out_plot_dir = self._base_dir / region
 
     def _check_lengths(self, data: xr.DataArray | list, labels: str | list) -> tuple[list, list]:
         """
@@ -215,13 +214,12 @@ class QuantilePlots:
         ax_dev.axvspan(0.0, lower_threshold, alpha=0.1, color="blue")
         ax_dev.axvspan(upper_threshold, 1.0, alpha=0.1, color="red")
 
-        plt.tight_layout()
-
-        # Save the plot
+        # Save the plot (the gridspec sets the spacing; bbox_inches trims the margins)
         parts = ["qq_analysis", tag]
         name = "_".join(filter(None, parts))
         save_path = self.out_plot_dir.joinpath(f"{name}.{self.image_format}")
+        os.makedirs(self.out_plot_dir, exist_ok=True)
         plt.savefig(save_path, bbox_inches="tight")
-        plt.close()
+        plt.close(fig)
 
-        _logger.info(f"Q-Q plot saved to {save_path}")
+        _logger.debug(f"Q-Q plot saved to {save_path}")

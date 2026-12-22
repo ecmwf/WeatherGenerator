@@ -37,6 +37,10 @@ nav:
       - "Score Caching": 'guide/config/score-caching.md'
       - "CSV Format": 'guide/config/csv-format.md'
       - "CLI Overrides": 'guide/config/cli-overrides.md'
+  - "Parallelisation":
+      - "Overview": 'guide/parallelisation.md'
+      - "Chunked Evaluation": 'guide/parallelisation/chunking.md'
+      - "Evaluation over MPI": 'guide/parallelisation/mpi.md'
   - "Exporting Outputs": 
       - "Overview": 'guide/export.md'
       - "Quaver": 'guide/export/quaver.md'
