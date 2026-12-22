@@ -24,9 +24,7 @@ import omegaconf as oc
 import xarray as xr
 from astropy_healpix import HEALPix as HEALPixGrid
 from cartopy.io import DownloadWarning
-from matplotlib import font_manager
 from matplotlib.collections import LineCollection
-from numpy.typing import NDArray
 from scipy.stats import wasserstein_distance as wd
 
 try:
@@ -83,186 +81,35 @@ logging.getLogger("matplotlib.category").setLevel(logging.ERROR)
 _logger.debug(f"Taking cartopy paths from {work_dir}")
 
 
-def _lon_layout(lon: NDArray) -> tuple[float, float, float]:
-    """``(west, east, span)`` of the longitudes in the convention where they are contiguous.
+def _map_frame(proj, lon, lat, regionname: str | None, conformal: bool):
+    """Projection, extent (None: whole globe), width / height and area fraction of a map.
 
-    Longitudes are tried in ``[-180, 180)`` and ``[0, 360)``; the one with the smaller span
-    is used, so that a domain across the antimeridian or the Greenwich meridian is not
-    taken for a global one.
+    A map is framed on its points.  Limited-area data plotted for "global" (e.g. CERRA)
+    and *conformal* maps get a Lambert conformal projection centred on the data.
     """
-    lon = np.asarray(lon, dtype=float)
-    lon = lon[np.isfinite(lon)]
-    if lon.size == 0:
-        return -180.0, 180.0, 360.0
-    best = None
-    for vals in (np.mod(lon + 180.0, 360.0) - 180.0, np.mod(lon, 360.0)):
-        west, east = float(vals.min()), float(vals.max())
-        if best is None or east - west < best[2]:
-            best = (west, east, east - west)
-    return best
-
-
-def _covers_globe(lon: xr.DataArray, lat: xr.DataArray) -> bool:
-    """Whether the points span (nearly) the whole globe, whatever the longitude convention."""
-    lat_vals = np.asarray(lat, dtype=float)
-    lat_vals = lat_vals[np.isfinite(lat_vals)]
-    if lat_vals.size == 0:
-        return True
-    return bool(_lon_layout(lon)[2] > 300.0 and np.ptp(lat_vals) > 100.0)
-
-
-def _regional_projection(proj: ccrs.Projection, lon: NDArray, lat: NDArray) -> ccrs.Projection:
-    """A conformal projection centred on a regional domain, in place of plain lat / lon.
-
-    Lambert conformal at mid and high latitudes (the projection of limited-area models such
-    as CERRA), Mercator near or across the equator.  Regions with a projection of their own
-    (e.g. polar), and wide latitude bands (``tropics``, ``nhem``), keep *proj*.
-    """
-    if not isinstance(proj, ccrs.PlateCarree):
-        return proj
+    lon = np.mod(np.asarray(lon, dtype=float) + 180, 360) - 180
+    if np.ptp(lon) > 180:  # a domain across the antimeridian
+        lon = np.mod(lon, 360)
     lat = np.asarray(lat, dtype=float)
-    lat = lat[np.isfinite(lat)]
-    west, east, span = _lon_layout(lon)
-    if lat.size == 0 or span > 180.0:
-        return proj
-    south, north = float(lat.min()), float(lat.max())
-    centre_lon = (west + east) / 2.0
-    centre_lon = ((centre_lon + 180.0) % 360.0) - 180.0
-    if south < 0.0 < north or min(abs(south), abs(north)) < 15.0:
-        return ccrs.Mercator(central_longitude=centre_lon)
-    step = (north - south) / 6.0
-    parallels = (south + step, north - step) if north - south > 1.0 else (south, north)
-    cutoff = south - 10.0 if north > 0 else north + 10.0
-    return ccrs.LambertConformal(
-        central_longitude=centre_lon,
-        central_latitude=(south + north) / 2.0,
-        standard_parallels=parallels,
-        cutoff=float(np.clip(cutoff, -89.0, 89.0)),
-    )
-
-
-def _map_extent(
-    proj: ccrs.Projection, lon: NDArray, lat: NDArray, is_global: bool
-) -> tuple[list[float] | None, float]:
-    """Extent (in *proj* coordinates, None for the whole globe) and width / height of a map.
-
-    A regional map is framed on its points in the map's own projection, with a small
-    margin, so that it has no empty bands.
-    """
-    (gx0, gx1), (gy0, gy1) = proj.x_limits, proj.y_limits
-    if is_global:
-        return None, (gx1 - gx0) / (gy1 - gy0)
-    xyz = proj.transform_points(ccrs.PlateCarree(), np.ravel(lon), np.ravel(lat))
-    x, y = xyz[:, 0], xyz[:, 1]
-    ok = np.isfinite(x) & np.isfinite(y)
-    if not ok.any():
-        return None, (gx1 - gx0) / (gy1 - gy0)
-    x0, x1, y0, y1 = x[ok].min(), x[ok].max(), y[ok].min(), y[ok].max()
-    margin_x, margin_y = 0.015 * (x1 - x0), 0.015 * (y1 - y0)
-    x0, x1 = max(x0 - margin_x, gx0), min(x1 + margin_x, gx1)
-    y0, y1 = max(y0 - margin_y, gy0), min(y1 + margin_y, gy1)
-    aspect = (x1 - x0) / (y1 - y0) if y1 > y0 else 2.0
-    # up to the 6:1 of a tropical band
-    return [float(x0), float(x1), float(y0), float(y1)], float(np.clip(aspect, 0.4, 6.5))
-
-
-def _area_fraction(lon: NDArray, lat: NDArray, is_global: bool) -> float:
-    """Fraction of the sphere's area inside the points' lat / lon box (1 for a global map)."""
-    if is_global:
-        return 1.0
-    lat = np.asarray(lat, dtype=float)
-    lat = lat[np.isfinite(lat)]
-    if lat.size == 0:
-        return 1.0
-    span = np.deg2rad(_lon_layout(lon)[2])
-    band = np.sin(np.deg2rad(lat.max())) - np.sin(np.deg2rad(lat.min()))
-    return float(np.clip(span * band / (4.0 * np.pi), 1e-4, 1.0))
-
-
-# Nature-style figure theme of the maps: a Helvetica-like sans-serif at 7-8 pt, hairlines.
-_MAP_FONTS = [
-    f
-    for f in ("Arial", "Helvetica", "Nimbus Sans", "Liberation Sans", "DejaVu Sans")
-    if f in {font.name for font in font_manager.fontManager.ttflist}
-] or ["sans-serif"]
-
-
-def _map_rc(plotter_cfg: dict) -> dict:
-    """rcParams of the maps; the configured ``font_type`` / ``font_size`` take precedence."""
-    size = plotter_cfg.get("font_size") or 7
-    family = plotter_cfg.get("font_type")
-    rc = {
-        "font.size": size,
-        "axes.titlesize": size + 1,
-        "axes.linewidth": 0.5,
-        "xtick.labelsize": size - 0.5,
-        "ytick.labelsize": size - 0.5,
-        "xtick.major.width": 0.5,
-        "ytick.major.width": 0.5,
-        "xtick.direction": "out",
-        "ytick.direction": "out",
-        "savefig.facecolor": "white",
-    }
-    if family:
-        rc["font.family"] = family
-    else:
-        rc["font.family"] = "sans-serif"
-        rc["font.sans-serif"] = _MAP_FONTS + list(mpl.rcParams["font.sans-serif"])
-    return rc
-
-
-def _add_map_features(ax, is_global: bool) -> None:
-    """Hairline coastlines (resolution by extent), country borders on regional maps, frame."""
-    try:
-        ax.coastlines(resolution="110m" if is_global else "50m", linewidth=0.4, color="0.15")
-    except Exception:
-        _logger.warning("Could not add coastlines to plot; continuing without them.")
-    if not is_global:
-        try:
-            borders = cfeature.NaturalEarthFeature(
-                "cultural", "admin_0_boundary_lines_land", "10m", facecolor="none"
+    if regionname == "global" and np.ptp(lon) > 300 and np.ptp(lat) > 100:
+        (x0, x1), (y0, y1) = proj.x_limits, proj.y_limits
+        return proj, None, (x1 - x0) / (y1 - y0), 1.0
+    if regionname == "global" or conformal:
+        proj = ccrs.PlateCarree()
+        if conformal and np.ptp(lon) < 180 and lat.min() * lat.max() > 0:
+            south, north = lat.min(), lat.max()
+            proj = ccrs.LambertConformal(
+                central_longitude=(lon.min() + lon.max()) / 2,
+                central_latitude=(south + north) / 2,
+                standard_parallels=(south + (north - south) / 6, north - (north - south) / 6),
+                cutoff=south - 5 if north > 0 else north + 5,
             )
-            ax.add_feature(borders, edgecolor="0.45", linewidth=0.25)
-        except Exception:
-            _logger.debug("Country borders unavailable; continuing without them.")
-    for spine in ax.spines.values():
-        spine.set_linewidth(0.5)
-        spine.set_edgecolor("0.2")
-
-
-def _add_gridlines(ax, is_global: bool) -> None:
-    """A faint graticule; labelled (left and bottom) on regional maps only."""
-    style = {"linestyle": "-", "color": "0.6", "linewidth": 0.25, "alpha": 0.6}
-    if is_global:
-        ax.gridlines(
-            draw_labels=False,
-            xlocs=np.arange(-180, 181, 60),
-            ylocs=np.arange(-90, 91, 30),
-            **style,
-        )
-        return
-    try:
-        gl = ax.gridlines(draw_labels=True, x_inline=False, y_inline=False, **style)
-        gl.top_labels = gl.right_labels = False
-        gl.rotate_labels = False
-        gl.xlabel_style = gl.ylabel_style = {
-            "size": mpl.rcParams["xtick.labelsize"],
-            "color": "0.3",
-        }
-        gl.xpadding = gl.ypadding = 3
-    except Exception:
-        ax.gridlines(draw_labels=False, **style)
-
-
-def _colorbar_extend(values: NDArray, norm: mpl.colors.Normalize) -> str:
-    """Colorbar arrows for the values beyond its range: ``neither``, ``min``, ``max``, ``both``."""
-    finite = values[np.isfinite(values)]
-    if finite.size == 0 or norm.vmin is None or norm.vmax is None:
-        return "neither"
-    below, above = bool(finite.min() < norm.vmin), bool(finite.max() > norm.vmax)
-    if below and above:
-        return "both"
-    return "min" if below else "max" if above else "neither"
+    xy = proj.transform_points(ccrs.PlateCarree(), lon, lat)[:, :2]
+    (x0, y0), (x1, y1) = np.nanmin(xy, axis=0), np.nanmax(xy, axis=0)
+    dx, dy = 0.015 * (x1 - x0), 0.015 * (y1 - y0)
+    area = np.deg2rad(np.ptp(lon)) * np.ptp(np.sin(np.deg2rad(lat))) / (4 * np.pi)
+    aspect = float(np.clip((x1 - x0) / max(y1 - y0, 1e-9), 0.4, 6.5))
+    return proj, [x0 - dx, x1 + dx, y0 - dy, y1 + dy], aspect, float(np.clip(area, 1e-4, 1))
 
 
 class Plotter:
@@ -300,8 +147,6 @@ class Plotter:
         self.animation_format = plotter_cfg.get("animation_format")
         self.dpi_val = plotter_cfg.get("dpi_val")
         self.fig_size = plotter_cfg.get("fig_size")
-        # font settings of the map theme (``_map_rc``)
-        self.font_cfg = {k: plotter_cfg.get(k) for k in ("font_size", "font_type")}
         self.fps = plotter_cfg.get("fps")
         self.regions = plotter_cfg.get("regions")
         self.log_x = plotter_cfg.get("log_x", False)
@@ -707,9 +552,7 @@ class Plotter:
         map_kwargs : dict or None
             Raw keyword arguments from the caller. Known keys (``marker_size``,
             ``scale_marker_size``, ``marker``, ``vmin``, ``vmax``, ``colormap``,``colors``,
-            ``use_datashader``, ``levels``, ``colorbar_scale``, ``colorbar_label``,
-            ``map_projection`` and
-            HEALPix-related keys) are
+            ``use_datashader``, ``levels``, ``colorbar_scale`` and HEALPix-related keys) are
             extracted; remaining keys are collected under ``"extra"``.
         stream : str or None
             Stream name used to look up the default marker size when
@@ -780,7 +623,6 @@ class Plotter:
             The resolved colormap.
         """
 
-        # Score maps get their colormap with their options (score_maps.score_map_kwargs).
         # Bias maps always use coolwarm for visual consistency (overrides config)
         if str(tag).startswith("bias"):
             return plt.get_cmap("coolwarm")
@@ -1033,6 +875,7 @@ class Plotter:
 
         return "_".join(filter(None, parts))
 
+    @mpl.rc_context({"font.sans-serif": ["Arial", "Helvetica", "Nimbus Sans", "DejaVu Sans"]})
     def scatter_plot(
         self,
         data: xr.DataArray,
@@ -1067,20 +910,6 @@ class Plotter:
         str
             Name of the saved plot file (without directory or extension).
         """
-        with mpl.rc_context(_map_rc(self.font_cfg)):
-            return self._draw_map(data, map_output_dir, varname, regionname, tag, map_kwargs, title)
-
-    def _draw_map(
-        self,
-        data: xr.DataArray,
-        map_output_dir: Path,
-        varname: str,
-        regionname: str | None,
-        tag: str,
-        map_kwargs: dict | None,
-        title: str | None,
-    ) -> str:
-        """Draw and save one map (``scatter_plot``, within the map theme)."""
         # parse kwargs
         opts = self._parse_map_kwargs(map_kwargs, self.stream)
 
@@ -1091,46 +920,38 @@ class Plotter:
         )
 
         proj = ccrs.PlateCarree()
-        has_region_box = False
         if regionname:
             try:
                 # This uses the method already available in RegionBoundingBox
                 bbox = RegionBoundingBox.from_region_name(regionname)
                 proj = bbox.projection
-                has_region_box = regionname != "global"
             except ValueError:
                 # If regionname isn't in the library, fall back to PlateCarree
                 _logger.warning(f"Region '{regionname}' not found in library, using PlateCarree.")
                 proj = ccrs.PlateCarree()
-
-        # A global map only for global data: a limited-area stream (e.g. CERRA) plotted for
-        # the "global" region is framed on its own domain instead of a world map.
-        lon, lat = data["lon"].values, data["lat"].values
-        is_global = regionname == "global" and _covers_globe(lon, lat)
-        if regionname == "global" and not is_global:
-            proj = ccrs.PlateCarree()
-        # Limited-area data without a regional box of its own (e.g. CERRA for "global") is
-        # drawn in a conformal projection centred on it, a compact map instead of a wide
-        # lat / lon strip; regions with a box keep their projection.  ``map_projection``
-        # ("latlon" / "conformal") forces either.
-        mode = opts["map_projection"]
-        if mode not in ("auto", "latlon", "conformal"):
-            _logger.warning(f"Unknown map_projection={mode!r}; using 'auto'.")
-            mode = "auto"
-        if not is_global and (mode == "conformal" or (mode == "auto" and not has_region_box)):
-            proj = _regional_projection(proj, lon, lat)
-        extent, aspect = _map_extent(proj, lon, lat, is_global)
-
-        # The figure takes the map's own shape, so wide and tall regions fill it; its size
-        # depends only on the region, so all frames of a video match.
-        fig = plt.figure(
-            figsize=self._map_figsize(aspect, labelled=not is_global),
-            dpi=self.dpi_val,
-            constrained_layout=True,
-            facecolor="white",
+        conformal = opts["map_projection"] == "conformal" or (
+            opts["map_projection"] == "auto" and regionname == "global"
         )
+        proj, extent, aspect, area = _map_frame(
+            proj, data["lon"].values, data["lat"].values, regionname, conformal
+        )
+        width = self.fig_size[0] if self.fig_size else 183 / 25.4
+        height = min(width / aspect, width)  # tall maps are narrowed instead
+        figsize = (height * aspect, height + (1.05 if extent else 0.75))
+        fig = plt.figure(figsize=figsize, dpi=self.dpi_val, constrained_layout=True)
         ax = fig.add_subplot(1, 1, 1, projection=proj)
-        _add_map_features(ax, is_global)
+        try:
+            ax.coastlines("50m" if extent else "110m", linewidth=0.4, color="0.15")
+            if extent:
+                borders = ("cultural", "admin_0_boundary_lines_land", "10m")
+                ax.add_feature(
+                    cfeature.NaturalEarthFeature(*borders), fc="none", ec="0.45", lw=0.25
+                )
+        except Exception:
+            _logger.warning("Could not add coastlines to plot; continuing without them.")
+
+        for spine in ax.spines.values():
+            spine.set_linewidth(0.5)
 
         if opts["vmin"] is None or opts["vmax"] is None:
             valid_vals = data.values[np.isfinite(data.values)]
@@ -1168,7 +989,7 @@ class Plotter:
                 stream_default=opts["marker_size_base"],
                 scale=opts["scale_marker_size"],
                 lat=data["lat"],
-                area_fraction=_area_fraction(lon, lat, is_global),
+                area_fraction=area,
             )
 
             self._render_scatter(
@@ -1186,25 +1007,36 @@ class Plotter:
             )
             ax.add_collection(lc)
         else:
-            _add_gridlines(ax, is_global)
+            # faint graticule, labelled on regional maps
+            gl = ax.gridlines(
+                draw_labels=bool(extent),
+                x_inline=False,
+                y_inline=False,
+                color="0.6",
+                linewidth=0.25,
+                alpha=0.6,
+            )
+            gl.top_labels = gl.right_labels = gl.rotate_labels = False
+            gl.xlabel_style = gl.ylabel_style = {"size": 6.5, "color": "0.3"}
 
-        cbar = fig.colorbar(
+        vals = data.values[np.isfinite(data.values)]
+        low = vals.size and opts["norm"].vmin is not None and vals.min() < opts["norm"].vmin
+        high = vals.size and opts["norm"].vmax is not None and vals.max() > opts["norm"].vmax
+        cbar = plt.colorbar(
             mpl.cm.ScalarMappable(norm=opts["norm"], cmap=opts["cmap"]),
             ax=ax,
-            orientation="horizontal",
             shrink=0.55,
             aspect=35,
-            pad=0.02 if is_global else 0.04,
-            extend=_colorbar_extend(data.values, opts["norm"]),
-            extendfrac=0.03,
+            pad=0.04 if extent else 0.02,
+            orientation="horizontal",
+            extend={(0, 0): "neither", (1, 0): "min", (0, 1): "max"}.get((low, high), "both"),
         )
         units = data.attrs.get("units")
         label = opts["colorbar_label"] or str(varname)
-        cbar.set_label(f"{label} ({units})" if units else label, labelpad=2)
-        cbar.ax.tick_params(width=0.4, length=2.5, pad=1.5)
+        cbar.set_label(f"{label} ({units})" if units else label, fontsize=7)
+        cbar.ax.tick_params(labelsize=6.5, width=0.4, length=2.5)
         cbar.outline.set_linewidth(0.4)
-        if title:
-            ax.set_title(title, loc="left", pad=4)
+        plt.title(title, fontsize=8, loc="left")
 
         # save
         name = self._build_map_filename(varname, regionname, tag, data)
@@ -1214,26 +1046,6 @@ class Plotter:
         plt.close()
 
         return name
-
-    def _map_figsize(self, aspect: float, labelled: bool = False) -> tuple[float, float]:
-        """Figure size (inches) of a map whose plot area has width / height *aspect*.
-
-        The width is ``fig_size[0]`` when configured, else a journal double column
-        (183 mm); fine structure of dense grids comes from ``dpi_val``.  The height follows
-        the map's shape plus room for the title, the colorbar and, on *labelled* (regional)
-        maps, the latitude / longitude labels; tall maps are narrowed rather than made
-        taller than the width.
-        """
-        width = float(self.fig_size[0]) if self.fig_size is not None else 183 / 25.4
-        if labelled:
-            width -= 0.45  # the latitude labels take this much beside the map
-        map_height = width / aspect
-        if map_height > width:
-            map_height = width
-            width = map_height * aspect
-        if labelled:
-            return width + 0.45, map_height + 1.05
-        return width, map_height + 0.75
 
     def healpixlines(
         self, healpix_nside, healpix_color, healpix_linewidth, healpix_step, healpix_linestyle

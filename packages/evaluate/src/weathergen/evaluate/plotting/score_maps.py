@@ -32,71 +32,32 @@ from weathergen.evaluate.scores.score_orchestration import MetricResult
 
 _logger = logging.getLogger(__name__)
 
-# Default look of the score maps per kind of metric. Where a metric has a good and a bad
-# direction, dark red always means worse.
-# errors (>= 0, lower is better): sequential, scale from 0
-_ERROR_METRICS = frozenset({"l1", "l2", "mae", "mse", "rmse", "vrmse", "crps", "rps", "seeps"})
-# skill scores (higher is better): the same colours reversed
-_SKILL_METRICS = frozenset({"acc", "ets", "pss", "nse", "rpss", "psnr"})
-# signed or ratio metrics with a reference value: diverging, symmetric around it
-_CENTRED_METRICS = {"bias": 0.0, "fbi": 1.0, "ssr": 1.0, "grad_amplitude": 1.0}
-_ERROR_COLORMAP = "YlOrRd"
-_SKILL_COLORMAP = "YlOrRd_r"
-_CENTRED_COLORMAP = "RdBu_r"
-_DEFAULT_COLORMAP = "viridis"  # magnitudes without a good/bad direction (spread, activity...)
+# default colormap per metric (dark red = worse) and, for signed metrics, the centre
+_ERRORS = {"l1", "l2", "mae", "mse", "rmse", "vrmse", "crps", "rps", "seeps"}
+_SKILLS = {"acc", "ets", "pss", "nse", "rpss", "psnr"}
+_CENTRES = {"bias": 0.0, "fbi": 1.0, "ssr": 1.0, "grad_amplitude": 1.0}
 
 
-def score_map_kwargs(
-    metric: str, channel: str, data_range: dict, score_map_opts: dict | None = None
-) -> dict:
-    """Plotting options of one score map: the metric's default look, then the config.
-
-    Parameters
-    ----------
-    metric, channel : str
-        Metric and channel of the map.
-    data_range : dict
-        ``vmin`` / ``vmax`` of the scores (``score_map_ranges``).
-    score_map_opts : dict | None
-        The stream's ``score_maps`` entry of the global plotting options.  Plain values
-        apply to every score map; an entry named after a metric to that metric, where again
-        plain values apply to all its channels and an entry named after a channel (or a glob
-        pattern such as ``"q_*"``) to that channel only.  Any map option is accepted
-        (``colormap``, ``vmin``, ``vmax``, ``colors``, ``levels``, ``colorbar_scale``,
-        ``colorbar_label``...)::
-
-            score_maps:
-              colormap: "magma_r"       # every score map of the stream
-              rmse:
-                vmax: 5                 # rmse, all channels
-                2t: {vmin: 0, vmax: 3}  # rmse of 2t
-
-    Returns
-    -------
-    dict
-        ``scatter_plot`` map options; the more specific config entries win.
-    """
+def score_map_kwargs(metric: str, channel: str, data_range: dict, opts: dict | None = None) -> dict:
+    """Map options of one score map: the metric's default look, then the stream's
+    ``score_maps`` options (plain keys for all maps, ``<metric>:`` for one metric and
+    ``<metric>: {<channel or glob>: ...}`` for one channel; the more specific wins)."""
     vmin, vmax = data_range.get("vmin"), data_range.get("vmax")
-    if metric in _CENTRED_METRICS and vmin is not None and vmax is not None:
-        centre = _CENTRED_METRICS[metric]
-        half = max(abs(vmin - centre), abs(vmax - centre))
-        kwargs = {"vmin": centre - half, "vmax": centre + half, "colormap": _CENTRED_COLORMAP}
-    elif metric in _ERROR_METRICS:
-        lower = 0.0 if vmin is not None and vmin >= 0 else vmin
-        kwargs = {"vmin": lower, "vmax": vmax, "colormap": _ERROR_COLORMAP}
-    elif metric in _SKILL_METRICS:
-        kwargs = {"vmin": vmin, "vmax": vmax, "colormap": _SKILL_COLORMAP}
-    else:
-        kwargs = {"vmin": vmin, "vmax": vmax, "colormap": _DEFAULT_COLORMAP}
+    kwargs = {"vmin": vmin, "vmax": vmax, "colormap": "viridis"}
+    if metric in _CENTRES and vmin is not None and vmax is not None:
+        half = max(abs(vmin - _CENTRES[metric]), abs(vmax - _CENTRES[metric]))
+        kwargs = {"vmin": _CENTRES[metric] - half, "vmax": _CENTRES[metric] + half}
+        kwargs["colormap"] = "RdBu_r"
+    elif metric in _ERRORS:
+        kwargs |= {"vmin": 0.0 if vmin is not None and vmin >= 0 else vmin, "colormap": "YlOrRd"}
+    elif metric in _SKILLS:
+        kwargs["colormap"] = "YlOrRd_r"
     kwargs["colorbar_label"] = f"{metric} · {channel}"
-
-    opts = score_map_opts or {}
-    metric_opts = opts.get(metric)
-    metric_opts = metric_opts if isinstance(metric_opts, Mapping) else {}
-    kwargs |= {k: v for k, v in opts.items() if not isinstance(v, Mapping)}
-    kwargs |= {k: v for k, v in metric_opts.items() if not isinstance(v, Mapping)}
-    kwargs |= Plotter._match_glob_kwargs(metric_opts, channel)
-    return kwargs
+    opts = opts or {}
+    by_metric = opts.get(metric) if isinstance(opts.get(metric), Mapping) else {}
+    for level in (opts, by_metric):
+        kwargs |= {k: v for k, v in level.items() if not isinstance(v, Mapping)}
+    return kwargs | Plotter._match_glob_kwargs(by_metric, channel)
 
 
 def score_map_ranges(spatial: dict[str, dict[str, xr.DataArray]]) -> dict:
@@ -178,11 +139,8 @@ def plot_score_maps(
 
     score_ranges_dict = score_ranges if score_ranges is not None else score_map_ranges(spatial)
     stream_opts = (global_plotting_options or {}).get(stream) or {}
-    score_map_opts = stream_opts.get("score_maps") or {}
-    if isinstance(score_map_opts, oc.DictConfig):
-        score_map_opts = oc.OmegaConf.to_container(score_map_opts, resolve=True)
-    # the stream's map projection applies to its score maps too
-    if stream_opts.get("map_projection") is not None:
+    score_map_opts = dict(stream_opts.get("score_maps") or {})
+    if stream_opts.get("map_projection") is not None:  # applies to the score maps too
         score_map_opts = {"map_projection": stream_opts["map_projection"], **score_map_opts}
 
     regions = list(spatial)
@@ -261,7 +219,7 @@ def _score_map_tasks(
     run_id : str
         Run identification string, for the file names.
     score_map_opts : dict | None
-        The stream's ``score_maps`` plotting options (see ``score_map_kwargs``).
+        The stream's ``score_maps`` plotting options (``score_map_kwargs``).
 
     Returns
     -------
@@ -343,13 +301,12 @@ def _plot_score_map(
     matplotlib.use("Agg")
     plotter = Plotter(plotter_cfg, Path(output_basedir), stream)
     plotter.update_data_selection({"sample": None, "stream": stream, "forecast_step": fstep})
-    # as a DictConfig, like the options of the other maps (list options such as ``colors``)
     plotter.scatter_plot(
         data,
         Path(map_dir),
         channel,
         region,
         tag=tag,
-        map_kwargs=oc.OmegaConf.create(scores_cfg),
+        map_kwargs=oc.OmegaConf.create(scores_cfg),  # like the other maps' options
         title=title,
     )
