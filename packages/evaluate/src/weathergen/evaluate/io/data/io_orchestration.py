@@ -87,7 +87,7 @@ class IOState:
     )
     sample_labels: list[int] | None = None  # global sample indices for coordinate labeling
     target_source: AnemoiTargetSource | None = None  # if set, targets come from here, not zarr
-    group: str = "prediction"  # the zarr group read: "source" for the model input (step 0)
+    groups: tuple[str | None, ...] = ("prediction", "target")  # zarr groups (_read_sample)
 
     def get_sample_labels(self) -> list[int]:
         """Return global sample labels (falls back to local samples if not set)."""
@@ -268,7 +268,7 @@ def build_io_state(
     sample_labels: list[int] | None = None,
     target_source: AnemoiTargetSource | None = None,
     coords_meta: tuple | None = None,
-    group: str = "prediction",
+    groups: tuple[str | None, ...] = ("prediction", "target"),
 ) -> IOState:
     """Resolve all I/O parameters that are shared between the two impl paths.
 
@@ -280,7 +280,7 @@ def build_io_state(
 
     # ---- Read coordinates and channel names from zarr (once) ----
     if coords_meta is None:
-        coords_meta = _read_coords_and_meta(zarr_path, stream, fsteps[0], is_zip, group)
+        coords_meta = _read_coords_and_meta(zarr_path, stream, fsteps[0], is_zip, groups[0])
     coords, zarr_channels, _ = coords_meta
     read_channels: list[str] = zarr_channels if zarr_channels else all_channels
     channel_idxs: list[int] | None = None if zarr_channels else list(range(len(all_channels)))
@@ -324,7 +324,7 @@ def build_io_state(
         regridder=regridder,
         sample_labels=sample_labels,
         target_source=target_source,
-        group=group,
+        groups=groups,
     )
 
 
@@ -340,8 +340,7 @@ def _parallel_read(
     n_workers: int,
     backend: str,
     label: str,
-    read_target: bool = True,
-    group: str = "prediction",
+    groups: tuple[str | None, ...] = ("prediction", "target"),
 ) -> tuple[list, bool]:
     """Dispatch _read_sample over samples, with parallel→sequential fallback.
 
@@ -359,8 +358,7 @@ def _parallel_read(
         is_zip=is_zip,
         read_coords=need_coords,
         is_gridded=is_gridded,
-        read_target=read_target,
-        group=group,
+        groups=groups,
     )
 
     calls = [delayed(_read_sample)(sample=s, **kwargs) for s in samples]
@@ -509,7 +507,7 @@ def _assemble_substep(
         da_tar, da_pred, state.stream, state.channels, state.stream_cfg
     )
 
-    if state.is_gridded and state.group != "source":  # normalised: no unit to scale
+    if state.is_gridded and "source" not in state.groups:  # normalised: no unit to scale
         da_tar = add_lead_time_coord(da_tar)
         da_pred = add_lead_time_coord(da_pred)
         da_pred = scale_z_channels(da_pred, state.stream)
@@ -595,8 +593,7 @@ def get_data_dirstore(state: IOState) -> ReaderOutput:
             n_workers=n_workers,
             backend=state.backend,
             label=f"RUN {state.run_id} [rank {state.rank}] - {state.stream} fstep {fs}",
-            read_target=state.target_source is None,
-            group=state.group,
+            groups=state.groups,
         )
         if state.target_source is not None:
             _fill_external_targets(state, results)
@@ -675,8 +672,7 @@ def read_sample_calls(state: IOState) -> list:
         is_zip=state.is_zip,
         read_coords=not state.is_gridded,
         is_gridded=state.is_gridded,
-        read_target=state.target_source is None,
-        group=state.group,
+        groups=state.groups,
     )
     return [
         delayed(_read_sample)(sample=s, fsteps=[fs], **kwargs)

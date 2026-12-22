@@ -65,7 +65,7 @@ def _plot_single_sample(
     maps_config: dict,
     bias_config: dict,
     std_config: dict,
-    target_tag: str = "targets",
+    source: xr.DataArray | None = None,
 ) -> None:
     """Plot all maps/histograms of *plot_chs* for a single (fstep, sample) pair (loky worker)."""
     matplotlib.use("Agg")
@@ -77,9 +77,12 @@ def _plot_single_sample(
 
     data_selection = {"sample": sample, "stream": stream, "forecast_step": fstep}
 
-    # Prediction, target and bias maps are enabled independently.
+    # Prediction, target, bias and source maps are enabled independently.
     if plot_target:
-        plotter.create_maps_per_sample(tars, plot_chs, data_selection, target_tag, maps_cfg)
+        plotter.create_maps_per_sample(tars, plot_chs, data_selection, "targets", maps_cfg)
+
+    if source is not None:
+        plotter.create_maps_per_sample(source, plot_chs, data_selection, "source", maps_cfg)
 
     # Plot bias once if it doesn't carry an ensemble dimension,
     # otherwise it will be sliced per member inside the loop below.
@@ -295,13 +298,13 @@ def plot_data(
                     }
                 )
 
-    # the source: one per sample, at forecast step 0, drawn as the target of a task without
-    # predictions (by the chunk that has the first plotting step)
+    # the source: one per sample, at forecast step 0, drawn by the chunk that has the first
+    # plotting step
     first_fstep = reader.check_availability(stream, mode="plotting").fsteps[0]
     if tasks and "source" in spec.maps and first_fstep in available_data.fsteps:
         source = reader.get_data(
-            stream, available_data.samples, [0], available_data.channels, group="source"
-        ).target
+            stream, available_data.samples, channels=available_data.channels, source=True
+        ).source
         for sample in available_data.samples if source else []:
             das = {fs: select_samples(da, [sample]) for fs, da in source.items()}
             channels = next(iter(das.values())).channel.values.tolist()
@@ -309,15 +312,16 @@ def plot_data(
             tasks += [
                 tasks[0]
                 | {
-                    "tars": da.sel(channel=[channel]),
+                    "source": da.sel(channel=[channel]),
+                    "tars": None,
+                    "preds": None,
+                    "bias_data": None,
                     "sample": sample,
                     "fstep": fstep,
                     "plot_chs": [channel],
                     "ensemble": [],
-                    "plot_bias": False,
-                    "plot_target": True,
+                    "plot_target": False,
                     "maps_config": ranges,
-                    "target_tag": "source",
                 }
                 for fstep, da in das.items()
                 for channel in channels
