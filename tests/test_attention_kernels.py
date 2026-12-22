@@ -7,12 +7,19 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
-"""Attention dropout and deterministic mode of the flash attention blocks."""
+"""Attention dropout and deterministic mode of the torch attention backend."""
 
 import pytest
 import torch
 
 from weathergen.model import attention
+
+
+@pytest.fixture(autouse=True)
+def torch_backend():
+    attention.set_attention_backend("torch")
+    yield
+    attention.set_attention_backend("auto")
 
 
 def _skip_without(device):

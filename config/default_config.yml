@@ -83,6 +83,10 @@ pe_global_latlon: False
 
 with_mixed_precision: True
 with_flash_attention: True
+# kernels of the flash attention blocks: auto (FlashAttention-4 on sm_90 and newer if installed,
+# else torch's built-in kernels), fa4, or torch; only torch has attention dropout, and only in the
+# dense blocks (embeddings, global and forecast engines, latent heads)
+attention_backend: auto
 compile_model: False
 # compiles decoder blocks, about 1.2-1.3x faster AE training, no change to model or checkpoints
 compile_decoder: False

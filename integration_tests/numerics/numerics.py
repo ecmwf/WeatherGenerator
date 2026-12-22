@@ -57,6 +57,7 @@ This must run on a GPU node (flash attention is required):
 import argparse
 import dataclasses
 import functools
+import importlib.metadata
 import io
 import json
 import logging
@@ -67,7 +68,7 @@ import re
 import subprocess
 import sys
 import tempfile
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from pathlib import Path
 from unittest import mock
@@ -175,15 +176,29 @@ def _deterministic_kernels(enabled: bool = True):
     """
     Use deterministic kernels so that repeated runs of the same code are bitwise identical.
     The flash attention backward pass otherwise accumulates dq with atomics, which perturbs
-    single gradient elements beyond bf16 tolerance between runs.
+    single gradient elements beyond bf16 tolerance between runs. FlashAttention-4 has its own
+    flag for this and does not read torch's.
     """
     if not enabled:
         yield
         return
+    # attention.py imports the FlashAttention-4 functions at call time, so patching them works
+    patch_fa4 = nullcontext()
+    if _fa4_version() is not None:
+        import flash_attn.cute as fa4
+
+        patch_fa4 = mock.patch.multiple(
+            fa4,
+            **{
+                name: functools.partial(getattr(fa4, name), deterministic=True)
+                for name in ("flash_attn_func", "flash_attn_varlen_func")
+            },
+        )
     was_deterministic = torch.are_deterministic_algorithms_enabled()
     torch.use_deterministic_algorithms(True)
     try:
-        yield
+        with patch_fa4:
+            yield
     finally:
         torch.use_deterministic_algorithms(was_deterministic)
 
@@ -548,6 +563,13 @@ def _nbytes(tensors) -> int:
     return 0
 
 
+def _fa4_version() -> str | None:
+    try:
+        return importlib.metadata.version("flash-attn-4")
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
 def _environment() -> dict:
     try:
         commit = subprocess.run(
@@ -562,6 +584,7 @@ def _environment() -> dict:
         "commit": commit,
         "torch": torch.__version__,
         "cuda": torch.version.cuda,
+        "flash_attn": _fa4_version(),
         "gpu": torch.cuda.get_device_name(),
         "date": datetime.now().isoformat(timespec="seconds"),
     }
