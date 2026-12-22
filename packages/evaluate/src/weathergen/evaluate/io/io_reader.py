@@ -11,7 +11,7 @@
 import logging
 import re
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 import omegaconf as oc
@@ -35,10 +35,13 @@ class ReaderOutput:
         Dictionary of xarray Datasets for targets, indexed by forecast step.
     prediction : dict[str, xr.Dataset]
         Dictionary of xarray Datasets for predictions, indexed by forecast step.
+    source : dict[str, xr.Dataset]
+        Dictionary of xarray Datasets for the model input, indexed by forecast step.
     """
 
-    target: dict[str, xr.Dataset]
-    prediction: dict[str, xr.Dataset]
+    target: dict[str, xr.Dataset] = field(default_factory=dict)
+    prediction: dict[str, xr.Dataset] = field(default_factory=dict)
+    source: dict[str, xr.Dataset] = field(default_factory=dict)
 
     def subset(self, samples: list[int], fsteps: list[int] | None = None) -> "ReaderOutput":
         """
@@ -57,7 +60,7 @@ class ReaderOutput:
             Views of the arrays when the samples kept are contiguous, copies otherwise.
         """
         subset = {}
-        for name, by_fstep in (("target", self.target), ("prediction", self.prediction)):
+        for name, by_fstep in vars(self).items():
             subset[name] = {}
             for fstep, da in by_fstep.items():
                 if fsteps is not None and fstep not in fsteps:

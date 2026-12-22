@@ -79,26 +79,25 @@ class DeriveChannels:
             _logger.debug(f"Skipping {level}ff calculation - unsupported data format")
             return None
 
-    def get_channel(self, data_tars, data_preds, tag, level, calc_func) -> None:
+    def get_channel(self, das: dict, tag, level, calc_func) -> dict:
         """
-        Add a new channel data to both target and prediction datasets.
+        Add a new channel to the DataArray of every zarr group.
 
         This method computes new channel values using given calculations methods
-        and appends them as a new channel to both self.data_tars and self.data_preds.
-        If the calculation returns None, the original datasets are preserved unchanged.
+        and appends them as a new channel to each DataArray of *das*.
+        If the calculation returns None, the original DataArray is preserved unchanged.
 
         The method updates:
-        - data_tars: Target dataset with added 10ff channel
-        - data_preds: Prediction dataset with added 10ff channel
-        - self.channels: Channel list with '10ff' added
+        - das: per zarr group, the DataArray with the added channel
+        - self.channels: Channel list with the new channel added
 
         Returns:
-            None
+            dict: per zarr group, the updated DataArray
         """
 
-        data_updated = []
+        data_updated = {}
 
-        for data in [data_tars, data_preds]:
+        for group, data in das.items():
             new_channel = calc_func(data, level)
 
             if new_channel is not None:
@@ -110,21 +109,16 @@ class DeriveChannels:
                     dim="channel",
                 )
 
-                data_updated.append(conc)
+                data_updated[group] = conc
 
                 self.channels = self.channels + ([tag] if tag not in self.channels else [])
 
             else:
-                data_updated.append(data)
+                data_updated[group] = data
 
-        data_tars, data_preds = data_updated
-        return data_tars, data_preds
+        return data_updated
 
-    def get_derived_channels(
-        self,
-        data_tars: xr.DataArray,
-        data_preds: xr.DataArray,
-    ) -> tuple[xr.DataArray, xr.DataArray, list]:
+    def get_derived_channels(self, das: dict[str, xr.DataArray]) -> tuple[dict, list]:
         """
         Derive channels from available channels in the data.
 
@@ -137,15 +131,13 @@ class DeriveChannels:
 
         Parameters
         ----------
-        data_tars : xr.DataArray
-            Target dataset.
-        data_preds : xr.DataArray
-            Prediction dataset.
+        das : dict[str, xr.DataArray]
+            Per zarr group, the DataArray.
 
         Returns
         -------
-        tuple[xr.DataArray, xr.DataArray, list]
-            Updated targets, predictions and the (possibly extended) channel list.
+        tuple[dict, list]
+            The updated DataArrays and the (possibly extended) channel list.
         """
         # Collect explicit tags from config …
         tags_to_derive: list[str] = list(self.stream_cfg.get("derive_channels", []))
@@ -158,22 +150,20 @@ class DeriveChannels:
                     tags_to_derive.append(ch)
 
         if not tags_to_derive:
-            return data_tars, data_preds, self.channels
+            return das, self.channels
 
         for tag in tags_to_derive:
             if tag not in self.available_channels:
                 match = re.search(r"(\d+)", tag)
                 level = match.group() if match else None
                 if tag == f"{level}ff":
-                    data_tars, data_preds = self.get_channel(
-                        data_tars, data_preds, tag, level, self.calc_xxff_channel
-                    )
+                    das = self.get_channel(das, tag, level, self.calc_xxff_channel)
             else:
                 _logger.debug(
                     f"Calculation of {tag} is skipped because it is included "
                     "in the available channels..."
                 )
-        return data_tars, data_preds, self.channels
+        return das, self.channels
 
 
 def scale_z_channels(data: xr.DataArray, stream: str) -> xr.DataArray:

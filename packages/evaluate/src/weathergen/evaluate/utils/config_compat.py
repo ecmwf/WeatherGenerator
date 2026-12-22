@@ -19,7 +19,7 @@ _logger = logging.getLogger(__name__)
 
 # ── Supported values ─────────────────────────────────────────────────────────
 
-MAP_KINDS = ("predictions", "target", "bias")
+MAP_KINDS = ("predictions", "target", "bias", "source")
 PLOT_FORMATS = ("image", "video")
 # data_plots histogram entries -> histogram kinds they produce
 HISTOGRAM_ENTRIES = {

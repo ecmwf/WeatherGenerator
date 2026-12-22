@@ -87,6 +87,7 @@ class IOState:
     )
     sample_labels: list[int] | None = None  # global sample indices for coordinate labeling
     target_source: AnemoiTargetSource | None = None  # if set, targets come from here, not zarr
+    groups: tuple[str, ...] = ("prediction", "target")  # zarr groups (_read_sample)
 
     def get_sample_labels(self) -> list[int]:
         """Return global sample labels (falls back to local samples if not set)."""
@@ -267,6 +268,7 @@ def build_io_state(
     sample_labels: list[int] | None = None,
     target_source: AnemoiTargetSource | None = None,
     coords_meta: tuple | None = None,
+    groups: tuple[str, ...] = ("prediction", "target"),
 ) -> IOState:
     """Resolve all I/O parameters that are shared between the two impl paths.
 
@@ -278,7 +280,7 @@ def build_io_state(
 
     # ---- Read coordinates and channel names from zarr (once) ----
     if coords_meta is None:
-        coords_meta = _read_coords_and_meta(zarr_path, stream, fsteps[0], is_zip)
+        coords_meta = _read_coords_and_meta(zarr_path, stream, fsteps[0], is_zip, groups[0])
     coords, zarr_channels, _ = coords_meta
     read_channels: list[str] = zarr_channels if zarr_channels else all_channels
     channel_idxs: list[int] | None = None if zarr_channels else list(range(len(all_channels)))
@@ -322,6 +324,7 @@ def build_io_state(
         regridder=regridder,
         sample_labels=sample_labels,
         target_source=target_source,
+        groups=groups,
     )
 
 
@@ -337,7 +340,7 @@ def _parallel_read(
     n_workers: int,
     backend: str,
     label: str,
-    read_target: bool = True,
+    groups: tuple[str, ...] = ("prediction", "target"),
 ) -> tuple[list, bool]:
     """Dispatch _read_sample over samples, with parallel→sequential fallback.
 
@@ -355,7 +358,7 @@ def _parallel_read(
         is_zip=is_zip,
         read_coords=need_coords,
         is_gridded=is_gridded,
-        read_target=read_target,
+        groups=groups,
     )
 
     calls = [delayed(_read_sample)(sample=s, **kwargs) for s in samples]
@@ -391,13 +394,13 @@ def _extract_init_times(
     """
     si_list = []
     for i in range(len(samples)):
-        si = results[i][3].get("source_interval", {})
+        si = results[i][2].get("source_interval", {})
         last_str = si.get("end", None)
         if last_str is not None:
             si_list.append(np.datetime64(last_str, "ns"))
         elif offset is not None:
             # Fallback: infer init_time from the first valid_time minus 1h
-            time_entry = results[i][2][0] if results[i][2] else []
+            time_entry = results[i][1][0] if results[i][1] else []
             if len(time_entry) > 0:
                 first_vt = np.datetime64(time_entry[0], "ns")
                 si_list.append(first_vt - offset)
@@ -407,9 +410,10 @@ def _extract_init_times(
 
 
 def _fill_external_targets(state: IOState, results: list) -> None:
-    """Fill the targets of worker *results* (left ``None``) from ``state.target_source``."""
+    """Add the targets to worker *results* (read without them) from ``state.target_source``."""
     requests = []
-    for ri, (preds_all, _, times_all, meta) in enumerate(results):
+    for ri, (data_all, times_all, meta) in enumerate(results):
+        data_all["target"] = [None] * len(data_all["prediction"])
         k = 0
         for fi, n_sub in enumerate(meta["n_substeps"]):
             for si in range(n_sub):
@@ -417,23 +421,22 @@ def _fill_external_targets(state: IOState, results: list) -> None:
                 times = (
                     times_all[fi][si] if state.is_gridded and len(times_all[fi]) else times_all[fi]
                 )
-                requests.append(TargetRequest(ri, k, len(preds_all[k]), times))
+                requests.append(TargetRequest(ri, k, len(data_all["prediction"][k]), times))
                 k += 1
     targets = state.target_source.fill_targets(requests, state.read_channels)
     for req, target in zip(requests, targets, strict=True):
-        results[req.result_idx][1][req.target_idx] = target
+        results[req.result_idx][0]["target"][req.target_idx] = target
 
 
 def _assemble_substep(
     state: IOState,
     results: list,
-    tars_list: list[NDArray],
-    preds_list: list[NDArray],
+    arrays: dict[str, list[NDArray]],
     per_sample_valid_times: list,
     init_times: NDArray,
     forecast_step_val: int,
-    fstep_idx: int,  # index into results[i][2] for scatter obs_times
-) -> tuple[xr.DataArray, xr.DataArray]:
+    fstep_idx: int,  # index into results[i][1] for scatter obs_times
+) -> dict[str, xr.DataArray]:
     """Build and post-process (select, scale, add lead_time) one sub-step's DataArrays.
     Parameters
     ----------
@@ -441,32 +444,28 @@ def _assemble_substep(
         The shared I/O state.
     results
         The per-sample raw results from _parallel_read, needed for scatter coords and obs_times.
-    tars_list
-        List of target arrays for this sub-step, one per sample.
-    preds_list
-        List of prediction arrays for this sub-step, one per sample.
+    arrays
+        Per zarr group, the arrays of this sub-step, one per sample.
     per_sample_valid_times
-        List of valid_time for each sample, aligned with tars_list and preds_list.
+        List of valid_time for each sample, aligned with the arrays.
     init_times
-        Array of initialisation times for each sample, aligned with tars_list and preds_list.
+        Array of initialisation times for each sample, aligned with the arrays.
     forecast_step_val
         The forecast step value to assign to the output DataArrays (either fs or fstep_counter
         depending on whether this sub-step is split from a larger fstep or not).
     fstep_idx
-        The index into results[i][2] to extract the obs_time for this sub-step when
+        The index into results[i][1] to extract the obs_time for this sub-step when
         building scatter DataArrays.  For gridded DataArrays this is always 0 since
         there's only one valid_time per fstep.
     Returns
     -------
-    tuple[xr.DataArray, xr.DataArray]
-        The assembled and post-processed target and prediction DataArrays for this
-        sub-step, ready for channel selection, scaling, and (for gridded) regridding.
+    dict[str, xr.DataArray]
+        Per zarr group, the assembled and post-processed DataArray of this sub-step.
 
     """
     if state.is_gridded:
-        da_tar, da_pred = build_gridded_dataarrays(
-            tars_list,
-            preds_list,
+        das = build_gridded_dataarrays(
+            arrays,
             state.samples,
             state.read_channels,
             state.lat,
@@ -481,14 +480,13 @@ def _assemble_substep(
     else:
         # meta["coords"] is a list[NDArray | None] with one entry per fstep.
         # Extract the coords for the current fstep_idx from each sample's result.
-        all_coords_lists = [results[i][3].get("coords", []) for i in range(len(state.samples))]
+        all_coords_lists = [results[i][2].get("coords", []) for i in range(len(state.samples))]
         per_sample_coords = [
             (cl[fstep_idx] if cl and fstep_idx < len(cl) else None) for cl in all_coords_lists
         ]
-        per_sample_obs_times = [results[i][2][fstep_idx] for i in range(len(state.samples))]
-        da_tar, da_pred = build_scatter_dataarrays(
-            tars_list,
-            preds_list,
+        per_sample_obs_times = [results[i][1][fstep_idx] for i in range(len(state.samples))]
+        das = build_scatter_dataarrays(
+            arrays,
             state.get_sample_labels(),
             state.read_channels,
             per_sample_valid_times,
@@ -500,24 +498,23 @@ def _assemble_substep(
             per_sample_obs_times=per_sample_obs_times,
         )
 
-    da_tar, da_pred = select_channels(
-        da_tar, da_pred, state.stream, state.channels, state.stream_cfg
-    )
+    das = select_channels(das, state.stream, state.channels, state.stream_cfg)
 
     if state.is_gridded:
-        da_tar = add_lead_time_coord(da_tar)
-        da_pred = add_lead_time_coord(da_pred)
-        da_pred = scale_z_channels(da_pred, state.stream)
-        da_tar = scale_z_channels(da_tar, state.stream)
+        das = {g: add_lead_time_coord(da) for g, da in das.items()}
+        # the source is stored normalised: no unit to convert
+        das = {
+            g: scale_z_channels(da, state.stream) if g != "source" else da for g, da in das.items()
+        }
 
-    return da_tar, da_pred
+    return das
 
 
 def _collect_substep_valid_times(results: list, n_sub: int, sub_idx: int, fstep_idx: int) -> list:
     """Extract per-sample valid_times for one sub-step."""
     per_sample_valid_times = []
     for i in range(len(results)):
-        time_entry = results[i][2][fstep_idx]
+        time_entry = results[i][1][fstep_idx]
         if n_sub > 1 and sub_idx < len(time_entry):
             per_sample_valid_times.append(np.datetime64(time_entry[sub_idx], "ns"))
         elif len(time_entry) > 0:
@@ -527,25 +524,17 @@ def _collect_substep_valid_times(results: list, n_sub: int, sub_idx: int, fstep_
     return per_sample_valid_times
 
 
-def _store_substep(
-    da_tar: xr.DataArray,
-    da_pred: xr.DataArray,
-    n_sub: int,
-    label: int,
-    da_tars_dict: dict,
-    da_preds_dict: dict,
-) -> None:
-    """Store one sub-step into the output dicts under its forecast-step *label*.
+def _store_substep(das: dict[str, xr.DataArray], n_sub: int, label: int, out: dict) -> None:
+    """Store one sub-step into the output dicts (``out[group]``) under its forecast-step *label*.
 
     Sub-step ``i`` of forecast step ``fs`` is labelled ``(fs - 1) * n_sub + i + 1``: the
     same label whichever forecast steps are loaded with it, so the chunks of a chunked
     evaluation merge (``build_scoring_chunk_tasks``).  Without sub-steps the label is ``fs``.
     """
-    if n_sub > 1:
-        da_tar = da_tar.assign_coords(forecast_step=label)
-        da_pred = da_pred.assign_coords(forecast_step=label)
-    da_tars_dict[label] = da_tar
-    da_preds_dict[label] = da_pred
+    for group, da in das.items():
+        out.setdefault(group, {})[label] = (
+            da.assign_coords(forecast_step=label) if n_sub > 1 else da
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -566,8 +555,7 @@ def get_data_dirstore(state: IOState) -> ReaderOutput:
         f"(workers={state.n_workers}, backend={state.backend})..."
     )
 
-    da_tars_dict: dict = {}
-    da_preds_dict: dict = {}
+    out: dict = {}
     n_sub_stream: int | None = None
     init_times: NDArray | None = None
     n_workers = state.n_workers
@@ -590,7 +578,7 @@ def get_data_dirstore(state: IOState) -> ReaderOutput:
             n_workers=n_workers,
             backend=state.backend,
             label=f"RUN {state.run_id} [rank {state.rank}] - {state.stream} fstep {fs}",
-            read_target=state.target_source is None,
+            groups=state.groups,
         )
         if state.target_source is not None:
             _fill_external_targets(state, results)
@@ -601,10 +589,10 @@ def get_data_dirstore(state: IOState) -> ReaderOutput:
         if init_times is None:
             init_times = _extract_init_times(results, state.samples, state.offset)
 
-        n_sub = results[0][3]["n_substeps"][0]
+        n_sub = results[0][2]["n_substeps"][0]
         n_sub_stream = n_sub_stream or n_sub
         # the sub-step labels (_store_substep) hold only with as many sub-steps everywhere
-        if any(r[3]["n_substeps"][0] != n_sub_stream for r in results):
+        if any(r[2]["n_substeps"][0] != n_sub_stream for r in results):
             raise ValueError(
                 f"RUN {state.run_id} - {state.stream}: forecast step {fs} does not have "
                 f"{n_sub_stream} sub-steps in every sample; sub-steps must be the same in "
@@ -612,23 +600,21 @@ def get_data_dirstore(state: IOState) -> ReaderOutput:
             )
 
         for sub_idx in range(n_sub):
-            tars_list = [results[i][1][sub_idx] for i in range(len(state.samples))]
-            preds_list = [results[i][0][sub_idx] for i in range(len(state.samples))]
+            arrays = {g: [r[0][g][sub_idx] for r in results] for g in results[0][0]}
             per_sample_valid_times = _collect_substep_valid_times(results, n_sub, sub_idx, 0)
 
             label = (int(fs) - 1) * n_sub + sub_idx + 1
-            da_tar, da_pred = _assemble_substep(
+            das = _assemble_substep(
                 state,
                 results,
-                tars_list,
-                preds_list,
+                arrays,
                 per_sample_valid_times,
                 init_times,
                 label,
                 0,
             )
-            del tars_list, preds_list
-            _store_substep(da_tar, da_pred, n_sub, label, da_tars_dict, da_preds_dict)
+            del arrays
+            _store_substep(das, n_sub, label, out)
 
         del results
 
@@ -637,9 +623,9 @@ def get_data_dirstore(state: IOState) -> ReaderOutput:
 
     _logger.info(
         f"RUN {state.run_id} [rank {state.rank}] - {state.stream}: I/O complete. "
-        f"{len(da_tars_dict)} forecast entries loaded."
+        f"{len(next(iter(out.values()), {}))} forecast entries loaded."
     )
-    return ReaderOutput(target=da_tars_dict, prediction=da_preds_dict)
+    return ReaderOutput(**out)
 
 
 # ---------------------------------------------------------------------------
@@ -669,7 +655,7 @@ def read_sample_calls(state: IOState) -> list:
         is_zip=state.is_zip,
         read_coords=not state.is_gridded,
         is_gridded=state.is_gridded,
-        read_target=state.target_source is None,
+        groups=state.groups,
     )
     return [
         delayed(_read_sample)(sample=s, fsteps=[fs], **kwargs)
@@ -729,17 +715,16 @@ def get_data_zipstore(state: IOState, flat_results: list | None = None) -> Reade
         state.offset,
     )
 
-    da_tars_dict: dict = {}
-    da_preds_dict: dict = {}
+    out: dict = {}
     n_sub_stream: int | None = None
 
     for fi, fs in enumerate(state.fsteps):
         # Each (sample, fstep) result has n_substeps for that single fstep
-        n_sub = flat_results[fi][3]["n_substeps"][0]  # from first sample
+        n_sub = flat_results[fi][2]["n_substeps"][0]  # from first sample
         n_sub_stream = n_sub_stream or n_sub
         # the sub-step labels (_store_substep) hold only with as many sub-steps everywhere
         if any(
-            flat_results[si * n_fsteps + fi][3]["n_substeps"][0] != n_sub_stream
+            flat_results[si * n_fsteps + fi][2]["n_substeps"][0] != n_sub_stream
             for si in range(len(state.samples))
         ):
             raise ValueError(
@@ -749,16 +734,17 @@ def get_data_zipstore(state: IOState, flat_results: list | None = None) -> Reade
             )
 
         for sub_idx in range(n_sub):
-            tars_list = [
-                flat_results[si * n_fsteps + fi][1][sub_idx] for si in range(len(state.samples))
+            # Build a per-sample results list compatible with _assemble_substep
+            per_sample_results = [
+                flat_results[si * n_fsteps + fi] for si in range(len(state.samples))
             ]
-            preds_list = [
-                flat_results[si * n_fsteps + fi][0][sub_idx] for si in range(len(state.samples))
-            ]
+            arrays = {
+                g: [r[0][g][sub_idx] for r in per_sample_results] for g in per_sample_results[0][0]
+            }
             per_sample_valid_times = []
             for si in range(len(state.samples)):
                 res = flat_results[si * n_fsteps + fi]
-                time_entry = res[2][0]  # single fstep → index 0
+                time_entry = res[1][0]  # single fstep → index 0
                 if n_sub > 1 and sub_idx < len(time_entry):
                     per_sample_valid_times.append(np.datetime64(time_entry[sub_idx], "ns"))
                 elif len(time_entry) > 0:
@@ -767,22 +753,17 @@ def get_data_zipstore(state: IOState, flat_results: list | None = None) -> Reade
                     per_sample_valid_times.append(np.datetime64("NaT", "ns"))
 
             label = (int(fs) - 1) * n_sub + sub_idx + 1
-            # Build a per-sample results list compatible with _assemble_substep
-            per_sample_results = [
-                flat_results[si * n_fsteps + fi] for si in range(len(state.samples))
-            ]
-            da_tar, da_pred = _assemble_substep(
+            das = _assemble_substep(
                 state,
                 per_sample_results,
-                tars_list,
-                preds_list,
+                arrays,
                 per_sample_valid_times,
                 init_times,
                 label,
                 0,  # fstep_idx is always 0 since each result has a single fstep
             )
-            del tars_list, preds_list
-            _store_substep(da_tar, da_pred, n_sub, label, da_tars_dict, da_preds_dict)
+            del arrays
+            _store_substep(das, n_sub, label, out)
 
     del flat_results
 
@@ -791,6 +772,6 @@ def get_data_zipstore(state: IOState, flat_results: list | None = None) -> Reade
 
     _logger.debug(
         f"RUN {state.run_id} [rank {state.rank}] - {state.stream}: ZipStore-parallel I/O complete. "
-        f"{len(da_tars_dict)} forecast entries loaded."
+        f"{len(next(iter(out.values()), {}))} forecast entries loaded."
     )
-    return ReaderOutput(target=da_tars_dict, prediction=da_preds_dict)
+    return ReaderOutput(**out)

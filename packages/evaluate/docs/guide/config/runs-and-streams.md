@@ -158,6 +158,10 @@ sub-steps.
 
 Maps and histograms, and their videos, are drawn separately for each run.
 
+The `source` maps show the input of the model for each plotting sample, if the Zarr output has it.
+Gridded streams have one map per sub-step, labelled up to forecast step 0; observations have one map.
+The values are normalised, so the plotting options of the stream are not used for these maps.
+
 The time series have one figure per initialisation time, with every run that has a plotting sample
 starting at that time:
 
@@ -171,7 +175,7 @@ different forecast steps: the line of a shorter run stops earlier.
 
 | Entry | Options | Runs in a figure | Produces |
 |-------|---------|------------------|----------|
-| `maps` | map kind -> formats (`predictions`, `target`, `bias`) | One | 2D scatter maps. |
+| `maps` | map kind -> formats (`predictions`, `target`, `bias`, `source`) | One | 2D scatter maps. |
 | `histograms` | formats (default `[image]`) | One | Target vs prediction histograms. |
 | `histograms_per_sample` | formats (default `[image]`) | One | One histogram per sample. |
 | `histograms_across_samples` | formats (default `[image]`) | One | One histogram across the `sample` subset of the plotting block (not the scoring samples), per forecast step; its statistics panel is read off the binned counts. |
