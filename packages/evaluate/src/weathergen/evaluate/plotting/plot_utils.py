@@ -303,6 +303,7 @@ class DefaultMarkerSize:
         density_threshold: int = 200_000,
         fill_factor: float = 1.8,
         max_size: float = 4.0,
+        area_fraction: float = 1.0,
     ) -> float | NDArray:
         """Compute marker size adapting to point density and figure area.
 
@@ -331,17 +332,19 @@ class DefaultMarkerSize:
             Multiplier for the area-per-point ratio.
         max_size : float
             Upper clamp for the auto-computed base size.
+        area_fraction : float
+            Fraction of the globe the map shows: markers grow with the zoom.
 
         Returns
         -------
         float or np.ndarray
             Marker size(s) ready to pass to ``ax.scatter(s=...)``.
         """
-        if n_points >= density_threshold:
-            fig_area_pt2 = (fig_width_in * 72) * (fig_height_in * 72)
-            base = float(np.clip(fig_area_pt2 / n_points * fill_factor, 0.05, max_size))
+        fill = (fig_width_in * 72) * (fig_height_in * 72) / n_points * fill_factor
+        if n_points / area_fraction >= density_threshold:
+            base = float(np.clip(fill, 0.05, max_size / area_fraction))
         else:
-            base = stream_default
+            base = float(min(stream_default / area_fraction, max(fill, stream_default)))
 
         return cls.compute_marker_size(base, scale, lat)
 

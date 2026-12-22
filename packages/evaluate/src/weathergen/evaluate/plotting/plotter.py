@@ -16,6 +16,7 @@ from pathlib import Path
 
 import cartopy
 import cartopy.crs as ccrs
+import cartopy.feature as cfeature
 import matplotlib as mpl
 import matplotlib.pyplot as plt
 import numpy as np
@@ -79,14 +80,36 @@ logging.getLogger("matplotlib.category").setLevel(logging.ERROR)
 
 _logger.debug(f"Taking cartopy paths from {work_dir}")
 
-# Score maps use a continuous blue->red colormap (no diverging white midpoint,
-# unlike "coolwarm") so mid-range score values stay visually distinguishable.
-# The endpoints are coolwarm's own muted blue/red, just interpolated directly
-# instead of through coolwarm's near-white middle.
-SCORE_MAP_CMAP = mpl.colors.LinearSegmentedColormap.from_list(
-    "score_maps_blue_red",
-    [(0.2298057, 0.298717966, 0.753683153), (0.705673158, 0.01555616, 0.150232812)],
-)
+
+def _map_frame(proj, lon, lat, regionname: str | None, conformal: bool):
+    """Projection, extent (None: whole globe), width / height and area fraction of a map.
+
+    A map is framed on its points.  Limited-area data plotted for "global" (e.g. CERRA)
+    and *conformal* maps get a Lambert conformal projection centred on the data.
+    """
+    lon = np.mod(np.asarray(lon, dtype=float) + 180, 360) - 180
+    if np.ptp(lon) > 180:  # a domain across the antimeridian
+        lon = np.mod(lon, 360)
+    lat = np.asarray(lat, dtype=float)
+    if regionname == "global" and np.ptp(lon) > 300 and np.ptp(lat) > 100:
+        (x0, x1), (y0, y1) = proj.x_limits, proj.y_limits
+        return proj, None, (x1 - x0) / (y1 - y0), 1.0
+    if regionname == "global" or conformal:
+        proj = ccrs.PlateCarree()
+        if conformal and np.ptp(lon) < 180 and lat.min() * lat.max() > 0:
+            south, north = lat.min(), lat.max()
+            proj = ccrs.LambertConformal(
+                central_longitude=(lon.min() + lon.max()) / 2,
+                central_latitude=(south + north) / 2,
+                standard_parallels=(south + (north - south) / 6, north - (north - south) / 6),
+                cutoff=south - 5 if north > 0 else north + 5,
+            )
+    xy = proj.transform_points(ccrs.PlateCarree(), lon, lat)[:, :2]
+    (x0, y0), (x1, y1) = np.nanmin(xy, axis=0), np.nanmax(xy, axis=0)
+    dx, dy = 0.015 * (x1 - x0), 0.015 * (y1 - y0)
+    area = np.deg2rad(np.ptp(lon)) * np.ptp(np.sin(np.deg2rad(lat))) / (4 * np.pi)
+    aspect = float(np.clip((x1 - x0) / max(y1 - y0, 1e-9), 0.4, 6.5))
+    return proj, [x0 - dx, x1 + dx, y0 - dy, y1 + dy], aspect, float(np.clip(area, 1e-4, 1))
 
 
 class Plotter:
@@ -569,6 +592,8 @@ class Plotter:
             "use_datashader": kw.pop("use_datashader", False),
             "levels": kw.pop("levels", None),
             "colorbar_scale": kw.pop("colorbar_scale", "linear"),
+            "colorbar_label": kw.pop("colorbar_label", None),
+            "map_projection": kw.pop("map_projection", "auto"),
             # HEALPix grid
             "add_healpix_grid": kw.pop("add_healpix_grid", False),
             "healpix_nside": kw.pop("healpix_nside", 4),
@@ -598,9 +623,6 @@ class Plotter:
             The resolved colormap.
         """
 
-        # Score maps always use a continuous blue->red colormap (overrides config)
-        if str(tag).startswith("score_maps"):
-            return SCORE_MAP_CMAP
         # Bias maps always use coolwarm for visual consistency (overrides config)
         if str(tag).startswith("bias"):
             return plt.get_cmap("coolwarm")
@@ -853,6 +875,7 @@ class Plotter:
 
         return "_".join(filter(None, parts))
 
+    @mpl.rc_context({"font.sans-serif": ["Arial", "Helvetica", "Nimbus Sans", "DejaVu Sans"]})
     def scatter_plot(
         self,
         data: xr.DataArray,
@@ -896,12 +919,6 @@ class Plotter:
             f"lon {data['lon'].shape}, lat {data['lat'].shape}, data {data.shape}."
         )
 
-        # Pick figure size: for dense grids (>=200 K points) use a larger
-        # canvas so fine structure is visible; sparse grids use the default.
-        figsize = self.fig_size
-        if figsize is None and data.size >= 200_000:
-            figsize = (16, 8)
-
         proj = ccrs.PlateCarree()
         if regionname:
             try:
@@ -912,15 +929,29 @@ class Plotter:
                 # If regionname isn't in the library, fall back to PlateCarree
                 _logger.warning(f"Region '{regionname}' not found in library, using PlateCarree.")
                 proj = ccrs.PlateCarree()
+        conformal = opts["map_projection"] == "conformal" or (
+            opts["map_projection"] == "auto" and regionname == "global"
+        )
+        proj, extent, aspect, area = _map_frame(
+            proj, data["lon"].values, data["lat"].values, regionname, conformal
+        )
+        width = self.fig_size[0] if self.fig_size else 183 / 25.4
+        height = min(width / aspect, width)  # tall maps are narrowed instead
+        figsize = (height * aspect, height + (1.05 if extent else 0.75))
         fig = plt.figure(figsize=figsize, dpi=self.dpi_val, constrained_layout=True)
         ax = fig.add_subplot(1, 1, 1, projection=proj)
         try:
-            ax.coastlines(linewidth=0.3)
+            ax.coastlines("50m" if extent else "110m", linewidth=0.4, color="0.15")
+            if extent:
+                borders = ("cultural", "admin_0_boundary_lines_land", "10m")
+                ax.add_feature(
+                    cfeature.NaturalEarthFeature(*borders), fc="none", ec="0.45", lw=0.25
+                )
         except Exception:
             _logger.warning("Could not add coastlines to plot; continuing without them.")
 
         for spine in ax.spines.values():
-            spine.set_linewidth(0.3)
+            spine.set_linewidth(0.5)
 
         if opts["vmin"] is None or opts["vmax"] is None:
             valid_vals = data.values[np.isfinite(data.values)]
@@ -935,18 +966,10 @@ class Plotter:
         opts["cmap"] = self._resolve_cmap(opts, tag)
         opts["norm"] = self._resolve_norm(opts, tag)
 
-        if regionname == "global":
+        if extent is None:
             ax.set_global()
         else:
-            ax.set_extent(
-                [
-                    data["lon"].min().item(),
-                    data["lon"].max().item(),
-                    data["lat"].min().item(),
-                    data["lat"].max().item(),
-                ],
-                crs=ccrs.PlateCarree(),
-            )
+            ax.set_extent(extent, crs=proj)
 
         # render points
         if opts["use_datashader"] and HAS_DATASHADER:
@@ -966,6 +989,7 @@ class Plotter:
                 stream_default=opts["marker_size_base"],
                 scale=opts["scale_marker_size"],
                 lat=data["lat"],
+                area_fraction=area,
             )
 
             self._render_scatter(
@@ -983,20 +1007,36 @@ class Plotter:
             )
             ax.add_collection(lc)
         else:
-            ax.gridlines(draw_labels=False, linestyle="--", color="gray", linewidth=0.6, alpha=0.7)
+            # faint graticule, labelled on regional maps
+            gl = ax.gridlines(
+                draw_labels=bool(extent),
+                x_inline=False,
+                y_inline=False,
+                color="0.6",
+                linewidth=0.25,
+                alpha=0.6,
+            )
+            gl.top_labels = gl.right_labels = gl.rotate_labels = False
+            gl.xlabel_style = gl.ylabel_style = {"size": 6.5, "color": "0.3"}
 
+        vals = data.values[np.isfinite(data.values)]
+        low = vals.size and opts["norm"].vmin is not None and vals.min() < opts["norm"].vmin
+        high = vals.size and opts["norm"].vmax is not None and vals.max() > opts["norm"].vmax
         cbar = plt.colorbar(
             mpl.cm.ScalarMappable(norm=opts["norm"], cmap=opts["cmap"]),
             ax=ax,
-            fraction=0.03,
-            pad=0.02,
-            shrink=0.6,
+            shrink=0.55,
+            aspect=35,
+            pad=0.04 if extent else 0.02,
             orientation="horizontal",
+            extend={(0, 0): "neither", (1, 0): "min", (0, 1): "max"}.get((low, high), "both"),
         )
-        cbar.set_label(f"Variable: {varname}", fontsize="x-small")
-        cbar.ax.tick_params(labelsize="xx-small")
-        cbar.outline.set_linewidth(0.3)
-        plt.title(title, fontsize="small")
+        units = data.attrs.get("units")
+        label = opts["colorbar_label"] or str(varname)
+        cbar.set_label(f"{label} ({units})" if units else label, fontsize=7)
+        cbar.ax.tick_params(labelsize=6.5, width=0.4, length=2.5)
+        cbar.outline.set_linewidth(0.4)
+        plt.title(title, fontsize=8, loc="left")
 
         # save
         name = self._build_map_filename(varname, regionname, tag, data)

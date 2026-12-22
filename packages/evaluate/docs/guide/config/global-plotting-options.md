@@ -16,7 +16,7 @@ Applied to all runs. Stream-level blocks inside this section allow per-stream ov
 | `n_bins` | int | yes | `50` | Number of bins used in histogram plots. |
 | `log_x` | bool | yes | `false` | Log scale on the x-axis of histogram plots. |
 | `log_y` | bool | yes | `false` | Log scale on the y-axis of histogram plots. |
-| `fig_size` | [float, float] | yes | `null` | Figure size `[width, height]` in inches. When unset, matplotlib's default size is used for map/histogram plots; summary line plots use `[8, 10]`. |
+| `fig_size` | [float, float] | yes | `null` | Figure size `[width, height]` in inches. For 2D maps only the width is used (default 183 mm, a journal double column; resolution comes from `dpi_val`): the height follows the shape of the mapped region. Histograms use matplotlib's default size when unset; summary line plots use `[8, 10]`. |
 
 ## Per-stream appearance options (e.g. ERA5)
 
@@ -33,6 +33,8 @@ Any stream name can appear as a key inside `global_plotting_options` to set stre
 | `colors` | list[str] | yes | - | Explicit list of colors used to build a discrete `ListedColormap`. |
 | `levels` | list[float] | yes | - | Explicit colorscale boundary values. When set, `BoundaryNorm` is applied and `vmin`/`vmax` are ignored. |
 | `colorbar_scale` | str | yes | `"linear"` | Colorbar scaling: `"linear"`, `"log"`, or `"symlog"`. |
+| `colorbar_label` | str | yes | channel name | Text under the colorbar (units are appended when the data has them). |
+| `map_projection` | str | yes | `"auto"` | Projection of regional and limited-area maps: `"auto"` (see [Map layout](#map-layout)), `"latlon"` (plain latitude / longitude) or `"conformal"` (Lambert conformal / Mercator centred on the data). Global maps always use Robinson. Applies to the stream's score maps too. |
 | `add_healpix_grid` | bool | yes | `false` | Overlay a HEALPix grid on map plots. |
 | `healpix_nside` | int | yes | `4` | HEALPix `nside` controlling grid resolution. |
 | `healpix_color` | str | yes | `"black"` | Colour of the HEALPix grid lines. |
@@ -48,6 +50,63 @@ Additional keys under a stream (or per-channel block) are forwarded to [matplotl
 |-----|------|----------|---------|-------------|
 | `vmin` | float | yes | - | Minimum value of the colorscale. |
 | `vmax` | float | yes | - | Maximum value of the colorscale. |
+
+## Map layout
+
+Each map is framed on its own data, and the figure takes the map's shape:
+
+- Global maps use the Robinson projection.
+- Regions with a box of their own keep their projection: latitude / longitude for `europe`,
+  `belgium`, `arome`, `icon`, ... and for the bands `nhem`, `shem`, `tropics` (which get wide
+  figures, up to 6:1), stereographic for `arctic`.
+- Limited-area data plotted without a regional box (e.g. CERRA for the `global` region) is
+  drawn in a conformal projection centred on it: Lambert conformal at mid and high latitudes
+  (CERRA's own kind of projection), Mercator near the equator. This gives a compact map
+  instead of a wide latitude / longitude strip.
+- `map_projection: "latlon"` or `"conformal"` on a stream forces either choice, e.g. CERRA
+  cropped to `europe` in Lambert conformal:
+
+  ```yaml
+  global_plotting_options:
+    CERRA:
+      map_projection: "conformal"
+  ```
+- Marker sizes grow with the zoom, so dense grids form a continuous field.
+
+The maps follow a journal (Nature-style) layout: Helvetica-like sans-serif type at 7-8 pt
+(`font_type` / `font_size` override it), hairline coastlines and, on regional maps, country
+borders, a faint graticule labelled on regional maps, a slim colorbar with arrows for values
+beyond its range, and a left-aligned title.
+
+## Score maps
+
+Score maps (`score_plots: [score_map]`) are coloured by kind of metric; where a metric has a good
+and a bad direction, dark red always means worse:
+
+| Metrics | Colormap | Colour range |
+|---------|----------|--------------|
+| errors: `rmse`, `mae`, `mse`, `l1`, `l2`, `vrmse`, `crps`, `rps`, `seeps` | `YlOrRd` | from 0 to the largest value |
+| skill: `acc`, `ets`, `pss`, `nse`, `rpss`, `psnr` | `YlOrRd_r` | data range |
+| signed / ratios: `bias` (0), `fbi`, `ssr`, `grad_amplitude` (1) | `RdBu_r` | symmetric around the reference value |
+| others (`spread`, activities, ...) | `viridis` | data range |
+
+The range is shared by all forecast steps of a run and stream. Everything can be changed per
+stream under `score_maps`, with the same keys as the other maps (`colormap`, `vmin`, `vmax`,
+`colors`, `levels`, `colorbar_scale`, `colorbar_label`, ...). Plain keys apply to every score map
+of the stream; a block named after a metric to that metric; inside it, a block named after a
+channel (or a glob pattern such as `"q_*"`) to that channel only. The more specific entry wins.
+
+```yaml
+global_plotting_options:
+  ERA5:
+    score_maps:
+      colormap: "magma_r"      # every score map of ERA5
+      rmse:
+        vmax: 5                # rmse, all channels
+        2t: {vmin: 0, vmax: 3} # rmse of 2t
+      bias:
+        colormap: "PuOr_r"
+```
 
 ## Example
 
