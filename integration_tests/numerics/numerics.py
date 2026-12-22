@@ -77,7 +77,6 @@ import torch
 from omegaconf import OmegaConf
 
 import weathergen.common.config as config
-import weathergen.model.attention as attention
 from weathergen.datasets.multi_stream_data_sampler import MultiStreamDataSampler
 from weathergen.model.model_interface import init_model_and_shard
 from weathergen.model.norms import RMSNorm
@@ -175,21 +174,16 @@ def _isolated_shared_dir():
 def _deterministic_kernels(enabled: bool = True):
     """
     Use deterministic kernels so that repeated runs of the same code are bitwise identical.
-    The flash-attn backward pass otherwise accumulates dq with atomics, which perturbs single
-    gradient elements beyond bf16 tolerance between runs.
+    The flash attention backward pass otherwise accumulates dq with atomics, which perturbs
+    single gradient elements beyond bf16 tolerance between runs.
     """
     if not enabled:
         yield
         return
-    deterministic_fcts = {
-        name: functools.partial(getattr(attention, name), deterministic=True)
-        for name in ("flash_attn_func", "flash_attn_varlen_func")
-    }
     was_deterministic = torch.are_deterministic_algorithms_enabled()
     torch.use_deterministic_algorithms(True)
     try:
-        with mock.patch.multiple(attention, **deterministic_fcts):
-            yield
+        yield
     finally:
         torch.use_deterministic_algorithms(was_deterministic)
 
@@ -231,7 +225,7 @@ def _disable_dropout(module: torch.nn.Module) -> None:
     for m in module.modules():
         if isinstance(m, torch.nn.modules.dropout._DropoutNd):
             m.p = 0.0
-        # attention modules pass their rate to flash-attn instead of using a Dropout module
+        # attention modules keep their rate as an attribute instead of using a Dropout module
         if isinstance(getattr(m, "dropout_rate", None), float):
             m.dropout_rate = 0.0
 
@@ -564,17 +558,10 @@ def _environment() -> dict:
         ).stdout.strip()
     except Exception:
         commit = "unknown"
-    try:
-        import flash_attn
-
-        flash_version = flash_attn.__version__
-    except ImportError:
-        flash_version = None
     return {
         "commit": commit,
         "torch": torch.__version__,
         "cuda": torch.version.cuda,
-        "flash_attn": flash_version,
         "gpu": torch.cuda.get_device_name(),
         "date": datetime.now().isoformat(timespec="seconds"),
     }
