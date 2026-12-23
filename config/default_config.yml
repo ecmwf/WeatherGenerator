@@ -104,6 +104,20 @@ load_chkpt: {}
 norm_type: "LayerNorm"
 qk_norm_type: null  # if null, defaults to norm_type
 
+# Initialise fresh runs with the muP init (see model/mup.py). This is the init only: without
+# per-class lr multipliers the learning rate does not transfer across widths.
+mup_init:
+  enabled: False
+  # config keys that scale with the width, with their values at width factor s = 1, e.g.
+  # {ae_global_dim_embed: 2048, ae_local_dim_embed: 1024}; stream keys as {streams: {"*": {...}}}
+  base_dims: null
+  # every other integer key that changes a parameter shape, with its value, e.g.
+  # {"streams.ERA5.embed.dim_embed": 256}; the run stops and names the missing keys otherwise
+  fixed_dims: null
+  init_std: 1.0  # hidden and input weights: N(0, init_std^2 / fan_in)
+  vector_init_std: 0.02  # learned tokens, queries and positional embeddings
+  output_init: "scaled"  # "scaled": std init_std * sqrt(base_fan_in) / fan_in | "zero"
+
 #####################################
 
 streams_directory: "./config/streams/era5_1deg/"

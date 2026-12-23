@@ -29,6 +29,7 @@ from weathergen.model.attention import (
 )
 from weathergen.model.layers import MLP
 from weathergen.model.model import Model, ModelParams
+from weathergen.model.mup import init_mup
 from weathergen.model.utils import (
     apply_fct_to_blocks,
     broadcast_matching_params,
@@ -73,6 +74,7 @@ def init_model_and_shard(
     with_ddp,
     with_fsdp,
     overrides={},
+    with_mup_init=False,
 ):
     model_creation_device = "meta" if with_ddp and with_fsdp else "cuda"
     with torch.device(model_creation_device):
@@ -212,6 +214,13 @@ def init_model_and_shard(
             model.to_empty(device="cuda")
             if with_fsdp:
                 model.reset_parameters()
+        if with_mup_init:
+            dataset_sizes = (
+                dataset.get_sources_size(),
+                dataset.get_targets_num_channels(),
+                dataset.get_targets_coords_size(),
+            )
+            init_mup(model, merge_configs(cf, overrides), dataset_sizes)
 
     # Reset specified modules when starting a new stage (e.g. pretrain -> finetune);
     # skip when resuming the same run.

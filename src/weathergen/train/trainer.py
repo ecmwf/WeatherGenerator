@@ -456,6 +456,7 @@ class Trainer(TrainerBase):
             devices[0],
             cf.with_ddp,
             cf.with_fsdp,
+            with_mup_init=cf.get("mup_init", {}).get("enabled", False),
         )
 
         validate_with_ema_cfg = self.validation_cfg.get("validate_with_ema")
