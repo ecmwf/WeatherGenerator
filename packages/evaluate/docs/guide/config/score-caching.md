@@ -46,3 +46,5 @@ Manual cache invalidation is still required for other changes, e.g.:
 - Underlying Zarr data changes without forecast-step changes
 - Score files written before the sub-step labels of `forecast_step` were fixed (they are
   recomputed only when the requested labels are missing from the file)
+- Score files written with `regrid` before the latitudes of the regridded data were fixed
+  ([#3181](https://github.com/ecmwf/WeatherGenerator/issues/3181))
