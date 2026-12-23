@@ -102,6 +102,9 @@ class StatBuffer:
         if not self._raw:
             return {}
         distributed = dist.is_available() and dist.is_initialized()
+        if distributed:
+            ops = dist.ReduceOp
+            dist_ops = {"sum": ops.SUM, "max": ops.MAX, "min": ops.MIN}
         reduced, keys = [], []
         for op in _REDUCE_OPS:
             op_keys = sorted(k for k, (o, _) in self._raw.items() if o == op)
@@ -126,7 +129,7 @@ class StatBuffer:
                     inv[i] = pos
                 vec = vec[torch.tensor(inv, device=self.device)]
             if distributed:
-                dist.all_reduce(vec, op=getattr(dist.ReduceOp, op.upper()))
+                dist.all_reduce(vec, op=dist_ops[op])
             reduced.append(vec)
             keys.extend(op_keys)
         values = torch.cat(reduced).cpu().tolist()
