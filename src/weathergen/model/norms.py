@@ -86,6 +86,9 @@ class AdaLNZero(torch.nn.Module):
             eps=norm_eps,
             elementwise_affine=norm_elementwise_affine,
         )
+        self.reset_parameters()
+
+    def reset_parameters(self):
         # Zero-initialize the final modulation layer.
         nn.init.zeros_(self.embed_aux[-1].weight)
         nn.init.zeros_(self.embed_aux[-1].bias)
@@ -183,6 +186,9 @@ class AdaLayerNormLayer(torch.nn.Module):
     def initialise_weights(self):
         nn.init.zeros_(self.adaLN_modulation[-1].weight)
         nn.init.zeros_(self.adaLN_modulation[-1].bias)
+
+    def reset_parameters(self):
+        self.initialise_weights()
 
     def forward(self, x: torch.Tensor, c: torch.Tensor, x_lens, **kwargs) -> torch.Tensor:
         # the -1 in torch.repeat_interleave(..) is because x_lens is designed for use with flash

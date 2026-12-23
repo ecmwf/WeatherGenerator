@@ -84,40 +84,15 @@ class EncoderModule(torch.nn.Module):
         else:
             self.ae_local_global_engine = Local2GlobalAssimilationEngine(cf)
 
-        # learnable queries
-        if cf.ae_local_queries_per_cell:
-            s = (self.num_healpix_cells, cf.ae_local_num_queries, cf.ae_global_dim_embed)
-            q_cells = torch.rand(s, requires_grad=True) / cf.ae_global_dim_embed
-            # add meta data
-            q_cells[:, :, -8:-6] = (
-                (torch.arange(self.num_healpix_cells) / self.num_healpix_cells)
-                .unsqueeze(1)
-                .unsqueeze(1)
-                .repeat((1, cf.ae_local_num_queries, 2))
-            )
-            theta, phi = healpy.pix2ang(
-                nside=2**self.healpix_level, ipix=torch.arange(self.num_healpix_cells)
-            )
-            q_cells[:, :, -6:-3] = (
-                torch.cos(theta).unsqueeze(1).unsqueeze(1).repeat((1, cf.ae_local_num_queries, 3))
-            )
-            q_cells[:, :, -3:] = (
-                torch.sin(phi).unsqueeze(1).unsqueeze(1).repeat((1, cf.ae_local_num_queries, 3))
-            )
-            q_cells[:, :, -9] = torch.arange(cf.ae_local_num_queries)
-            q_cells[:, :, -10] = torch.arange(cf.ae_local_num_queries)
-        else:
-            s = (1, cf.ae_local_num_queries, cf.ae_global_dim_embed)
-            q_cells = torch.rand(s, requires_grad=True) / cf.ae_global_dim_embed
-        self.q_cells = torch.nn.Parameter(q_cells, requires_grad=True)
-
-        # Only create the auxiliary-token parameter when aux tokens are actually used.
+        # learnable queries (and auxiliary tokens, only when aux tokens are used)
+        num_cells = self.num_healpix_cells if cf.ae_local_queries_per_cell else 1
+        s = (num_cells, cf.ae_local_num_queries, cf.ae_global_dim_embed)
+        self.q_cells = torch.nn.Parameter(torch.empty(s), requires_grad=True)
+        self.q_aux = None
         if self.num_aux_tokens > 0:
             s_aux = (1, self.num_aux_tokens, cf.ae_global_dim_embed)
-            q_aux = torch.rand(s_aux) / cf.ae_global_dim_embed
-            self.q_aux = torch.nn.Parameter(q_aux, requires_grad=True)
-        else:
-            self.q_aux = None
+            self.q_aux = torch.nn.Parameter(torch.empty(s_aux), requires_grad=True)
+        self.reset_parameters()
 
         # query aggregation engine
         self.ae_aggregation_engine = QueryAggregationEngine(cf, self.num_healpix_cells)
@@ -391,5 +366,30 @@ class EncoderModule(torch.nn.Module):
 
         return tokens_global, posteriors
 
+    @torch.no_grad()
     def reset_parameters(self):
-        return
+        """Queries (and auxiliary tokens) U[0, 1) / D, per-cell queries with cell metadata."""
+        cf = self.cf
+        self.q_cells.uniform_().div_(cf.ae_global_dim_embed)
+        if cf.ae_local_queries_per_cell:
+            q_cells = self.q_cells
+            # add meta data
+            q_cells[:, :, -8:-6] = (
+                (torch.arange(self.num_healpix_cells) / self.num_healpix_cells)
+                .unsqueeze(1)
+                .unsqueeze(1)
+                .repeat((1, cf.ae_local_num_queries, 2))
+            )
+            theta, phi = healpy.pix2ang(
+                nside=2**self.healpix_level, ipix=torch.arange(self.num_healpix_cells)
+            )
+            q_cells[:, :, -6:-3] = (
+                torch.cos(theta).unsqueeze(1).unsqueeze(1).repeat((1, cf.ae_local_num_queries, 3))
+            )
+            q_cells[:, :, -3:] = (
+                torch.sin(phi).unsqueeze(1).unsqueeze(1).repeat((1, cf.ae_local_num_queries, 3))
+            )
+            q_cells[:, :, -9] = torch.arange(cf.ae_local_num_queries)
+            q_cells[:, :, -10] = torch.arange(cf.ae_local_num_queries)
+        if self.q_aux is not None:
+            self.q_aux.uniform_().div_(cf.ae_global_dim_embed)
