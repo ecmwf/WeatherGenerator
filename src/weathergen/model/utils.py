@@ -40,13 +40,22 @@ def freeze_weights(block):
         p.requires_grad = False
 
 
+def reset_all_parameters(module: torch.nn.Module) -> None:
+    """
+    Re-initialise module and its submodules as at construction: calls every reset_parameters() in
+    post-order (children first), so that a parent's override of its children's init (e.g. xavier,
+    zero-init of AdaLN modulation) is applied last.
+    """
+    for child in module.children():
+        reset_all_parameters(child)
+    if hasattr(module, "reset_parameters"):
+        module.reset_parameters()
+
+
 def reset_weights(block):
     block_name = block.name if hasattr(block, "name") else type(block).__name__
-    if hasattr(block, "reset_parameters"):
-        logger.info(f"Reset weights of block {block_name}")
-        block.reset_parameters()
-    else:
-        logger.info(f"Skip reset for block {block_name} (no reset_parameters)")
+    logger.info(f"Reset weights of block {block_name}")
+    reset_all_parameters(block)
 
 
 def set_to_eval(block):

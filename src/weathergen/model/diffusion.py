@@ -96,6 +96,9 @@ class SpatialAdaLN(torch.nn.Module):
             torch.nn.SiLU(),
             torch.nn.Linear(dim, 3 * dim, bias=True),
         )
+        self.reset_parameters()
+
+    def reset_parameters(self):
         torch.nn.init.zeros_(self.proj[-1].weight)
         torch.nn.init.zeros_(self.proj[-1].bias)
 
