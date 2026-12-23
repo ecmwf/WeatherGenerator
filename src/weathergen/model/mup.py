@@ -24,8 +24,8 @@ With width factor s and base_fan_in = the fan_in at s = 1:
     finite   fin     fin       the model's own init
 
 Parameters that are all zero in the model's init (e.g. AdaLN zero-init modulation), frozen
-parameters and norm parameters keep their init. The diffusion model's LinearNormConditioning is not
-exactly zero at init and is therefore re-drawn as an input weight.
+parameters and norm parameters keep their init. So does the diffusion model's noise conditioning
+(LinearNormConditioning), which starts close to zero.
 
 The width keys are the keys of mup_init.base_dims (their values at s = 1); s = value / base value
 must agree for all of them (derive_width_scale). Which dimensions are "infinite" (scale with width)
@@ -55,6 +55,7 @@ from omegaconf import OmegaConf
 from torch.distributed.tensor import DTensor, distribute_tensor
 
 from weathergen.model.engines import EfficientBilinear
+from weathergen.model.layers import LinearNormConditioning
 from weathergen.model.model import Model
 from weathergen.model.norms import RMSNorm
 from weathergen.utils.distributed import is_root
@@ -71,6 +72,10 @@ _NORM_TYPES = (
     torch.nn.RMSNorm,
     RMSNorm,
 )
+
+# Modules whose parameters keep the model's init: they start close to (but not exactly at) zero, so
+# that a block initially ignores the noise level, with a std that does not depend on the width.
+_KEEP_INIT_TYPES = (LinearNormConditioning,)
 
 # Leading name components added by wrappers of the trained model. Only DDP (adds "module.") is used
 # in this repo: FSDP2 (fully_shard) keeps parameter names, torch.compile is applied in place
@@ -97,6 +102,7 @@ class ParamInfo:
     base_fan_in: float | None
     is_norm: bool
     is_bias: bool
+    keep_init: bool = False  # owned by one of _KEEP_INIT_TYPES
 
     @property
     def numel(self) -> int:
@@ -295,6 +301,13 @@ def classify_model_params(cf, dataset_sizes, mup_cfg) -> dict[str, ParamInfo]:
         model_2x = _build_meta(scale_width_config(cf, 2, keys), dataset_sizes)
     shapes_2x = {n: tuple(p.shape) for n, p in model_2x.named_parameters()}
 
+    keep_init = {
+        f"{mod_name}.{pname}"
+        for mod_name, module in model.named_modules()
+        if isinstance(module, _KEEP_INIT_TYPES)
+        for pname, _ in module.named_parameters()
+    }
+
     infos: dict[str, ParamInfo] = {}
     for name, p in model.named_parameters():
         shape = tuple(p.shape)
@@ -337,7 +350,9 @@ def classify_model_params(cf, dataset_sizes, mup_cfg) -> dict[str, ParamInfo]:
             )
             assert base_fan_in > 0, f"{name}: non-positive base fan_in {base_fan_in}"
 
-        infos[name] = ParamInfo(name, shape, cls, inf_dims, fan_in, base_fan_in, is_norm, is_bias)
+        infos[name] = ParamInfo(
+            name, shape, cls, inf_dims, fan_in, base_fan_in, is_norm, is_bias, name in keep_init
+        )
     return infos
 
 
@@ -391,7 +406,7 @@ def _shared_seed() -> int:
 
 def mup_init_std(info: ParamInfo, init_std: float, vector_init_std: float, output_init: str):
     """std of the muP init of a parameter (0 for zero init), None to keep the model's init."""
-    if info.is_norm or info.cls == "finite":
+    if info.is_norm or info.keep_init or info.cls == "finite":
         return None
     if info.is_bias:
         return 0.0
@@ -414,9 +429,10 @@ def apply_mup_init(
 ) -> tuple[Counter, dict[str, tuple[str, str]]]:
     """
     Re-initialise the parameters of a fresh muP run (see the module docstring). Kept with the
-    model's own init are: finite-class and norm parameters, parameters that are all zero in that
-    init (AdaLN-zero modulation, zero-initialised position embeddings, padding) and parameters
-    that are not trainable (structural values, not learned; buffers are not touched at all).
+    model's own init are: finite-class and norm parameters, the diffusion noise conditioning
+    (_KEEP_INIT_TYPES), parameters that are all zero in that init (AdaLN-zero modulation,
+    zero-initialised position embeddings, padding) and parameters that are not trainable
+    (structural values, not learned; buffers are not touched at all).
 
     Every tensor is drawn in full on CPU from a generator seeded with a seed shared by all ranks
     (and the parameter's index), then copied into the parameter (its local shard for FSDP

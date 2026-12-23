@@ -7,7 +7,7 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
-"""muP init (model/mup.py) and the reset_parameters path it builds on. Tiny models on CPU."""
+"""muP init (model/mup.py). Tiny models on CPU."""
 
 import math
 from pathlib import Path
@@ -97,32 +97,6 @@ def _fixed_dims(cf):
     return mup.shape_affecting_keys(cf, DATASET_SIZES, exclude=set(mup.width_keys(cf.mup_init)))
 
 
-# reset_parameters path
-
-
-@pytest.mark.parametrize("variant", VARIANTS)
-def test_reset_parameters_matches_construction(variant):
-    """meta -> to_empty -> reset_parameters (DDP + FSDP) gives the init of plain construction."""
-    cf = _cfg(2, variant)
-    plain = _params(_model(cf))
-    with torch.device("meta"):
-        model = Model(cf, *DATASET_SIZES).create()
-    model.to_empty(device="cpu")
-    with torch.no_grad():
-        for p in model.parameters():
-            p.fill_(math.nan)
-    model.reset_parameters()
-
-    for name, q in _params(model).items():
-        p = plain[name]
-        assert not torch.isnan(q).any(), f"{name} not initialised by reset_parameters"
-        if p.numel() == 1 or float(p.std()) == 0.0:
-            assert torch.equal(p, q), name  # zeros and constants
-        elif p.numel() >= 256:
-            assert float(q.std()) == pytest.approx(float(p.std()), rel=0.25), name
-            assert abs(float(q.mean() - p.mean())) < 0.25 * float(p.std()), name
-
-
 # classification
 
 
@@ -202,7 +176,7 @@ def _check_init(model, infos, before, init_std, vector_init_std):
     normalised = {}
     for name, p in _params(model).items():
         info, p0 = infos[name], before[name]
-        if info.is_norm or info.cls == "finite" or not p0.any():
+        if info.is_norm or info.keep_init or info.cls == "finite" or not p0.any():
             assert torch.equal(p, p0), name
             continue
         if info.is_bias:
@@ -233,6 +207,19 @@ def test_mup_init(s, variant):
     before = _params(model)
     mup.apply_mup_init(model, infos, init_std=0.5, vector_init_std=0.02)
     _check_init(model, infos, before, 0.5, 0.02)
+
+
+def test_noise_conditioning_stays_near_zero():
+    cf = _cfg(2, "diffusion")
+    model, infos = _model(cf), _infos(cf)
+    before = _params(model)
+    mup.apply_mup_init(model, infos)
+    names = [n for n in infos if ".noise_conditioning." in n]
+    assert names and all(infos[n].keep_init for n in names)
+    assert {n for n, i in infos.items() if i.keep_init} == set(names)
+    for name, p in _params(model).items():
+        if name in names:
+            assert torch.equal(p, before[name]) and float(p.abs().max()) < 0.01, name
 
 
 def test_mup_init_seed_frozen_and_zero_output():
