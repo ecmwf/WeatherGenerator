@@ -507,6 +507,30 @@ def get_model(cf: Config, training_mode: TrainingMode, dataset, overrides):
     targets_coords_size = dataset.get_targets_coords_size()
 
     cf_with_overrides = merge_configs(cf, overrides)
-    return Model(
+    model = Model(
         cf_with_overrides, sources_size, targets_num_channels, targets_coords_size
     ).create()
+    set_speed_options(model, attention_cudnn=cf_with_overrides.get("attention_cudnn", False))
+    return model
+
+
+# modules that use cudnn attention with attention_cudnn: long dense sequences only
+_CUDNN_ATTENTION_PREFIXES = (
+    "encoder.ae_global_engine.",
+    "encoder.ae_aggregation_engine.",
+    "forecast_engine.",
+)
+
+
+def set_speed_options(model, attention_cudnn=False):
+    """Run time settings that keep parameters and checkpoints, results equal up to bf16
+    rounding. Set before the first forward, else compiled decoder blocks recompile.
+
+    attention_cudnn: dense self attention in encoder global, aggregation and forecast engine
+    uses the cuDNN backend of torch sdpa instead of flash_attn.
+    """
+    for name, module in model.named_modules():
+        if isinstance(module, MultiSelfAttentionHead | MultiSelfAttentionHeadVarlen):
+            module.attention_cudnn = bool(attention_cudnn) and name.startswith(
+                _CUDNN_ATTENTION_PREFIXES
+            )
