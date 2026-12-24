@@ -627,6 +627,12 @@ class Model(torch.nn.Module):
                     [nn.Linear(out_dim, out_dim, bias=False) for _ in range(num_levels)]
                 )
 
+        # swiglu MLPs pad their hidden width to a multiple of 64 in forward (faster GPU kernels)
+        mlp_pad_hidden = cf.get("mlp_pad_hidden", False)
+        for module in self.modules():
+            if isinstance(module, MLP):
+                module.pad_hidden = mlp_pad_hidden
+
         return self
 
     @staticmethod
