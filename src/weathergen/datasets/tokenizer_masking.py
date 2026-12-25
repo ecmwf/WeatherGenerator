@@ -26,16 +26,25 @@ from weathergen.datasets.tokenizer_utils import (
 from weathergen.utils.utils import is_stream_diagnostic
 
 
+def _to_torch(array: np.typing.NDArray) -> torch.Tensor:
+    """
+    Convert to a torch tensor, which shares the memory of array if array is a writeable block
+    """
+    if array.flags.writeable and array.flags.c_contiguous:
+        return torch.from_numpy(array)
+    return torch.tensor(np.ascontiguousarray(array))
+
+
 def readerdata_to_torch(rdata: IOReaderData) -> IOReaderData:
     """
     Convert data, coords, and geoinfos to torch tensor
     """
     if type(rdata.coords) is not torch.Tensor:
-        rdata.coords = torch.tensor(rdata.coords)
+        rdata.coords = _to_torch(rdata.coords)
     if type(rdata.geoinfos) is not torch.Tensor:
-        rdata.geoinfos = torch.tensor(rdata.geoinfos)
+        rdata.geoinfos = _to_torch(rdata.geoinfos)
     if type(rdata.data) is not torch.Tensor:
-        rdata.data = torch.tensor(rdata.data)
+        rdata.data = _to_torch(rdata.data)
 
     return rdata
 
