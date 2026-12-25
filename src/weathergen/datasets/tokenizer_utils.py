@@ -48,9 +48,25 @@ def precompute_cell_ids(
 def encode_times_source(times, time_win) -> torch.tensor:
     """Encode times in the format used for source
 
+    Many points share their time, e.g. all points of a gridded field or of a geostationary scan.
+    Each encoded row depends only on its time, so a run of equal consecutive times is encoded once
+    and its row repeated. If most times differ from the previous one, all of them are encoded.
+
     Return:
         len(times) x 5
     """
+    times = np.atleast_1d(np.asarray(times))
+    run_starts = np.concatenate(([0], np.flatnonzero(times[1:] != times[:-1]) + 1))
+    if len(run_starts) > len(times) // 2:
+        return _encode_times_source(times, time_win)
+
+    run_lens = torch.from_numpy(np.diff(run_starts, append=len(times)))
+    times_enc = _encode_times_source(times[run_starts], time_win)
+    return torch.repeat_interleave(times_enc, run_lens, dim=0)
+
+
+def _encode_times_source(times, time_win) -> torch.Tensor:
+    """Encode each time on its own, see encode_times_source"""
     # assemble tensor as fed to the network, combining geoinfo and data
     fp32 = torch.float32
     dt = pd.to_datetime(times)
