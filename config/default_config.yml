@@ -143,6 +143,8 @@ train_logging:
 data_loading :
 
   num_workers: 12
+  # prefetched batches per worker (torch default 2 if null). Lower it if node runs out of /dev/shm
+  prefetch_factor: null
   rng_seed: ???
   repeat_data_in_mini_epoch : False
 
