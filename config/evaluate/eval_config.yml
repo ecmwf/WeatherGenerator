@@ -22,9 +22,12 @@
 #    add_healpix_grid: false
 #    healpix_nside: 4
 #    # alpha: 0.5
-#    2t: 
-#      vmin: 250
+#    2t:                  # colour ranges per channel (or per glob pattern, e.g. "tp_*");
+#      vmin: 250          # what is not given is taken from the data
 #      vmax: 300
+#      # bias_vmax: 5     # bias maps: symmetric around 0
+#      # std_vmin: 0      # ensemble-std maps
+#      # std_vmax: 2
 #    10u:
 #      vmin: -40
 #      vmax: 40
@@ -47,6 +50,19 @@
 
 
 # max_workers: 36  # hard cap on parallel workers (I/O, plotting, scoring)
+
+# ── Chunked evaluation ──
+# Every (run, stream) is cut into chunks of samples × forecast steps, each scored and plotted
+# on its own and merged back. Chunking the forecast steps changes no result; chunking the samples
+# makes the score maps and init-hour scores of ratio / correlation scores (fbi, acc, ...) approximate.
+# See packages/evaluate/docs/guide/parallelisation.md
+# distributed:
+#   enabled: false          # auto | true | false; true: the chunks run one after the other here,
+#                           # auto: true under MPI with more than one rank (evaluate-mpi), else false
+#   workers: 1            # chunks at a time (not used under MPI); workers x max_workers <= CPUs
+#   chunks:
+#     forecast_step: 10     # window size, or "all"
+#     sample: all
 
 evaluation:
   metrics  : 

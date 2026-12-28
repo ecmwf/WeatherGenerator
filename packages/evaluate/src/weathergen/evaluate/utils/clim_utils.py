@@ -275,5 +275,5 @@ def needs_climatology(metrics_dict: dict) -> bool:
         True if any metric requires climatology, False otherwise
     """
     metrics = [m for metrics in metrics_dict.values() for m in metrics.keys()]
-    req_clim = ["acc", "rps", "rpss", "seeps"]
+    req_clim = ["acc", "rps", "rpss", "seeps", "fact", "tact"]
     return any(m in req_clim for m in metrics)

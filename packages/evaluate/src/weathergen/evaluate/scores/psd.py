@@ -37,6 +37,7 @@ Provides two PSD computation paths:
 
 from __future__ import annotations
 
+import functools
 import logging
 
 import numpy as np
@@ -185,8 +186,8 @@ class SphericalHarmonicTransform:
         real_part = x_fft[..., : self.truncation + 1].real
         imag_part = x_fft[..., : self.truncation + 1].imag
 
-        rl = np.einsum("...km,mlk->...lm", real_part, self.weight)
-        im = np.einsum("...km,mlk->...lm", imag_part, self.weight)
+        rl = np.einsum("...km,mlk->...lm", real_part, self.weight, optimize=True)
+        im = np.einsum("...km,mlk->...lm", imag_part, self.weight, optimize=True)
 
         return rl + 1j * im
 
@@ -272,8 +273,8 @@ class InverseSphericalHarmonicTransform:
         real_part = coeffs.real
         imag_part = coeffs.imag
 
-        rl = np.einsum("...lm,mlk->...km", real_part, self.pct)
-        im = np.einsum("...lm,mlk->...km", imag_part, self.pct)
+        rl = np.einsum("...lm,mlk->...km", real_part, self.pct, optimize=True)
+        im = np.einsum("...lm,mlk->...km", imag_part, self.pct, optimize=True)
 
         x_fourier = rl + 1j * im  # (..., nlat, M)
 
@@ -382,6 +383,36 @@ def detect_grid_type(
 # ---------------------------------------------------------------------------
 
 
+@functools.lru_cache(maxsize=16)
+def _spherical_harmonic_transform(
+    lons_per_lat: tuple[int, ...], truncation: int
+) -> SphericalHarmonicTransform:
+    """``SphericalHarmonicTransform(lons_per_lat, truncation)``, built once per process for
+    each grid and truncation.
+
+    The Legendre polynomials of the constructor are the costly part of a PSD and depend on
+    nothing but these two arguments; ``sht_psd`` is called once per field (target and
+    prediction of every channel and forecast step), which rebuilt them every time.  The
+    transform is read-only after construction, so the threads scoring the forecast steps
+    share one; every process (MPI rank, loky worker) fills its own cache on first use, the
+    weights are never sent between processes.
+
+    Parameters
+    ----------
+    lons_per_lat : tuple[int, ...]
+        Number of longitudes of each latitude ring of the reduced Gaussian grid (a tuple:
+        the cache key must be hashable).
+    truncation : int
+        Spectral truncation of the transform.
+
+    Returns
+    -------
+    SphericalHarmonicTransform
+        The transform, shared by the callers of this process with the same arguments.
+    """
+    return SphericalHarmonicTransform(lons_per_lat=list(lons_per_lat), truncation=truncation)
+
+
 def sht_psd(
     data: np.typing.NDArray,
     lats: np.typing.NDArray,
@@ -396,9 +427,10 @@ def sht_psd(
     Parameters
     ----------
     data : np.typing.NDArray
-        Spatial field with shape ``(n_points,)`` or ``(n_samples, n_points)``.
-    nlat : int
-        Number of latitudes in the grid.
+        Spatial field with shape ``(n_points,)``, ``(n_samples, n_points)`` or
+        ``(..., n_samples, n_points)``, e.g. one leading axis for the channels.
+    lats : np.typing.NDArray
+        Latitude of each point.
     truncation : int | None
         Spectral truncation.  Defaults to ``nlat // 2 - 1``.
     grid_type : str
@@ -408,14 +440,15 @@ def sht_psd(
     -------
     wavenumbers : np.typing.NDArray, shape ``(L,)``
         Total wavenumber indices ``0, 1, …, L-1``.
-    psd : np.typing.NDArray, shape ``(L,)``
+    psd : np.typing.NDArray, shape ``(..., L)``
         Power spectral density averaged over samples.
     """
     if data.ndim == 1:
         data = data[np.newaxis, :]
-    n_samples, n_points = data.shape
+    n_points = data.shape[-1]
 
-    unique_lats = np.flip(np.sort(np.unique(lats)))
+    # the rings north to south, with their number of points: one pass over the latitudes
+    unique_lats, points_per_lat = (np.flip(a) for a in np.unique(lats, return_counts=True))
     nlat = len(unique_lats)
 
     # Build the SHT for the appropriate grid
@@ -424,27 +457,34 @@ def sht_psd(
     elif grid_type == "regular":
         lons_per_lat = _regular_lons_per_lat(nlat)
     elif grid_type == "reduced":
-        lons_per_lat = [int((lats == lat).sum()) for lat in unique_lats]
+        lons_per_lat = [int(n) for n in points_per_lat]
     else:
         raise ValueError(f"Unknown grid_type: {grid_type!r}")
 
     trunc = truncation or nlat // 2 - 1
-    sht = SphericalHarmonicTransform(lons_per_lat=lons_per_lat, truncation=trunc)
+    sht = _spherical_harmonic_transform(tuple(lons_per_lat), trunc)
 
     assert n_points == sht.n_grid_points, (
         f"Input points={n_points} != expected grid points={sht.n_grid_points} "
         f"for grid_type={grid_type!r}, nlat={nlat}"
     )
 
-    # SphericalHarmonicTransform.transform accepts (..., grid) → (..., L, M)
-    # Pass (n_samples, n_points) directly.
-    coeffs = sht.transform(data)  # (n_samples, L, M)
+    # SphericalHarmonicTransform.transform accepts (..., grid) → (..., L, M).  The rows
+    # (channels × samples) go in blocks: enough rows for the matrix products of the
+    # Legendre transform, with the complex (rows, nlat, nlon / 2) intermediates of the
+    # FFT and the transform at about 100 MB per block on an O320 grid.
+    rows = data.reshape(-1, n_points)
+    rows_per_block = 16
+    coeffs = np.concatenate(
+        [sht.transform(rows[i : i + rows_per_block]) for i in range(0, len(rows), rows_per_block)]
+    )
+    coeffs = coeffs.reshape(*data.shape[:-1], *coeffs.shape[1:])  # (..., n_samples, L, M)
 
     # PSD = sum |coeffs|^2 over m for each total wavenumber l, averaged over samples
-    psd_per_sample = np.sum(np.abs(coeffs) ** 2, axis=-1)  # (n_samples, L)
-    psd = psd_per_sample.mean(axis=0)
+    psd_per_sample = np.sum(np.abs(coeffs) ** 2, axis=-1)  # (..., n_samples, L)
+    psd = psd_per_sample.mean(axis=-2)
 
-    n_wavenumbers = psd.shape[0]
+    n_wavenumbers = psd.shape[-1]
     wavenumbers = np.arange(n_wavenumbers, dtype=np.float64)
 
     return wavenumbers, psd
@@ -536,7 +576,8 @@ def fft_psd(
     Parameters
     ----------
     data : np.typing.NDArray
-        Field values.  Shape ``(n_samples, n_points)`` or ``(n_points,)``.
+        Field values.  Shape ``(n_points,)``, ``(n_samples, n_points)`` or
+        ``(..., n_samples, n_points)``, e.g. one leading axis for the channels.
     lats : np.typing.NDArray
         Latitude values (per-point), length ``n_points``.
     lons : np.typing.NDArray
@@ -552,13 +593,14 @@ def fft_psd(
         Positive frequencies in cycles per degree, shape ``(nfreq,)``.
     psd : np.typing.NDArray
         Power spectral density averaged over samples and latitude rows,
-        shape ``(nfreq,)``.
+        shape ``(..., nfreq)``.
     """
 
-    # Ensure 2-D: (n_samples, n_points)
+    # Ensure 2-D: (rows, n_points), the rows being the leading axes and the samples
     if data.ndim == 1:
         data = data.reshape(1, -1)
-
+    leading = data.shape[:-1]
+    data = data.reshape(-1, data.shape[-1])
     n_samples, n_points = data.shape
 
     # Determine if the grid is regular or unstructured
@@ -594,11 +636,11 @@ def fft_psd(
     data_3d = data_3d[:, lat_mask, :]
     nlon_sub = data_3d.shape[2]
 
-    # Compute PSD per sample and average
+    # Compute PSD per row and average over the samples
     psds = []
     for s in range(data_3d.shape[0]):
         psds.append(_cubepsd(data_3d[s]))
-    psd_result = np.mean(psds, axis=0)
+    psd_result = np.mean(np.reshape(psds, (*leading, -1)), axis=-2)
 
     spacing = 360.0 / nlon_sub if nlon_sub > 0 else regrid_resolution
     frequencies = _calcposfreq(nlon_sub, spacing_deg=spacing)
@@ -626,7 +668,7 @@ def compute_psd_for_field(
     Parameters
     ----------
     data : np.typing.NDArray
-        Spatial field.  Shape depends on the method (see ``sht_psd`` / ``fft_psd``).
+        Spatial field, ``(..., n_samples, n_points)`` (see ``sht_psd`` / ``fft_psd``).
     method : str
         ``"sht"`` for SHT-based PSD, ``"fft"`` for FFT PSD.
     nlat : int | None
@@ -647,7 +689,7 @@ def compute_psd_for_field(
     x_values : np.typing.NDArray
         Wavenumbers (SHT) or positive frequencies (fft).
     psd : np.typing.NDArray
-        Power spectral density.
+        Power spectral density, ``(..., len(x_values))``.
     """
     if method == "sht":
         if nlat is None:
@@ -684,8 +726,8 @@ def compute_psd_score(
     psd_sht_truncation: int | None = None,
     lat_range: tuple[float, float] = (-60.0, 60.0),
     grid_type: str | None = None,
-) -> tuple[float, dict]:
-    """Compute PSD for a pair of 2-D fields and return a scalar score + curves.
+) -> tuple[float | np.typing.NDArray, dict]:
+    """Compute PSD for a pair of fields and return a score per field + curves.
 
     This is the main entry point called from the Scores class. It handles NaN
     masking, calls ``compute_psd_for_field`` for both inputs, and computes a
@@ -694,7 +736,9 @@ def compute_psd_score(
     Parameters
     ----------
     gt, p : np.typing.NDArray
-        Ground truth and prediction arrays of shape ``(n_samples, n_points)``.
+        Ground truth and prediction arrays of shape ``(n_samples, n_points)``, or
+        ``(..., n_samples, n_points)`` for several fields (e.g. the channels) at once:
+        the transforms batch them.
     lats, lons : np.typing.NDArray | None
         Latitude / longitude arrays of length ``n_points`` (or None).
     nlat : int | None
@@ -716,16 +760,16 @@ def compute_psd_score(
 
     Returns
     -------
-    score : float
-        Log-spectral MSE scalar.
+    score : float | np.typing.NDArray
+        Log-spectral MSE scalar, or one per field of the leading axes.
     attrs : dict
         Dict with keys ``"frequencies"``, ``"psd_target"``, ``"psd_prediction"``
-        (lists for JSON serialization).
+        (lists for JSON serialization, the spectra nested per field).
     """
-    # Handle NaN grid points (e.g. from regional masking).
-    valid_mask = ~np.isnan(gt).all(axis=0)
-    gt = gt[:, valid_mask]
-    p = p[:, valid_mask]
+    # Handle NaN grid points (e.g. from regional masking): those NaN in every field.
+    valid_mask = ~np.isnan(gt).all(axis=tuple(range(gt.ndim - 1)))
+    gt = gt[..., valid_mask]
+    p = p[..., valid_mask]
 
     # Filter lat/lon to match valid points
     lats_valid = lats[valid_mask] if lats is not None and len(lats) == n_points else lats
@@ -790,12 +834,16 @@ def compute_psd_score(
         _logger.exception("PSD computation failed, returning NaN.")
         return np.nan, {}
 
-    # Scalar summary: mean squared error of log10 PSD
-    valid = (psd_gt > 0) & (psd_p > 0)
-    if valid.any():
-        log_mse = float(np.mean((np.log10(psd_p[valid]) - np.log10(psd_gt[valid])) ** 2))
-    else:
-        log_mse = np.nan
+    # Scalar summary per field: mean squared error of log10 PSD
+    log_mse = np.full(psd_gt.shape[:-1], np.nan)
+    for field in np.ndindex(*log_mse.shape):
+        valid = (psd_gt[field] > 0) & (psd_p[field] > 0)
+        if valid.any():
+            log_mse[field] = np.mean(
+                (np.log10(psd_p[field][valid]) - np.log10(psd_gt[field][valid])) ** 2
+            )
+    if log_mse.ndim == 0:
+        log_mse = float(log_mse)
 
     attrs = {
         "frequencies": freq_gt.tolist(),

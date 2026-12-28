@@ -63,22 +63,25 @@ class LinePlots:
         self.baseline = plotter_cfg.get("baseline")
         self._base_dir_lines = Path(output_basedir) / "line_plots"
         self._base_dir_ratio = Path(output_basedir) / "ratio_plots"
-        self._base_dir_psd = Path(output_basedir) / "psd_plots"
+        self._base_dir_heat = Path(output_basedir) / "heat_maps"
+        # the curve metrics have their own directory, per region
+        self._base_dir_psd = Path(output_basedir) / "psd"
+        self._base_dir_rank = Path(output_basedir) / "rank_histogram"
 
         self.out_plot_dir_lines = self._base_dir_lines
         self.out_plot_dir_ratio = self._base_dir_ratio
+        self.out_plot_dir_heat = self._base_dir_heat
         self.out_plot_dir_psd = self._base_dir_psd
-        # heat_map uses self.out_plot_dir (alias for line_plots dir)
+        self.out_plot_dir_rank = self._base_dir_rank
         self.out_plot_dir = self._base_dir_lines
-
-        for d in (self.out_plot_dir_lines, self.out_plot_dir_ratio, self.out_plot_dir_psd):
-            os.makedirs(d, exist_ok=True)
 
     def set_subdir(self, metric: str, region: str) -> None:
         """Set a metric/region subdirectory for all output paths.
 
-        After calling this, plots will be saved into e.g.
-        ``<basedir>/line_plots/<metric>/<region>/``.
+        After calling this, plots will be saved into ``<basedir>/line_plots/<metric>/<region>/``
+        (``ratio_plots`` and ``heat_maps`` alike) and the PSD and rank-histogram figures into
+        ``<basedir>/psd/<region>/`` and ``<basedir>/rank_histogram/<region>/``.  The
+        directories are created when a figure is saved into them.
 
         Parameters
         ----------
@@ -90,11 +93,10 @@ class LinePlots:
         subdir = Path(metric) / region
         self.out_plot_dir_lines = self._base_dir_lines / subdir
         self.out_plot_dir_ratio = self._base_dir_ratio / subdir
-        self.out_plot_dir_psd = self._base_dir_psd / subdir
+        self.out_plot_dir_heat = self._base_dir_heat / subdir
+        self.out_plot_dir_psd = self._base_dir_psd / region
+        self.out_plot_dir_rank = self._base_dir_rank / region
         self.out_plot_dir = self.out_plot_dir_lines
-
-        for d in (self.out_plot_dir_lines, self.out_plot_dir_ratio, self.out_plot_dir_psd):
-            os.makedirs(d, exist_ok=True)
 
     def _check_lengths(self, data: xr.DataArray | list, labels: str | list) -> tuple[list, list]:
         """
@@ -489,6 +491,7 @@ class LinePlots:
         plt.tight_layout()
         if out_plot_dir is None:
             raise ValueError("Output plot directory not provided.")
+        os.makedirs(out_plot_dir, exist_ok=True)
         plt.savefig(f"{out_plot_dir.joinpath(name)}.{self.image_format}")
         plt.close()
 
@@ -728,7 +731,9 @@ class LinePlots:
         cbar.set_label(rf"{metric} - $t_{{\mathrm{{step}}}}[0] / t_{{\mathrm{{step}}}}[x]$")
         parts = ["heat_map", metric, tag]
         name = "_".join(filter(None, parts))
-        plt.savefig(f"{self.out_plot_dir.joinpath(name)}.{self.image_format}")
+        os.makedirs(self.out_plot_dir_heat, exist_ok=True)
+        plt.savefig(f"{self.out_plot_dir_heat.joinpath(name)}.{self.image_format}")
+        plt.close(fig)
 
     # ------------------------------------------------------------------
     # PSD summary plot
@@ -760,9 +765,14 @@ class LinePlots:
         out_dir = Path(self.out_plot_dir_psd)
         out_dir.mkdir(parents=True, exist_ok=True)
 
-        # Use the target from the first run as reference
-        freq = np.asarray(psd_datasets[0]["frequencies"])
-        tar_psd = np.asarray(psd_datasets[0]["psd_target"])
+        # One target line when every run has the same target (same grid, same samples);
+        # otherwise each run's target dashed in the run's colour.
+        first = psd_datasets[0]
+        same_target = all(
+            np.shape(ds["psd_target"]) == np.shape(first["psd_target"])
+            and np.allclose(ds["psd_target"], first["psd_target"], equal_nan=True)
+            for ds in psd_datasets[1:]
+        )
 
         fig, (ax_spec, ax_ratio) = plt.subplots(
             2,
@@ -772,10 +782,26 @@ class LinePlots:
         )
 
         # Upper panel: log-log spectra
-        ax_spec.loglog(freq, tar_psd, color="black", lw=1.5, label="Target")
         colors = plt.cm.tab10.colors
+        if same_target:
+            ax_spec.loglog(
+                np.asarray(first["frequencies"]),
+                np.asarray(first["psd_target"]),
+                color="black",
+                lw=1.5,
+                label="Target",
+            )
         for i, (ds, label) in enumerate(zip(psd_datasets, labels, strict=False)):
             c = colors[i % len(colors)]
+            if not same_target:
+                ax_spec.loglog(
+                    np.asarray(ds["frequencies"]),
+                    np.asarray(ds["psd_target"]),
+                    color=c,
+                    lw=1.2,
+                    ls="--",
+                    label=f"{label} target",
+                )
             ax_spec.loglog(
                 np.asarray(ds["frequencies"]),
                 np.asarray(ds["psd_prediction"]),
@@ -794,13 +820,14 @@ class LinePlots:
         ax_spec.legend(frameon=False, fontsize="x-small")
         ax_spec.grid(True, which="both", ls="--", alpha=0.4)
 
-        # Lower panel: ratio (pred / target)
+        # Lower panel: ratio of each run's prediction to its own target
         for i, (ds, label) in enumerate(zip(psd_datasets, labels, strict=False)):
             c = colors[i % len(colors)]
             pred = np.asarray(ds["psd_prediction"])
+            tar_psd = np.asarray(ds["psd_target"])
             with np.errstate(divide="ignore", invalid="ignore"):
                 ratio = np.where(tar_psd > 0, pred / tar_psd, np.nan)
-            ax_ratio.semilogx(freq, ratio, color=c, lw=1.2, label=label)
+            ax_ratio.semilogx(np.asarray(ds["frequencies"]), ratio, color=c, lw=1.2, label=label)
         ax_ratio.axhline(1.0, ls="--", color="gray", lw=0.8)
         ax_ratio.set_ylabel("Pred / Target")
         ax_ratio.set_xlabel("Frequency (1/deg)")
@@ -810,5 +837,68 @@ class LinePlots:
         name = tag or "psd"
         fname = out_dir / f"{name}.{self.image_format}"
         _logger.debug(f"Saving PSD summary plot to {fname}")
+        fig.savefig(str(fname), bbox_inches="tight", dpi=self.dpi_val)
+        plt.close(fig)
+
+    def rank_histogram_plot(
+        self,
+        histograms: list[dict],
+        labels: list[str],
+        tag: str = "",
+        variable: str = "",
+        forecast_step: str = "",
+    ) -> None:
+        """Rank histogram of several runs on one figure, as grouped bars.
+
+        Each entry in *histograms* is a dict with keys ``rank_bins`` and ``rank_histogram``
+        (the relative frequency per rank bin, as ``Scores.calc_rank_histogram`` stores it in
+        ``.attrs``).  The dashed line is the flat histogram of a reliable ensemble.
+
+        Parameters
+        ----------
+        histograms : list[dict]
+            One dict per run.
+        labels : list[str]
+            Human-readable label for each run.
+        tag : str
+            Filename tag.
+        variable, forecast_step : str
+            For the title.
+        """
+        out_dir = Path(self.out_plot_dir_rank)
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        fig, ax = plt.subplots(figsize=self.fig_size or (8, 5))
+        colors = plt.cm.tab10.colors
+        width = 0.8 / len(histograms)
+        n_bins = 0
+        for i, (hist, label) in enumerate(zip(histograms, labels, strict=True)):
+            bins = np.asarray(hist["rank_bins"])
+            n_bins = max(n_bins, len(bins))
+            offset = (i - (len(histograms) - 1) / 2) * width
+            ax.bar(
+                bins + offset,
+                np.asarray(hist["rank_histogram"]),
+                width,
+                color=colors[i % len(colors)],
+                label=label,
+            )
+        if n_bins:
+            ax.axhline(1.0 / n_bins, ls="--", color="gray", lw=1.0, label="flat")
+            ax.set_xticks(np.arange(n_bins))
+        ax.set_xlabel("Rank of the observation in the ensemble")
+        ax.set_ylabel("Relative frequency")
+        title_parts = ["Rank histogram"]
+        if variable:
+            title_parts.append(variable)
+        if forecast_step:
+            title_parts.append(f"step {forecast_step}")
+        ax.set_title(" – ".join(title_parts))
+        ax.legend(frameon=False, fontsize="x-small")
+        ax.grid(True, axis="y", ls="--", alpha=0.4)
+
+        name = tag or "rank_histogram"
+        fname = out_dir / f"{name}.{self.image_format}"
+        _logger.debug(f"Saving rank histogram plot to {fname}")
         fig.savefig(str(fname), bbox_inches="tight", dpi=self.dpi_val)
         plt.close(fig)

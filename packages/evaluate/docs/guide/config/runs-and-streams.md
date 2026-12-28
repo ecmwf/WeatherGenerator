@@ -37,7 +37,7 @@ Each key under `run_ids` is a run identifier.
 |-----|------|----------|---------|-------------|
 | `label` | str | yes | run_id | Label used in legends. |
 | `color` | str | yes | auto | Matplotlib color for the run. |
-| `type` | str | yes | `"zarr"` | One of `"zarr"`, `"json"`, `"merge"`, `"jsonmerge"`, `"csv"`. |
+| `type` | str | yes | `"zarr"` | One of `"zarr"`, `"anemoi-target"`, `"json"`, `"merge"`, `"jsonmerge"`, `"csv"`. |
 | `streams` | dict | yes | - | Stream config. If absent, `default_streams` is used. |
 
 ### Run type: zarr (default)
@@ -51,6 +51,21 @@ Each key under `run_ids` is a run identifier.
 | `model_base_dir` | str | yes | - | Directory containing model config files. |
 | `mini_epoch` | int | yes | `0` | Epoch number used to identify the Zarr store. |
 | `rank` | int\|str\|list | yes | `"all"` | Rank(s) to read. |
+
+### Run type: anemoi-target
+
+Same as `zarr`, with the same keys, but only the predictions are read from the Zarr output. The
+targets are read from the anemoi dataset of the stream, as given in the inference config of the
+run. For streams that are not anemoi datasets, the targets come from the Zarr output.
+
+Options can be set in the stream block, all optional:
+
+```yaml
+ERA5:
+  target_source:
+    ensemble_member: 0   # member to read, when the dataset has an ensemble
+    n_threads: 16        # threads reading dates in parallel
+```
 
 ### Run type: json
 
@@ -109,7 +124,7 @@ ERA5:
 
 | Key | Type | Optional | Default | Description |
 |-----|------|----------|---------|-------------|
-| `regions` | list[str] | yes | `["global"]` | Regions for 2D maps for this stream. |
+| `regions` | list[str] | yes | `["global"]` | Regions for the scores and the data plots of this stream. See [Regions Reference](regions.md). |
 | `channels` | list[str] | yes | all available | Channel names to process. |
 | `offset` | str | yes | - | Timedelta offset used to infer init time when needed. |
 | `regrid` | bool\|dict | yes | `false` | Re-project to regular lat/lon before scoring/plotting. |
@@ -123,6 +138,13 @@ ERA5:
 | `sample` | str\|list[int] | yes | `"all"` | Samples to score. |
 | `ensemble` | str\|list[int] | yes | `"all"` | Ensemble members to include. |
 
+`forecast_step` (here and under `plotting`) lists the forecast steps of the zarr output. A
+gridded stream whose steps hold several valid times is split into one sub-step per valid
+time: sub-step `i` (from 0) of step `fs` is labelled `(fs - 1) * n_sub + i + 1` in the data,
+the plots and the score files, so `forecast_step: [2]` with 6 sub-steps scores and plots the
+labels 7 to 12. Every forecast step and sample of a stream must have the same number of
+sub-steps.
+
 ### plotting sub-block
 
 | Key | Type | Optional | Default | Description |
@@ -134,13 +156,26 @@ ERA5:
 
 #### data_plots entries
 
-| Entry | Options | Produces |
-|-------|---------|----------|
-| `maps` | map kind -> formats (`predictions`, `target`, `bias`) | 2D scatter maps. |
-| `histograms` | formats (default `[image]`) | Target vs prediction histograms. |
-| `histograms_per_sample` | formats (default `[image]`) | One histogram per sample. |
-| `histograms_across_samples` | formats (default `[image]`) | One histogram across samples. |
-| `timeseries` | - | Prediction and target timeseries plots. |
+Maps and histograms, and their videos, are drawn separately for each run.
+
+The time series have one figure per initialisation time, with every run that has a plotting sample
+starting at that time:
+
+- runs with the same initialisation times are in the same figures;
+- runs with different initialisation times are all drawn, but in separate figures;
+- runs that share only some of them are together in the figures of the shared times, and alone in
+  the others.
+
+It is the initialisation time that counts, not the sample number. The runs of a figure can have
+different forecast steps: the line of a shorter run stops earlier.
+
+| Entry | Options | Runs in a figure | Produces |
+|-------|---------|------------------|----------|
+| `maps` | map kind -> formats (`predictions`, `target`, `bias`) | One | 2D scatter maps. |
+| `histograms` | formats (default `[image]`) | One | Target vs prediction histograms. |
+| `histograms_per_sample` | formats (default `[image]`) | One | One histogram per sample. |
+| `histograms_across_samples` | formats (default `[image]`) | One | One histogram across the `sample` subset of the plotting block (not the scoring samples), per forecast step; its statistics panel is read off the binned counts. |
+| `timeseries` | - | All with the same initialisation time | Timeseries of the prediction and the target averaged over each region, one figure per initialisation time of the `sample` subset, written under `summary_dir/<run_ids>/timeseries/`. |
 
 ### Regridding
 
@@ -165,7 +200,7 @@ Changing regrid settings does not automatically invalidate all cached JSON score
 
 ### Climatology
 
-A climatology is required for `acc`, `rps`, `rpss`, `fact`, and `tact`.
+A climatology is required for `acc`, `rps`, `rpss`, `seeps`, `fact`, and `tact`.
 
 Auto-detection path:
 
@@ -177,4 +212,4 @@ Limitations:
 
 - Gridded data: climatology may be interpolated to model grid.
 - Non-gridded/HEALPix data: climatology must already match point layout.
-- Missing climatology file: affected metrics return `NaN`.
+- No climatology found for the stream: these metrics are skipped, with a warning.
