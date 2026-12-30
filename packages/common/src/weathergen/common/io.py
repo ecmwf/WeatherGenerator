@@ -108,6 +108,16 @@ class TimeRange:
         }
 
 
+def _append_rows(array: NDArray, rows: NDArray) -> NDArray:
+    """
+    Concatenate along the first dimension, without a copy if array is empty
+    """
+    same_dtype = np.result_type(array, rows) == rows.dtype
+    if len(array) == 0 and same_dtype and array.shape[1:] == rows.shape[1:]:
+        return rows
+    return np.concatenate([array, rows])
+
+
 @dataclasses.dataclass
 class IOReaderData:
     """
@@ -163,7 +173,8 @@ class IOReaderData:
         """
         Create an instance from data_reader_base.ReaderData instance by combining mulitple ones.
 
-        others is list of ReaderData instances.
+        others is list of ReaderData instances. If only one of them has data, its arrays are used
+        without a copy.
         """
         assert len(others) > 0, len(others)
 
@@ -182,10 +193,10 @@ class IOReaderData:
             if n_datapoints == 0:
                 continue
 
-            coords = np.concatenate([coords, other.coords])
-            geoinfos = np.concatenate([geoinfos, other.geoinfos])
-            data = np.concatenate([data, other.data])
-            datetimes = np.concatenate([datetimes, other.datetimes])
+            coords = _append_rows(coords, other.coords)
+            geoinfos = _append_rows(geoinfos, other.geoinfos)
+            data = _append_rows(data, other.data)
+            datetimes = _append_rows(datetimes, other.datetimes)
             is_spoof = is_spoof and other.is_spoof
 
         return cls(coords, geoinfos, data, datetimes, is_spoof)

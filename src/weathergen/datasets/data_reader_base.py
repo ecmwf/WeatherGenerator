@@ -192,9 +192,12 @@ class ReaderData:
         """
         Remove all data points where coords or geoinfos contain NaN
 
+        If there are none, the arrays are returned without a copy. They are normalized in place
+        afterwards, so a reader must not return arrays that it keeps for later windows.
+
         Returns
         -------
-        self
+        ReaderData without the invalid data points
         """
         idx_valid = ~np.isnan(self.coords)
         # filter should be if any (of the two) coords is NaN
@@ -203,6 +206,11 @@ class ReaderData:
         # also filter rows where any geoinfo field is NaN
         idx_valid_geoinfos = ~np.isnan(self.geoinfos).any(axis=1)
         idx_valid = np.logical_and(idx_valid, idx_valid_geoinfos)
+
+        # nothing to remove; read-only arrays are still copied since normalization writes to them
+        arrays = (self.coords, self.geoinfos, self.data)
+        if idx_valid.all() and all(array.flags.writeable for array in arrays):
+            return ReaderData(self.coords, self.geoinfos, self.data, self.datetimes)
 
         # apply
         return ReaderData(
