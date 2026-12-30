@@ -332,9 +332,9 @@ class WeatherGenMergeReader(Reader):
         _logger.debug(f"Checking regular spacing for stream {stream}...")
         return all(reader.is_gridded_data(stream) for reader in self.readers)
 
-    def get_init_hours(self, stream: str) -> dict[int, int]:
-        """The initialisation hour of the samples, which the merged runs share."""
-        return self.readers[0].get_init_hours(stream)
+    def samples_at_hours(self, stream: str, value) -> list[int] | None:
+        """The samples starting at the UTC hours *value*, the same in all merged runs."""
+        return self.readers[0].samples_at_hours(stream, value)
 
     def substep_labels(self, stream: str, fsteps: list[int], mode: str | None = None) -> list[int]:
         """The forecast-step labels of the merged data: those of the readers, which must agree."""

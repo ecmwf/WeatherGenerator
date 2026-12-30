@@ -225,29 +225,37 @@ class Reader(ABC):
         """
         return True
 
-    def at_hours(self, stream: str, mode: str, name: str, hours=()) -> NDArray | None:
-        """Which of *hours* the config's *mode* block selects, None if it does not select by
-        time.  For ``forecast_step`` lead times: ``"12h"`` every 12 h, ``["12h", "36h"]`` these
-        two.  For ``sample`` initialisation hours: ``["00UTC", "12UTC"]``."""
-        value = (self.get_stream(stream).get(mode) or {}).get(name)
-        entries = [str(v) for v in (value if oc.OmegaConf.is_list(value) else [value])]
-        unit = "h" if name == "forecast_step" else "UTC"
-        if not any(v.endswith(unit) for v in entries):
+    @staticmethod
+    def at_hours(value, unit: str, hours=()) -> NDArray | None:
+        """Tell which *hours* match *value*, a ``forecast_step`` or ``sample`` of the config.
+
+        - ``"12h"`` (unit "h"): lead times 0, 12, 24, ...
+        - ``["12h", "36h"]`` (unit "h"): lead times 12 and 36 only
+        - ``["00UTC", "12UTC"]`` (unit "UTC"): forecasts starting at 00 or 12 UTC
+
+        Returns one bool per hour, or None if *value* holds no hours ("all", indices, "1-50").
+        """
+        entries = [str(v) for v in (value if isinstance(value, list | oc.ListConfig) else [value])]
+        if not any(v.endswith(("h", "UTC")) for v in entries):
             return None
-        every = name == "forecast_step" and isinstance(value, str)
         if not all(re.fullmatch(rf"\d+{unit}", v) for v in entries) or value == "0h":
-            raise ValueError(f"{stream}: {mode}.{name} is not a list of times in {unit}: {value}")
+            raise ValueError(f"Expected hours like '12{unit}' in the config, got {value}.")
         wanted = [int(v.removesuffix(unit)) for v in entries]
-        if every:
+        if value == entries[0] and unit == "h":
             return np.asarray(hours) % wanted[0] == 0
-        return np.isin(hours, wanted if unit == "h" else [h % 24 for h in wanted])
+        return np.isin(hours, [h % 24 for h in wanted] if unit == "UTC" else wanted)
+
+    def samples_at_hours(self, stream: str, value) -> list[int] | None:
+        """The samples starting at the UTC hours *value*; None (all) without zarr files."""
+        _logger.warning(f"RUN {self.run_id} - {stream}: cannot select {value}, using all samples.")
+        return None
 
     def substep_labels(self, stream: str, fsteps: list[int], mode: str | None = None) -> list[int]:
         """The forecast-step labels of the data and scores of the forecast steps *fsteps*.
 
         A reader that splits a forecast step into sub-steps overrides this; here the data
         keeps the forecast steps of the config.  With *mode*, only the labels at the lead
-        times that this config block selects, if it does (``at_hours``).
+        times in the config's *mode* block, if it has any.
         """
         return [int(f) for f in fsteps]
 
@@ -505,22 +513,14 @@ class Reader(ABC):
         elif ensemble == "std":
             ensemble = ["std"]
 
-        # times become the forecast steps and samples at these times; a window has them already
-        by_lead = self.at_hours(stream, mode, "forecast_step") is not None
-        by_init = self.at_hours(stream, mode, "sample") is not None
-        if (by_lead or by_init) and self.eval_cfg.get("type") in ("csv", "json", "jsonmerge"):
-            _logger.warning(f"RUN {self.run_id} - {stream}: cannot select by time, using all.")
-            fsteps, samples = None if by_lead else fsteps, None if by_init else samples
-            by_lead = by_init = False
-        if by_lead and "forecast_step" not in (window or {}):
-            fsteps = sorted(int(f) for f in self.get_forecast_steps())
-            fsteps = [f for f in fsteps if self.substep_labels(stream, [f], mode)]
-        if by_init and "sample" not in (window or {}):
-            init_hours = self.get_init_hours(stream)
-            selected = self.at_hours(stream, mode, "sample", list(init_hours.values()))
-            samples = [s for s, keep in zip(init_hours, selected, strict=True) if keep]
-        if (by_lead and not fsteps) or (by_init and not samples):
-            raise ValueError(f"RUN {self.run_id} - {stream}: nothing at the times of {mode}.")
+        # hours become the list of the forecast steps and samples at these hours
+        if self.at_hours(fsteps, "h") is not None:
+            available = sorted(int(f) for f in self.get_forecast_steps())
+            labels = set(self.substep_labels(stream, available, mode))
+            fsteps = [f for f in available if labels & set(self.substep_labels(stream, [f]))]
+            assert fsteps, f"RUN {self.run_id} - {stream}: no {mode} step at these lead times."
+        if self.at_hours(samples, "UTC") is not None:
+            samples = self.samples_at_hours(stream, samples)
 
         fsteps = _parse_range_list(fsteps, "forecast_step")
         samples = _parse_range_list(samples, "sample")
