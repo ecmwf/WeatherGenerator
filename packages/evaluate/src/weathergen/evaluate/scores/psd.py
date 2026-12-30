@@ -366,20 +366,16 @@ def detect_grid_type(
         _logger.debug(f"Detected regular grid (nlat={nlat}, nlon={len(unique_lons_global)}).")
         return "regular"
 
-    # Check any other reduced Gaussian grid (e.g. N320): complete rings of evenly spaced
-    # points, stored one after the other, on the Gaussian latitudes (closed-form
-    # approximation, accurate to a few percent of the ring spacing)
-    gaussian_lats = 90.0 - 180.0 * (np.arange(nlat) + 0.75) / (nlat + 0.5)
-    _, ring, points_per_lat = np.unique(lats, return_inverse=True, return_counts=True)
-    same_ring = np.diff(ring) == 0
-    spacing = 360.0 / points_per_lat[ring[1:]]
-    if (
-        np.allclose(unique_lats, gaussian_lats, rtol=0, atol=0.05 * 180.0 / nlat)
-        and same_ring.sum() == n_points - nlat
-        and np.allclose((np.diff(lons) % 360.0)[same_ring], spacing[same_ring], rtol=0.05)
-    ):
-        _logger.debug(f"Detected reduced Gaussian grid (nlat={nlat}).")
-        return "reduced"
+    # Check any other reduced Gaussian grid (e.g. N320): rings stored north to south, as
+    # many points in the northern rings as in the southern ones, on the Gaussian latitudes
+    _, points_per_lat = np.unique(lats, return_counts=True)
+    north_to_south = np.all(np.diff(lats) <= 0)
+    symmetric = np.array_equal(points_per_lat, points_per_lat[::-1])
+    if nlat < n_points and north_to_south and symmetric:
+        gaussian_lats = np.degrees(np.arcsin(_legendre_gauss_weights(nlat)[0]))
+        if np.allclose(np.flip(unique_lats), gaussian_lats, rtol=0, atol=0.01):
+            _logger.debug(f"Detected reduced Gaussian grid (nlat={nlat}).")
+            return "reduced"
 
     _logger.warning(
         f"Grid detection: {n_points} points with {nlat} latitudes does not match "
