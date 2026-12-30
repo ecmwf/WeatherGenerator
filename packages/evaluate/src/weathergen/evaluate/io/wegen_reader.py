@@ -445,6 +445,7 @@ class WeatherGenZarrReader(WeatherGenReader):
         self._cached_is_gridded: dict[str, bool] = {}
         self._cached_substep_times: dict[str, set[str]] = {}
         self._cached_init_hours: list[int] = []  # per sample
+        self._cached_lead_hours: dict[tuple[str, int], list[float]] = {}
         self._rank_sample_map: dict[Path, tuple[list[int], int]] = {}
         self._cached_coords_meta: dict[tuple[Path, str], tuple] = {}
 
@@ -886,8 +887,21 @@ class WeatherGenZarrReader(WeatherGenReader):
                 per_file = pool.map(self._init_hours, files, [stream] * len(files))
                 self._cached_init_hours = [h for hours in per_file for h in hours]
         samples = np.flatnonzero(self.at_hours(value, "UTC", self._cached_init_hours)).tolist()
-        assert samples, f"RUN {self.run_id} - {stream}: no sample starts at {value}."
+        if not samples:
+            raise ValueError(f"RUN {self.run_id} - {stream}: no sample starts at {value}.")
         return samples
+
+    def _lead_hours(self, stream: str, fstep: int) -> list[float]:
+        """The lead time of each sub-step of *fstep*, from its valid times in the file; for
+        observations, which have a time each, the start of the window of the step."""
+        hour = np.timedelta64(1, "h")
+        if not self.is_gridded_data(stream):
+            time_step = parse_timedelta(self.inference_cfg.training_config.forecast.time_step)
+            return [(fstep - 1) * time_step / hour]
+        position = sorted(self.get_forecast_steps()).index(fstep)
+        group = self._metadata_group(stream, 0, position)
+        init = np.datetime64(group.attrs["source_interval"]["end"])
+        return ((np.unique(np.asarray(group["times"])) - init) / hour).tolist()
 
     def substep_labels(self, stream: str, fsteps: list[int], mode: str | None = None) -> list[int]:
         """The forecast-step labels of the data of the zarr forecast steps *fsteps*.
@@ -907,17 +921,13 @@ class WeatherGenZarrReader(WeatherGenReader):
         value = self.get_stream(stream)[mode].get("forecast_step") if mode else None
         if self.at_hours(value, "h") is None:
             return labels
-        if self.is_gridded_data(stream):
-            first, second = (self._metadata_group(stream, 0, i) for i in (0, 1))
-            times = np.unique(np.asarray(first["times"]))
-            step = np.asarray(second["times"]).min() - times[0]
-            leads = times - np.datetime64(first.attrs["source_interval"]["end"])
-            leads = leads - min(self.get_forecast_steps()) * step
-        else:  # observations: the start of the window of the step
-            step = parse_timedelta(self.inference_cfg.training_config.forecast.time_step)
-            leads = [-step]
-        hours = [(lead + f * step) / np.timedelta64(1, "h") for f in fsteps for lead in leads]
-        return [labels[i] for i in np.flatnonzero(self.at_hours(value, "h", hours))]
+        missing = [f for f in fsteps if (stream, f) not in self._cached_lead_hours]
+        with ThreadPoolExecutor(max_workers=self._num_io_workers) as pool:
+            leads = pool.map(self._lead_hours, [stream] * len(missing), missing)
+            self._cached_lead_hours |= {(stream, f): h for f, h in zip(missing, leads, strict=True)}
+        hours = [h for f in fsteps for h in self._cached_lead_hours[stream, f]]
+        selected = self.at_hours(value, "h", hours)
+        return [label for label, keep in zip(labels, selected, strict=True) if keep]
 
     def get_ensemble(self, stream: str | None = None) -> list[str]:
         """Get the list of ensemble member names for a given stream.

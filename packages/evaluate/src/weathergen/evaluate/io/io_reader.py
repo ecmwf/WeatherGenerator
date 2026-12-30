@@ -518,7 +518,8 @@ class Reader(ABC):
             available = sorted(int(f) for f in self.get_forecast_steps())
             labels = set(self.substep_labels(stream, available, mode))
             fsteps = [f for f in available if labels & set(self.substep_labels(stream, [f]))]
-            assert fsteps, f"RUN {self.run_id} - {stream}: no {mode} step at these lead times."
+            if not fsteps:
+                raise ValueError(f"RUN {self.run_id} - {stream}: no {mode} step at these times.")
         if self.at_hours(samples, "UTC") is not None:
             samples = self.samples_at_hours(stream, samples)
 
