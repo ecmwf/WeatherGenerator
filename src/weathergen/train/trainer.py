@@ -12,9 +12,11 @@ import contextlib
 import copy
 import json
 import logging
+import shutil
 import time
 from collections import deque
 from math import sqrt
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -64,6 +66,10 @@ from weathergen.utils.utils import get_dtype
 from weathergen.utils.validation_io import write_output
 
 logger = logging.getLogger(__name__)
+
+KEEP_CHECKPOINT_EVERY_N_MINI_EPOCHS = 16
+KEEP_LATEST_N_CHECKPOINTS = 1
+CHECKPOINT_EXTENSIONS = (".chkpt", ".optim", ".ema_teacher")
 
 LOSS_SPIKE_DETECTION_DEFAULTS = {
     "enabled": False,
@@ -131,6 +137,7 @@ class Trainer(TrainerBase):
         self.loss_calculator: LossCalculator | None = None
         self.loss_calculator_val: LossCalculator | None = None
         self.lr_schedulers: list[LearningRateScheduler] | None = None
+        self.istep_of_latest_checkpoint: int | None = None
         self.model = None
         self.model_params = None
         self.optimizers: list[torch.optim.Optimizer] | None = None
@@ -405,7 +412,7 @@ class Trainer(TrainerBase):
         self.loss_calculator_val = LossCalculator(cf, self.test_cfg, VAL, device=self.devices[0])
 
         if is_root():
-            config.save(self.cf, mini_epoch=0)
+            config.save(self.cf, config.checkpoint_name(0))
 
         logger.info(f"Starting inference with id: {self.cf.general.run_id}.")
 
@@ -419,6 +426,13 @@ class Trainer(TrainerBase):
             torch.distributed.destroy_process_group()
 
     def run(self, cf, devices, run_id_contd=None, mini_epoch_contd=None):
+        checkpoint_every = self.train_logging.get("checkpoint")
+        if not isinstance(checkpoint_every, int) or checkpoint_every < 1:
+            raise ValueError(
+                "train_logging.checkpoint must be a positive integer (optimizer steps between"
+                f" _latest saves), got {checkpoint_every!r}."
+            )
+
         # general initalization
         self.init(cf, devices)
         cf = self.cf
@@ -564,6 +578,9 @@ class Trainer(TrainerBase):
         # training loop
         self.t_training_start = time.time()
 
+        keep_checkpoint_every_n_mini_epochs = self.train_logging.get(
+            "keep_checkpoint_every_n_mini_epochs", KEEP_CHECKPOINT_EVERY_N_MINI_EPOCHS
+        )
         for mini_epoch in range(mini_epoch_base, self.training_cfg.num_mini_epochs):
             if is_root():
                 logger.info(
@@ -577,14 +594,20 @@ class Trainer(TrainerBase):
                 )
             self.validate(mini_epoch, self.validation_cfg, self.batch_size_validation_per_gpu)
 
-            if is_root():
-                logger.info(
-                    f"Mini_epoch {mini_epoch} of {self.training_cfg.num_mini_epochs}: save_model."
-                )
-            self.save_model(mini_epoch)
+            if (mini_epoch + 1) % keep_checkpoint_every_n_mini_epochs == 0:
+                if is_root():
+                    logger.info(
+                        f"Mini_epoch {mini_epoch} of {self.training_cfg.num_mini_epochs}:"
+                        " save_model."
+                    )
+                self.save_model(config.checkpoint_name(mini_epoch))
 
-        # log final model
-        self.save_model(self.training_cfg.num_mini_epochs)
+        if mini_epoch_base < self.training_cfg.num_mini_epochs:
+            last_mini_epoch = self.training_cfg.num_mini_epochs - 1
+            if (last_mini_epoch + 1) % keep_checkpoint_every_n_mini_epochs != 0:
+                self.save_model(config.checkpoint_name(last_mini_epoch))
+            if self.istep_of_latest_checkpoint != self.cf.general.istep:
+                self.save_model(config.checkpoint_name(-1), last_mini_epoch=True)
 
         # Without this, NCCL's heartbeat monitor keeps polling a TCPStore whose server has
         # already gone away, and the ranks never exit.
@@ -765,11 +788,11 @@ class Trainer(TrainerBase):
                 if self.collapse_monitor.should_log(self.cf.general.istep):
                     self._log_collapse_metrics(TRAIN)
 
-            # save model checkpoint (with designation _latest)
-            if bidx % self.train_logging.checkpoint == 0 and bidx > 0:
-                self.save_model(-1)
-
             self.cf.general.istep += 1
+
+            # save model checkpoint (with designation _latest)
+            if self.cf.general.istep % self.train_logging.checkpoint == 0:
+                self.save_model(config.checkpoint_name(-1))
 
         self.dataset.advance()
 
@@ -958,72 +981,115 @@ class Trainer(TrainerBase):
                 )
         return full_state_dicts if is_rank_zero else []
 
-    def save_model(self, mini_epoch: int, name=None):
-        # Saving at mini_epoch == max_mini_epoch means that we are saving the latest checkpoint.
-        max_mini_epoch = self.training_cfg.num_mini_epochs
-        assert mini_epoch <= max_mini_epoch, (mini_epoch, max_mini_epoch)
-        # Gather full state dicts (collective ops for FSDP — all ranks must participate)
-        model_state_dict = self._get_full_model_state_dict()
-        optim_state_dict = self._get_full_optimizer_state_dict()
+    def save_model(self, checkpoint: str, name=None, last_mini_epoch: bool = False):
+        """
+        Saves the model, with its config, as the checkpoint of the given name.
+
+        A checkpoint consists of the model weights (.chkpt), the optimizer state (.optim) and, if
+        there is one, the EMA teacher (.ema_teacher). The full state dicts are gathered and written
+        to temporary files, which then replace the checkpoint's files with moves, so an interrupted
+        save never leaves a partly written file behind. With last_mini_epoch, nothing is gathered:
+        the checkpoint kept at the end of the last mini-epoch is copied instead. Before `latest` is
+        replaced, the older rolling checkpoints move one place back.
+        """
+        latest = config.checkpoint_name(-1)
+        if checkpoint == latest:
+            self.istep_of_latest_checkpoint = self.cf.general.istep
+        if not last_mini_epoch:
+            # Gather full state dicts (collective ops for FSDP — all ranks must participate)
+            model_state_dict = self._get_full_model_state_dict()
+            optim_state_dict = self._get_full_optimizer_state_dict()
 
         if is_root():
-            filename = "".join(
-                [
-                    self.cf.general.run_id,
-                    "_",
-                    "latest" if mini_epoch == -1 else f"chkpt{mini_epoch:05d}",
-                    ("_" + name) if name is not None else "",
-                ]
-            )
+            run_id = self.cf.general.run_id
+            suffix = f"_{name}" if name is not None else ""
             base_path = config.get_path_model(self.cf)
-            file_out = base_path / (filename + ".chkpt")
-            file_tmp = base_path / (filename + "_tmp.chkpt")
-            # save temp file (slow)
-            torch.save(model_state_dict, file_tmp)
-            # move file (which is changing the link in the file system and very fast)
-            file_tmp.replace(file_out)
-            logger.info(f"Saved model to {file_out}")
-
-            # save optimizer state keyed by parameter name for robust resumption.
-            # optim_state_dict has one entry per optimizer; each optimizer's "state" is
-            # keyed by that optimizer's own param index, so map indices back to parameter
-            # names via the parameter order of its param_groups.
-            param_name_by_id = {id(p): n for n, p in self.model.named_parameters()}
-            named_optim_state = {}
-            for opt_sd, optimizer in zip(optim_state_dict, self.optimizers, strict=True):
-                opt_param_names = [
-                    param_name_by_id[id(p)]
-                    for group in optimizer.param_groups
-                    for p in group["params"]
+            filename = f"{run_id}_{checkpoint}{suffix}"
+            if last_mini_epoch:
+                last = config.checkpoint_name(self.training_cfg.num_mini_epochs - 1)
+                source = f"{run_id}_{last}{suffix}"
+                extensions = [
+                    extension
+                    for extension in CHECKPOINT_EXTENSIONS
+                    if (base_path / f"{source}{extension}").exists()
                 ]
-                for idx, pname in enumerate(opt_param_names):
-                    if idx in opt_sd["state"]:
-                        named_optim_state[pname] = opt_sd["state"][idx]
-            if named_optim_state:
-                optim_out = base_path / (filename + ".optim")
-                optim_tmp = base_path / (filename + "_tmp.optim")
-                torch.save(named_optim_state, optim_tmp)
-                optim_tmp.replace(optim_out)
-                logger.info(f"Saved optimizer state to {optim_out}")
-
-            # save EMA teacher state (weights + centering buffers) if present
-            ema_teacher = self._get_ema_teacher()
-            if ema_teacher is not None:
-                ema_state = {
-                    "ema_model": ema_teacher.ema_model.ema_model.state_dict(),
-                    "postprocess_targets": {
-                        name: module.state_dict()
-                        for name, module in ema_teacher.postprocess_targets.items()
-                    },
+                for extension in extensions:
+                    shutil.copyfile(
+                        base_path / f"{source}{extension}", base_path / f"{filename}_tmp{extension}"
+                    )
+            else:
+                states = {
+                    ".chkpt": model_state_dict,
+                    ".optim": self._get_optimizer_state_by_param_name(optim_state_dict),
+                    ".ema_teacher": self._get_ema_teacher_state(),
                 }
-                ema_out = base_path / (filename + ".ema_teacher")
-                ema_tmp = base_path / (filename + "_tmp.ema_teacher")
-                torch.save(ema_state, ema_tmp)
-                ema_tmp.replace(ema_out)
-                logger.info(f"Saved EMA teacher state to {ema_out}")
+                extensions = [extension for extension in CHECKPOINT_EXTENSIONS if states[extension]]
+                for extension in extensions:
+                    torch.save(states[extension], base_path / f"{filename}_tmp{extension}")
+            if checkpoint == latest:
+                self._shift_rolling_checkpoints(base_path)
+            for extension in extensions:
+                file_out = base_path / f"{filename}{extension}"
+                (base_path / f"{filename}_tmp{extension}").replace(file_out)
+                logger.info(f"Saved {file_out}")
+            config.save(self.cf, checkpoint)
 
-            # save config
-            config.save(self.cf, mini_epoch)
+    def _get_optimizer_state_by_param_name(self, optim_state_dict: list[dict]) -> dict:
+        """
+        Optimizer state keyed by parameter name, for robust resumption.
+
+        optim_state_dict has one entry per optimizer; each optimizer's "state" is keyed by that
+        optimizer's own param index, so indices are mapped back to parameter names via the
+        parameter order of its param_groups.
+        """
+        param_name_by_id = {id(p): n for n, p in self.model.named_parameters()}
+        named_optim_state = {}
+        for opt_sd, optimizer in zip(optim_state_dict, self.optimizers, strict=True):
+            opt_param_names = [
+                param_name_by_id[id(p)] for group in optimizer.param_groups for p in group["params"]
+            ]
+            for idx, pname in enumerate(opt_param_names):
+                if idx in opt_sd["state"]:
+                    named_optim_state[pname] = opt_sd["state"][idx]
+        return named_optim_state
+
+    def _get_ema_teacher_state(self) -> dict | None:
+        """State of the EMA teacher (weights + centering buffers), None if there is no teacher."""
+        ema_teacher = self._get_ema_teacher()
+        if ema_teacher is None:
+            return None
+        return {
+            "ema_model": ema_teacher.ema_model.ema_model.state_dict(),
+            "postprocess_targets": {
+                name: module.state_dict()
+                for name, module in ema_teacher.postprocess_targets.items()
+            },
+        }
+
+    def _shift_rolling_checkpoints(self, base_path: Path):
+        """
+        Move each rolling checkpoint (all its files) one place back before `_latest` is replaced.
+
+        `_latest` becomes `_latest_2`, `_latest_2` becomes `_latest_3`, and so on, so that
+        train_logging.keep_latest_n_checkpoints of them remain and the oldest is overwritten.
+        `--mini-epoch -2` loads `_latest_2`, `-3` loads `_latest_3`.
+        """
+        run_id = self.cf.general.run_id
+        keep_latest_n_checkpoints = self.train_logging.get(
+            "keep_latest_n_checkpoints", KEEP_LATEST_N_CHECKPOINTS
+        )
+
+        def files(n: int) -> list[Path]:
+            checkpoint = config.checkpoint_name(-n)
+            return [
+                *(base_path / f"{run_id}_{checkpoint}{ext}" for ext in CHECKPOINT_EXTENSIONS),
+                base_path / config.model_config_file_name(run_id, checkpoint),
+            ]
+
+        for n in range(keep_latest_n_checkpoints, 1, -1):
+            for newer_file, older_file in zip(files(n - 1), files(n), strict=True):
+                if newer_file.exists():
+                    newer_file.replace(older_file)
 
     def _get_ema_teacher(self) -> EMATeacher | None:
         """Return the training EMATeacher calculator if one exists, else None."""
@@ -1050,8 +1116,8 @@ class Trainer(TrainerBase):
             return
 
         path_run = config.get_path_model(self.cf, run_id=run_id)
-        mini_epoch_id = f"chkpt{mini_epoch:05d}" if mini_epoch not in (-1, None) else "latest"
-        ema_file = path_run / f"{run_id}_{mini_epoch_id}.ema_teacher"
+        checkpoint = config.checkpoint_name(mini_epoch)
+        ema_file = path_run / f"{run_id}_{checkpoint}.ema_teacher"
 
         if not ema_file.exists():
             if is_root():
@@ -1089,8 +1155,8 @@ class Trainer(TrainerBase):
         resumes smoothly when chaining jobs via train_continue.
         """
         path_run = config.get_path_model(self.cf, run_id=run_id)
-        mini_epoch_id = f"chkpt{mini_epoch:05d}" if mini_epoch not in (-1, None) else "latest"
-        optim_file = path_run / f"{run_id}_{mini_epoch_id}.optim"
+        checkpoint = config.checkpoint_name(mini_epoch)
+        optim_file = path_run / f"{run_id}_{checkpoint}.optim"
 
         if not optim_file.exists():
             if is_root():

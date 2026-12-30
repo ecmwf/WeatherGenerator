@@ -195,13 +195,16 @@ def format_cf(config: Config) -> str:
     return stream.getvalue()
 
 
-def save(config: Config, mini_epoch: int | None):
-    """Save current config into the current runs model directory."""
+def save(config: Config, checkpoint: str | None):
+    """
+    Save the config into the run's model directory: with the run if checkpoint is None,
+    otherwise with the checkpoint of that name.
+    """
     # save in directory with model files
     dirname = get_path_model(config)
     dirname.mkdir(exist_ok=True, parents=True)
 
-    fname = _get_model_config_file_write_name(get_run_id_from_config(config), mini_epoch)
+    fname = model_config_file_name(get_run_id_from_config(config), checkpoint)
 
     json_str = json.dumps(OmegaConf.to_container(_strip_interpolation(config)))
     with (dirname / fname).open("w") as f:
@@ -239,9 +242,9 @@ def load_run_config(
         else:
             path = Path(model_path) / run_id
 
-        # mini_epoch = -1
-        config_path_with_epoch = path / _get_model_config_file_read_name(run_id, mini_epoch)
-        config_path_without_epoch = path / _get_model_config_file_read_name(run_id, None)
+        checkpoint = None if mini_epoch is None else checkpoint_name(mini_epoch)
+        config_path_with_epoch = path / model_config_file_name(run_id, checkpoint)
+        config_path_without_epoch = path / model_config_file_name(run_id, None)
 
         if config_path_with_epoch.exists():
             fname = config_path_with_epoch
@@ -268,28 +271,27 @@ def load_run_config(
     return _apply_fixes(config)
 
 
-def _get_model_config_file_write_name(run_id: str, mini_epoch: int | None):
-    """Generate the filename for writing a model config file."""
-    if mini_epoch is None:
-        mini_epoch_str = ""
-    elif mini_epoch == -1:
-        mini_epoch_str = "_latest"
+def checkpoint_name(index: int | None) -> str:
+    """
+    Name of a checkpoint in its file names, from the index that selects it.
+
+    -1 or None is the rolling checkpoint `latest`, -2, -3, ... are the older rolling checkpoints
+    `latest_2`, `latest_3`, ..., and index >= 0 is the checkpoint `chkpt<index>` kept at the end
+    of that mini-epoch. The mini_epoch arguments (--mini-epoch, load_chkpt.mini_epoch,
+    teacher_mini_epoch) are such indices.
+    """
+    if index is None or index == -1:
+        return "latest"
+    elif index < -1:
+        return f"latest_{-index}"
     else:
-        mini_epoch_str = f"_chkpt{mini_epoch:05d}"
-
-    return f"model_{run_id}{mini_epoch_str}.json"
+        return f"chkpt{index:05d}"
 
 
-def _get_model_config_file_read_name(run_id: str, mini_epoch: int | None):
-    """Generate the filename for reading a model config file."""
-    if mini_epoch is None:
-        mini_epoch_str = ""
-    elif mini_epoch == -1:
-        mini_epoch_str = "_latest"
-    else:
-        mini_epoch_str = f"_chkpt{mini_epoch:05d}"
-
-    return f"model_{run_id}{mini_epoch_str}.json"
+def model_config_file_name(run_id: str, checkpoint: str | None) -> str:
+    """File name of the config saved with a checkpoint, or with the run if checkpoint is None."""
+    checkpoint_str = "" if checkpoint is None else f"_{checkpoint}"
+    return f"model_{run_id}{checkpoint_str}.json"
 
 
 def get_model_results(
