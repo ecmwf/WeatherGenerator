@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import threading
 
 import numpy as np
 from scipy.interpolate import griddata
@@ -103,6 +104,9 @@ class SphericalHarmonicTransform:
     truncation : int
         Maximum total wavenumber to retain.
     """
+
+    # one thread builds a transform at a time, the others then find it in the cache
+    build_lock = threading.Lock()
 
     def __init__(self, lons_per_lat: list[int], truncation: int) -> None:
         self.lons_per_lat = lons_per_lat
@@ -313,9 +317,10 @@ def detect_grid_type(
 ) -> str | None:
     """Detect the grid type from latitude/longitude coordinates.
 
-    Checks whether the point count matches known grid structures (octahedral
-    reduced Gaussian or regular lat-lon). Returns ``None`` with a warning if
-    the grid cannot be identified (e.g. regional subsets or non-standard grids).
+    Checks whether the points match known grid structures (octahedral reduced
+    Gaussian, regular lat-lon or any other reduced Gaussian grid such as N320).
+    Returns ``None`` with a warning if the grid cannot be identified (e.g. regional
+    subsets or non-standard grids).
 
     Parameters
     ----------
@@ -329,7 +334,7 @@ def detect_grid_type(
     Returns
     -------
     str | None
-        ``"octahedral"``, ``"regular"``, or ``None`` if detection fails.
+        ``"octahedral"``, ``"regular"``, ``"reduced"``, or ``None`` if detection fails.
     """
     unique_lats = np.flip(np.sort(np.unique(lats)))
     nlat = len(unique_lats)
@@ -346,11 +351,6 @@ def detect_grid_type(
             f"PSD via SHT requires a global grid. Returning None."
         )
         return None
-
-    # Check N320 grid
-    if nlat == 640 and len(lats) == 542080:
-        _logger.debug("Detected N320.")
-        return "reduced"
 
     # Check octahedral reduced Gaussian
     expected_oct = sum(_octahedral_lons_per_lat(nlat))
@@ -370,9 +370,20 @@ def detect_grid_type(
         _logger.debug(f"Detected regular grid (nlat={nlat}, nlon={len(unique_lons_global)}).")
         return "regular"
 
+    # Check any other reduced Gaussian grid (e.g. N320): rings stored north to south, as
+    # many points in the northern rings as in the southern ones, on the Gaussian latitudes
+    _, points_per_lat = np.unique(lats, return_counts=True)
+    north_to_south = np.all(np.diff(lats) <= 0)
+    symmetric = np.array_equal(points_per_lat, points_per_lat[::-1])
+    if nlat < n_points and north_to_south and symmetric:
+        gaussian_lats = np.degrees(np.arcsin(_legendre_gauss_weights(nlat)[0]))
+        if np.allclose(np.flip(unique_lats), gaussian_lats, rtol=0, atol=0.01):
+            _logger.debug(f"Detected reduced Gaussian grid (nlat={nlat}).")
+            return "reduced"
+
     _logger.warning(
         f"Grid detection: {n_points} points with {nlat} latitudes does not match "
-        f"octahedral ({expected_oct}) or regular ({expected_reg}) grids. "
+        f"octahedral ({expected_oct}), regular ({expected_reg}) or reduced Gaussian grids. "
         f"The dataset may be regional or use an unsupported grid type."
     )
     return None
@@ -385,7 +396,7 @@ def detect_grid_type(
 
 @functools.lru_cache(maxsize=16)
 def _spherical_harmonic_transform(
-    lons_per_lat: tuple[int, ...], truncation: int
+    lons_per_lat: tuple[int, ...], truncation: int, grid_type: str
 ) -> SphericalHarmonicTransform:
     """``SphericalHarmonicTransform(lons_per_lat, truncation)``, built once per process for
     each grid and truncation.
@@ -404,12 +415,18 @@ def _spherical_harmonic_transform(
         the cache key must be hashable).
     truncation : int
         Spectral truncation of the transform.
+    grid_type : str
+        Detected grid type, for the log message (shown once per grid, not once per field).
 
     Returns
     -------
     SphericalHarmonicTransform
         The transform, shared by the callers of this process with the same arguments.
     """
+    _logger.info(
+        f"PSD (SHT): detected {grid_type} grid with {len(lons_per_lat)} latitudes and "
+        f"{sum(lons_per_lat)} points, truncation {truncation}."
+    )
     return SphericalHarmonicTransform(lons_per_lat=list(lons_per_lat), truncation=truncation)
 
 
@@ -462,7 +479,8 @@ def sht_psd(
         raise ValueError(f"Unknown grid_type: {grid_type!r}")
 
     trunc = truncation or nlat // 2 - 1
-    sht = _spherical_harmonic_transform(tuple(lons_per_lat), trunc)
+    with SphericalHarmonicTransform.build_lock:
+        sht = _spherical_harmonic_transform(tuple(lons_per_lat), trunc, grid_type)
 
     assert n_points == sht.n_grid_points, (
         f"Input points={n_points} != expected grid points={sht.n_grid_points} "
@@ -796,10 +814,10 @@ def compute_psd_score(
         elif grid_type == "regular":
             expected_pts = sum(_regular_lons_per_lat(nlat_valid))
         else:
-            expected_pts = None
+            expected_pts = n_points
 
         actual_pts = gt.shape[-1]
-        if expected_pts is not None and actual_pts != expected_pts:
+        if actual_pts != expected_pts:
             _logger.warning(
                 f"PSD (SHT): grid point mismatch ({actual_pts} vs expected {expected_pts} "
                 f"for grid_type={grid_type!r}, nlat={nlat_valid}). SHT scores are only "
