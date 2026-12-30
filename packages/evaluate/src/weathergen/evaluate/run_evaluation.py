@@ -337,13 +337,18 @@ def _process_stream(
             )
             _logger.info(f"RUN {run_id} - {stream}: Data loaded successfully.")
             scoring_data = output_data
-            if load_samples != available_data.samples or load_fsteps != score_fsteps:
+            if (
+                load_samples != available_data.samples
+                or load_fsteps != score_fsteps
+                or reader.get_frequency(stream, "evaluation", "forecast_step")
+            ):
                 scoring_data = output_data.subset(
-                    available_data.samples, reader.substep_labels(stream, score_fsteps)
+                    available_data.samples,
+                    reader.substep_labels(stream, score_fsteps, "evaluation"),
                 )
             if plot_fsteps:
                 plotting_data = output_data.subset(
-                    plotting.samples, reader.substep_labels(stream, plot_fsteps)
+                    plotting.samples, reader.substep_labels(stream, plot_fsteps, "plotting")
                 )
 
     # the colour ranges of the plotting samples of this chunk, per plotting forecast step:
@@ -691,7 +696,8 @@ def _run_stream_in_chunks(
             # the chunks are cut in zarr steps; their scores come back labelled by sub-step,
             # and a chunk that loaded the step after its window (froct / troct) scored it too
             score_windows = [
-                reader.substep_labels(stream, t["chunk"]["forecast_step"]) for t in tasks
+                reader.substep_labels(stream, t["chunk"]["forecast_step"], "evaluation")
+                for t in tasks
             ]
             computed = merge_results([o[2] for o in outputs], fsteps=score_windows)
             chunk_ranges = [o[3] for o in outputs]
@@ -701,7 +707,7 @@ def _run_stream_in_chunks(
 
     if stream_cfg.get("plotting"):
         available = reader.check_availability(stream, mode="plotting")
-        plot_steps = reader.substep_labels(stream, available.fsteps)
+        plot_steps = reader.substep_labels(stream, available.fsteps, "plotting")
         colour_ranges = merge_colour_ranges(
             [by_fstep[f] for by_fstep in chunk_ranges for f in plot_steps if f in by_fstep]
         )

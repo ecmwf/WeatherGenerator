@@ -19,6 +19,7 @@ import omegaconf as oc
 # Third-party
 import xarray as xr
 
+from weathergen.common.config import parse_timedelta
 from weathergen.evaluate.utils.derived_channels import is_derivable_channel
 
 _logger = logging.getLogger(__name__)
@@ -147,6 +148,7 @@ class Reader(ABC):
         entries = {
             "regrid": stream_cfg.get("regrid"),
             "ensemble": stream_cfg.get("evaluation", {}).get("ensemble"),
+            "frequency": stream_cfg.get("evaluation", {}).get("frequency"),
             "rank": self.eval_cfg.get("rank"),
             "agg_dims": self.eval_cfg.get("agg_dims"),
             "derived_channels": stream_cfg.get("derived_channels"),
@@ -224,11 +226,29 @@ class Reader(ABC):
         """
         return True
 
-    def substep_labels(self, stream: str, fsteps: list[int]) -> list[int]:
+    def get_frequency(self, stream: str, mode: str, name: str) -> np.timedelta64 | None:
+        """The ``frequency`` of *name* (``sample`` / ``forecast_step``) in the config's *mode*
+        block, None if not set."""
+        value = ((self.get_stream(stream).get(mode) or {}).get("frequency") or {}).get(name)
+        if value is None:
+            return None
+        if not isinstance(value, str) or parse_timedelta(value) <= np.timedelta64(0, "ms"):
+            raise ValueError(
+                f"{stream}: {mode}.frequency.{name} must be a duration with a unit, "
+                f"e.g. '6h', got {value!r}."
+            )
+        return parse_timedelta(value)
+
+    def get_init_times(self, stream: str, samples: list[int]) -> dict[int, np.datetime64]:
+        """The initialisation time per sample (readers of zarr data only)."""
+        raise NotImplementedError
+
+    def substep_labels(self, stream: str, fsteps: list[int], mode: str | None = None) -> list[int]:
         """The forecast-step labels of the data and scores of the forecast steps *fsteps*.
 
         A reader that splits a forecast step into sub-steps overrides this; here the data
-        keeps the forecast steps of the config.
+        keeps the forecast steps of the config.  With *mode*, only the labels at the
+        ``frequency.forecast_step`` of that config block (readers of zarr data only).
         """
         return [int(f) for f in fsteps]
 
@@ -342,9 +362,8 @@ class Reader(ABC):
         for name in ["channel", "fstep", "sample", "ensemble"]:
             if requested[name] is None:
                 # Default to all in Zarr (or to cached score coords if available)
-                if available_data is not None and available[name]:
-                    # Trust the cached score's coordinates (may include expanded
-                    # sub-steps beyond zarr base fsteps).  Validity is guaranteed
+                if available_data is not None and available[name] and name != "fstep":
+                    # Trust the cached score's coordinates.  Validity is guaranteed
                     # by the eval_settings check in load_single_score.
                     requested[name] = available[name]
                 else:
@@ -382,8 +401,13 @@ class Reader(ABC):
                     requested[name] = requested[name] - missing
                     corrected = True
 
-            # Must be a subset of available_data (if provided)
-            if available_data is not None and not requested[name] <= available[name]:
+            # Must be a subset of available_data (if provided); its forecast steps are
+            # sub-step labels, which load_scores checks
+            if (
+                available_data is not None
+                and name != "fstep"
+                and not requested[name] <= available[name]
+            ):
                 missing = requested[name] - available[name]
                 _logger.info(
                     f"{name.capitalize()}(s) {missing} missing in previous "
@@ -486,11 +510,43 @@ class Reader(ABC):
 
         fsteps = _parse_range_list(fsteps, "forecast_step")
         samples = _parse_range_list(samples, "sample")
+        fsteps, samples = normalize(fsteps), normalize(samples)
+
+        # the lists of a window are cut from a selection made here
+        by_step = self.get_frequency(stream, mode, "forecast_step")
+        by_init = self.get_frequency(stream, mode, "sample")
+        if (by_step or by_init) and self.eval_cfg.get("type") in ("csv", "json", "jsonmerge"):
+            _logger.warning(
+                f"RUN {self.run_id} - {stream}: {mode}.frequency is not applied to "
+                f"type {self.eval_cfg.get('type')}."
+            )
+            by_step = by_init = None
+        if by_step and "forecast_step" not in (window or {}):
+            available = sorted(int(f) for f in self.get_forecast_steps())
+            fsteps = [f for f in available if fsteps is None or f in fsteps]
+            fsteps = [f for f in fsteps if self.substep_labels(stream, [f], mode)]
+            if not fsteps:
+                raise ValueError(
+                    f"RUN {self.run_id} - {stream}: no lead time of the requested forecast "
+                    f"steps is a multiple of {mode}.frequency.forecast_step = {by_step.item()}."
+                )
+        if by_init and "sample" not in (window or {}):
+            available = sorted(int(s) for s in self.get_samples(max(samples) if samples else None))
+            samples = [s for s in available if samples is None or s in samples]
+            init_times = self.get_init_times(stream, samples)
+            epoch = np.datetime64(0, "ms")  # 00 UTC
+            samples = [s for s in samples if (init_times[s] - epoch) % by_init == 0]
+            if not samples:
+                hours = sorted({str(t)[11:16] for t in init_times.values()})
+                raise ValueError(
+                    f"RUN {self.run_id} - {stream}: no initialisation time is a multiple of "
+                    f"{mode}.frequency.sample = {by_init.item()}; the samples start at {hours} UTC."
+                )
 
         return DataAvailability(
             score_availability=True,
             channels=normalize(channels),
-            fsteps=normalize(fsteps),
-            samples=normalize(samples),
+            fsteps=fsteps,
+            samples=samples,
             ensemble=normalize(ensemble),
         )
