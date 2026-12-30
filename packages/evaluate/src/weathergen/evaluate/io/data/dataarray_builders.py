@@ -477,7 +477,7 @@ class Regridder:
                 gs = EkGridSpec.from_dict(out_spec)
                 ymax, xmin, ymin, xmax = gs["area"]
                 n_lat, n_lon = out_shape
-                lat_1d = np.linspace(ymin, ymax, n_lat)
+                lat_1d = np.linspace(ymax, ymin, n_lat)
                 lon_1d = np.linspace(xmin, xmax, n_lon)
                 lat_grid, lon_grid = np.meshgrid(lat_1d, lon_1d, indexing="ij")
                 lat = lat_grid.ravel()
