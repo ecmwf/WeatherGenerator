@@ -751,6 +751,7 @@ class Model(torch.nn.Module):
         model_params: ModelParams,
         samples_or_output: BatchSamples | ModelOutput,
         forecast_steps: list[int],
+        with_encoded_state: bool = False,
     ) -> ModelOutput:
         """Forward pass of the model
 
@@ -759,6 +760,8 @@ class Model(torch.nn.Module):
             model_params : Query and embedding parameters
             input : the batch's source samples, or the previous chunk's output
             forecast_steps : global forecast steps of the chunk to roll out
+            with_encoded_state : store the encoded initial state as latent state of forecast
+                step 0 (e.g. to write it); only when step 0 is not a forecast step
         Returns:
             A list containing all prediction results
         """
@@ -782,6 +785,13 @@ class Model(torch.nn.Module):
         # posteriors come from encoding the source window, so they exist only on the first chunk
         if posteriors is not None:
             output.add_latent_prediction(0, "posteriors", posteriors)
+
+        # the slot of forecast step 0 is otherwise empty when step 0 is not a forecast step
+        is_encoded = len(samples_or_output.latent) == 0
+        if with_encoded_state and is_encoded and output.forecast_steps[0] == 0:
+            if 0 not in forecast_steps:
+                latent_state = self.tokens_to_latent_state(None, tokens)
+                output.add_latent_prediction(0, "latent_state", latent_state)
 
         # Allow for pushforward trick
         p_fwd = self.cf.training_config.get("forecast", {}).get("pushforward", False)

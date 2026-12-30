@@ -61,7 +61,7 @@ from weathergen.utils.train_logger import (
     prepare_losses_for_logging,
 )
 from weathergen.utils.utils import get_dtype
-from weathergen.utils.validation_io import write_output
+from weathergen.utils.validation_io import is_latent_output_requested, write_output
 
 logger = logging.getLogger(__name__)
 
@@ -306,6 +306,7 @@ class Trainer(TrainerBase):
         chunks = self._get_forecast_step_chunks(output_idxs, chunk_size)
 
         num_samples_write = mode_cfg.get("output", {}).get("num_samples", 0) * batch_size
+        with_encoded_state = bidx < num_samples_write and is_latent_output_requested(mode_cfg)
 
         # inital data for forecast stepping
         forecast_chunk = batch.get_source_samples()
@@ -325,12 +326,14 @@ class Trainer(TrainerBase):
                     self.model_params,
                     forecast_chunk,
                     chunk,
+                    with_encoded_state=with_encoded_state,
                 )
             else:
                 forecast_chunk = self.ema_model.forward_eval(
                     self.model_params,
                     forecast_chunk,
                     chunk,
+                    with_encoded_state=with_encoded_state,
                 )
             logger.info(f"Chunked inference: processed chunk: {chunk}")
 
@@ -827,17 +830,25 @@ class Trainer(TrainerBase):
 
                         # standard validation/inference
                         if not chunked:
+                            num_samples_write = (
+                                mode_cfg.get("output", {}).get("num_samples", 0) * batch_size
+                            )
+                            with_encoded_state = bidx < num_samples_write and (
+                                is_latent_output_requested(mode_cfg)
+                            )
                             if self.ema_model is None:
                                 preds = self.model(
                                     self.model_params,
                                     batch.get_source_samples(),
                                     batch.get_output_idxs(),
+                                    with_encoded_state=with_encoded_state,
                                 )
                             else:
                                 preds = self.ema_model.forward_eval(
                                     self.model_params,
                                     batch.get_source_samples(),
                                     batch.get_output_idxs(),
+                                    with_encoded_state=with_encoded_state,
                                 )
                             if is_diffusion:
                                 _expand_targets_to_match_preds(preds, targets_and_auxs)
