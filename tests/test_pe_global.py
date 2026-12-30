@@ -14,10 +14,7 @@ import pytest
 import torch
 from omegaconf import OmegaConf
 
-# weathergen.model imports flash_attn thus skip where it is not installed
-pytest.importorskip("flash_attn", reason="flash_attn required by weathergen.model")
-
-from weathergen.model.model import ModelParams  # noqa: E402
+from weathergen.model.model import ModelParams
 
 HEALPIX_LEVEL = 5
 DIM_EMBED = 2048
