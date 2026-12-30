@@ -172,7 +172,7 @@ def write_diffusion_steps_output(
     ``scripts/analytics/diffusion/plot_diffusion_steps.py``.
     """
 
-    if not hasattr(model_output, "diffusion_steps_output") or cf.stage != "inference":
+    if model_output.diffusion_steps_output is None or cf.stage != "inference":
         return
 
     analytics_output = model_output.diffusion_steps_output

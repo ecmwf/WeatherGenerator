@@ -25,7 +25,7 @@ import weathergen.common.config as config
 
 # from weathergen.train.trainer import cfg_keys_to_filter
 from weathergen.train.utils import Stage, flatten_dict
-from weathergen.utils.distributed import ddp_average
+from weathergen.utils.distributed import ddp_average, ddp_union_keys
 from weathergen.utils.inference_logger import AnalyticsOutputWriter
 from weathergen.utils.metrics import get_train_metrics_path, read_metrics_file
 
@@ -288,17 +288,22 @@ def prepare_losses_for_logging(
 
     real_loss = [ddp_average(loss).item() for loss in loss_hist]
 
-    losses_all = defaultdict(list)
-    stddev_all = defaultdict(list)
+    device = loss_hist[0].device if loss_hist else torch.device("cuda")
+    losses = [flatten_dict(d) for d in losses_unweighted_hist]
+    stddevs = [{k: v for k, v in flatten_dict(d).items() if v} for d in stddev_unweighted_hist]
 
-    for d in losses_unweighted_hist:
-        for key, value in flatten_dict(d).items():
-            value = torch.tensor(value, device="cuda") if type(value) is float else value
-            losses_all[key].append(ddp_average(value).item())
+    return real_loss, _average_entries(losses, device), _average_entries(stddevs, device)
 
-    for d in stddev_unweighted_hist:
-        for key, value in flatten_dict(d).items():
-            if value:
-                stddev_all[key].append(ddp_average(value).item())
 
-    return real_loss, losses_all, stddev_all
+def _average_entries(hist: list[dict], device: torch.device) -> dict[str, list[float]]:
+    """
+    Average each entry of each step across ranks. An entry that some rank does not have, e.g. the
+    loss of a stream without data there, is NaN, as for spoofed streams. The ranks agree on the
+    entries first, since each average is a collective call that all of them have to make.
+    """
+    averages = defaultdict(list)
+    for d, keys in zip(hist, ddp_union_keys([list(d) for d in hist]), strict=True):
+        for key in keys:
+            value = torch.as_tensor(d.get(key, torch.nan), dtype=torch.float32, device=device)
+            averages[key].append(ddp_average(value).item())
+    return averages

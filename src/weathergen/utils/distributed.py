@@ -59,6 +59,22 @@ def get_rank() -> int:
     return dist.get_rank()
 
 
+def ddp_union_keys(keys_per_step: list[list[str]]) -> list[list[str]]:
+    """
+    For each step the keys that occur on any rank, in the same order on all ranks.
+
+    The number of steps has to be the same on all ranks.
+    """
+    if not _is_distributed_initialized():
+        return keys_per_step
+    gathered = [None] * dist.get_world_size()
+    dist.all_gather_object(gathered, keys_per_step)
+    return [
+        list(dict.fromkeys(key for keys in step_keys for key in keys))
+        for step_keys in zip(*gathered, strict=True)
+    ]
+
+
 def ddp_average(data: torch.Tensor) -> torch.Tensor:
     """
     Average a tensor across DDP ranks

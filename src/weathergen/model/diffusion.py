@@ -508,7 +508,7 @@ class DiffusionForecastEngine(ForecastEngineBase):
         ``OutputBatchData`` and not readable by the ``evaluate`` package. It is never merged
         into the real output returned by ``Model.forward``.
         """
-        analytics_output = ModelOutput(
+        analytics_output = ModelOutput.empty(
             list(range(forecast_offset, forecast_offset + len(trajectory))),
             forecast_offset,
             source_samples,
