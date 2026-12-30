@@ -691,6 +691,7 @@ class WeatherGenZarrReader(WeatherGenReader):
         fsteps: list[int] | None = None,
         channels: list[str] | None = None,
         ensemble: list[str] | None = None,
+        groups: tuple[str, ...] = ("prediction", "target"),
     ) -> ReaderOutput:
         """Load prediction and target data via direct zarr array access.
 
@@ -704,15 +705,28 @@ class WeatherGenZarrReader(WeatherGenReader):
             Stream name to retrieve data for.
         samples, fsteps, channels, ensemble
             Optional filters; ``None`` means "all".
+        groups : tuple[str, ...]
+            The zarr groups to load, each into the output field of the same name:
+            ``prediction`` and ``target`` by default, ``source`` for the model input (stored
+            at forecast step 0, normalised).
 
         Returns
         -------
         ReaderOutput
-            target/prediction dicts of xarray DataArrays keyed by forecast step.
+            target/prediction/source dicts of xarray DataArrays keyed by forecast step.
         """
         resolved_ensemble = to_list(ensemble or self.get_ensemble(stream))
         ens_select = EnsembleSelect.from_names(resolved_ensemble, self.get_ensemble(stream))
         resolved_fsteps = sorted(int(f) for f in (fsteps or self.get_forecast_steps()))
+        # the targets of an anemoi-target run come from its target source, not from the zarr
+        target_source = self._get_target_source(stream) if "target" in groups else None
+        read_groups = tuple(g for g in groups if not (target_source and g == "target"))
+        zio = self._meta_zio
+        first_item = f"{zio.samples[0]}/{stream}/{resolved_fsteps[0]}"
+        absent = [g for g in read_groups if f"{first_item}/{g}" not in zio.data_root]
+        if absent:
+            _logger.warning(f"RUN {self.run_id} - {stream}: no {', '.join(absent)} in the output.")
+            return ReaderOutput()
         resolved_channels = to_list(
             channels or self.get_stream(stream).get("channels", self.get_channels(stream))
         )
@@ -722,8 +736,7 @@ class WeatherGenZarrReader(WeatherGenReader):
         requested_globals = set(int(s) for s in (samples or self.get_samples()))
         rank_sample_map = self._get_rank_sample_map(max(requested_globals))
 
-        all_targets: dict[int, list[xr.DataArray]] = {}
-        all_predictions: dict[int, list[xr.DataArray]] = {}
+        loaded: dict[str, dict[int, list[xr.DataArray]]] = {}  # per group, per forecast step
         loads = []  # per rank file to read: (rank file, its local samples, their global labels)
         for rank_file, (local_samples, global_offset) in rank_sample_map.items():
             rank_globals = set(range(global_offset, global_offset + len(local_samples)))
@@ -746,10 +759,12 @@ class WeatherGenZarrReader(WeatherGenReader):
 
         # coordinates and channel names of the rank files not read yet, in parallel (each
         # read parses the zip's central directory), then kept for the next get_data calls
-        missing = [rf for rf, _, _ in loads if (rf, stream) not in self._cached_coords_meta]
+        missing = [
+            rf for rf, _, _ in loads if (rf, stream, read_groups[0]) not in self._cached_coords_meta
+        ]
         coords_calls = [
             delayed(_read_coords_and_meta)(
-                str(rf), stream, resolved_fsteps[0], str(rf).endswith(".zip")
+                str(rf), stream, resolved_fsteps[0], str(rf).endswith(".zip"), read_groups[0]
             )
             for rf in missing
         ]
@@ -760,7 +775,7 @@ class WeatherGenZarrReader(WeatherGenReader):
             desc=f"RUN {self.run_id} - {stream}: coordinates of {len(missing)} rank file(s)",
         )
         for rank_file, coords_meta in zip(missing, coords_metas, strict=True):
-            self._cached_coords_meta[(rank_file, stream)] = coords_meta
+            self._cached_coords_meta[(rank_file, stream, read_groups[0])] = coords_meta
 
         states = [
             build_io_state(
@@ -778,8 +793,9 @@ class WeatherGenZarrReader(WeatherGenReader):
                 ens_select,
                 rank=rank_file.stem.split("rank")[-1],
                 sample_labels=rank_global_labels,
-                target_source=self._get_target_source(stream),
-                coords_meta=self._cached_coords_meta[(rank_file, stream)],
+                target_source=target_source,
+                coords_meta=self._cached_coords_meta[(rank_file, stream, read_groups[0])],
+                groups=read_groups,
             )
             for rank_file, rank_local_to_load, rank_global_labels in loads
         ]
@@ -802,26 +818,24 @@ class WeatherGenZarrReader(WeatherGenReader):
                 next_result += n_items
             else:
                 result = get_data_dirstore(state)
-            for fstep, da in result.target.items():
-                all_targets.setdefault(fstep, []).append(da)
-            for fstep, da in result.prediction.items():
-                all_predictions.setdefault(fstep, []).append(da)
+            for group, by_fstep in vars(result).items():
+                for fstep, da in by_fstep.items():
+                    loaded.setdefault(group, {}).setdefault(fstep, []).append(da)
         ranks_loaded = len(states)
 
         global_sample_coords = np.array(sorted(requested_globals))
 
-        merged_targets = self._merge_fsteps(all_targets, global_sample_coords)
-        merged_predictions = self._merge_fsteps(all_predictions, global_sample_coords)
+        merged = {g: self._merge_fsteps(das, global_sample_coords) for g, das in loaded.items()}
 
         ranks_skipped = len(self.rank_files) - ranks_loaded
         _logger.info(
             f"RUN {self.run_id}: Multi-rank load complete. "
-            f"{len(global_sample_coords)} samples × {len(merged_targets)} fsteps "
+            f"{len(global_sample_coords)} samples × {len(next(iter(merged.values()), {}))} fsteps "
             f"(including sub-steps) "
             f"from {ranks_loaded}/{len(self.rank_files)} ranks "
             f"({ranks_skipped} skipped)."
         )
-        return ReaderOutput(target=merged_targets, prediction=merged_predictions)
+        return ReaderOutput(**merged)
 
     def get_stream(self, stream: str):
         """Return the config dictionary for a particular stream.

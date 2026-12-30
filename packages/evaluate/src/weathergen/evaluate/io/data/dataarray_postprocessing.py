@@ -23,43 +23,36 @@ _logger = logging.getLogger(__name__)
 
 
 def select_channels(
-    da_tar: xr.DataArray, da_pred: xr.DataArray, stream, channels, stream_cfg
-) -> tuple[xr.DataArray, xr.DataArray]:
+    das: dict[str, xr.DataArray], stream, channels, stream_cfg
+) -> dict[str, xr.DataArray]:
     """
-    Preprocess the data by scaling z channels if needed and adding lead_time coordinate.
+    Select the requested channels, deriving those that can be derived.
 
     Parameters
     ----------
-    da_tar :
-        Input DataArray to preprocess.
-    da_pred :
-        Input DataArray to preprocess.
+    das :
+        Per zarr group, the DataArray to preprocess.
     stream:
-        Stream name, used to determine if z channels need to be scaled.
+        Stream name.
     channels:
         List of channels to select.
     stream_cfg:
         Stream configuration dictionary, used to determine if derived channels need to be computed.
     Returns
     -------
-        Data arrays with selected channels and added derived channels if applicable.
+        Per zarr group, the DataArray with selected channels and added derived channels if
+        applicable.
     """
     # Ensure channel is a dimension, not a scalar coordinate (can happen after squeeze)
-    if "channel" not in da_tar.dims:
-        da_tar = da_tar.expand_dims("channel")
-    if "channel" not in da_pred.dims:
-        da_pred = da_pred.expand_dims("channel")
+    das = {g: da if "channel" in da.dims else da.expand_dims("channel") for g, da in das.items()}
 
-    assert da_pred.channel.values.tolist() == da_tar.channel.values.tolist(), (
-        "Channels in prediction and target do not match."
+    all_channels = next(iter(das.values())).channel.values.tolist()
+    assert all(da.channel.values.tolist() == all_channels for da in das.values()), (
+        "Channels of the zarr groups do not match."
     )
 
-    all_channels = da_tar.channel.values.tolist()
-
     if set(channels) != set(all_channels):
-        _logger.debug(
-            f"Restricting targets and predictions to channels {channels} for stream {stream}..."
-        )
+        _logger.debug(f"Restricting the data to channels {channels} for stream {stream}...")
 
         dc = DeriveChannels(
             all_channels,
@@ -67,10 +60,10 @@ def select_channels(
             stream_cfg,
         )
 
-        da_tar, da_pred, channels = dc.get_derived_channels(da_tar, da_pred)
+        das, channels = dc.get_derived_channels(das)
 
         # Verify that requested channels are available
-        all_channels = da_tar.channel.values.tolist()
+        all_channels = next(iter(das.values())).channel.values.tolist()
         missing_channels = set(channels) - set(all_channels)
         if missing_channels:
             _logger.warning(
@@ -79,10 +72,9 @@ def select_channels(
             )
             channels = [ch for ch in channels if ch in all_channels]
 
-        da_tar = da_tar.sel(channel=channels)
-        da_pred = da_pred.sel(channel=channels)
+        das = {g: da.sel(channel=channels) for g, da in das.items()}
 
-    return da_tar, da_pred
+    return das
 
 
 def add_lead_time_coord(da: xr.DataArray, sample_dim="sample") -> xr.DataArray:

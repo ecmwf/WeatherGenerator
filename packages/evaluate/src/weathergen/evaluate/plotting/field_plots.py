@@ -27,7 +27,7 @@ from joblib import delayed
 
 from weathergen.evaluate.io.data.io_orchestration import dispatch_parallel, get_num_workers
 from weathergen.evaluate.io.io_reader import DataAvailability, Reader, ReaderOutput
-from weathergen.evaluate.plotting.colour_ranges import plot_colour_ranges
+from weathergen.evaluate.plotting.colour_ranges import data_colour_ranges, plot_colour_ranges
 from weathergen.evaluate.plotting.histograms import histogram_counts
 from weathergen.evaluate.plotting.plot_utils import (
     apply_font_settings,
@@ -65,6 +65,7 @@ def _plot_single_sample(
     maps_config: dict,
     bias_config: dict,
     std_config: dict,
+    source: xr.DataArray | None = None,
 ) -> None:
     """Plot all maps/histograms of *plot_chs* for a single (fstep, sample) pair (loky worker)."""
     matplotlib.use("Agg")
@@ -76,9 +77,11 @@ def _plot_single_sample(
 
     data_selection = {"sample": sample, "stream": stream, "forecast_step": fstep}
 
-    # Prediction, target and bias maps are enabled independently.
-    if plot_target:
-        plotter.create_maps_per_sample(tars, plot_chs, data_selection, "targets", maps_cfg)
+    # Prediction, target, bias and source maps are enabled independently; the target and
+    # source maps (no ensemble) are drawn the same way.
+    for tag, data in (("targets", tars if plot_target else None), ("source", source)):
+        if data is not None:
+            plotter.create_maps_per_sample(data, plot_chs, data_selection, tag, maps_cfg)
 
     # Plot bias once if it doesn't carry an ensemble dimension,
     # otherwise it will be sliced per member inside the loop below.
@@ -293,6 +296,35 @@ def plot_data(
                         "std_config": std_config_dict,
                     }
                 )
+
+    # the source: one per sample, at forecast step 0, drawn by the chunk that has the first
+    # plotting step
+    first_fstep = reader.check_availability(stream, mode="plotting").fsteps[0]
+    if tasks and "source" in spec.maps and first_fstep in available_data.fsteps:
+        source = reader.get_data(
+            stream, available_data.samples, [0], available_data.channels, groups=("source",)
+        ).source
+        for sample in available_data.samples if source else []:
+            das = {fs: select_samples(da, [sample]) for fs, da in source.items()}
+            channels = next(iter(das.values())).channel.values.tolist()
+            ranges = data_colour_ranges(das, das, channels)
+            tasks += [
+                tasks[0]
+                | {
+                    "source": da.sel(channel=[channel]),
+                    "tars": None,
+                    "preds": None,
+                    "bias_data": None,
+                    "sample": sample,
+                    "fstep": fstep,
+                    "plot_chs": [channel],
+                    "ensemble": [],
+                    "plot_target": False,
+                    "maps_config": ranges,
+                }
+                for fstep, da in das.items()
+                for channel in channels
+            ]
 
     _logger.info(
         f"Parallel plotting: dispatching {len(tasks)} (fstep, sample, channel) tasks "
