@@ -108,9 +108,8 @@ def get_next_fstep_data(fstep, da_preds, da_tars, fsteps):
     if next_fstep is not None:
         preds_next = da_preds.get(next_fstep, None)
         tars_next = da_tars.get(next_fstep, None)
-        # a selection by UTC hour: the next step may be valid for other samples
-        if not np.array_equal(da_preds[fstep].sample, da_preds[next_fstep].sample):
-            preds_next, tars_next = None, None
+        if not np.array_equal(da_preds[fstep].sample, preds_next.sample):
+            preds_next, tars_next = None, None  # other samples: selected by UTC hour
     else:
         preds_next = None
         tars_next = None
@@ -158,8 +157,8 @@ def _score_single_fstep(
         for x in (tars, preds, tars_next, preds_next, climatology)
     ]
 
-    # Checked after masking: the region itself may contain no points, or the step no samples.
-    if 0 in (preds.sizes.get("ipoint"), preds.sizes.get("sample")):
+    # Checked after masking: the region itself may contain no points.
+    if preds.sizes.get("ipoint") == 0:
         return None
 
     score_data = VerifiedData(preds, tars, preds_next, tars_next, climatology)
@@ -512,10 +511,7 @@ def store_metrics_for_region(
 
     if "lead_time" in da_preds[fsteps[0]].coords:
         metric_stream = metric_stream.assign_coords(
-            lead_time=(
-                "forecast_step",
-                [int(da_preds[f].lead_time / np.timedelta64(1, "h")) for f in fsteps],
-            )
+            lead_time=("forecast_step", np.full(len(fsteps), -1, dtype=int))
         )
 
     for fstep, combined_metrics, _fstep_attrs in fstep_results:

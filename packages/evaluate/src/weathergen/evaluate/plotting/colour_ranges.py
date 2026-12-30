@@ -45,11 +45,6 @@ def data_colour_ranges(data_tars: dict, data_preds: dict, plot_chs: list[str]) -
         ``ens`` dimension).  Pure numbers, so the ranges of chunks of the data combine
         exactly into those of the whole (``merge_colour_ranges``).
     """
-    # a selection by UTC hour may leave a step without samples
-    data_tars = {fs: da for fs, da in data_tars.items() if da.size}
-    data_preds = {fs: da for fs, da in data_preds.items() if da.size}
-    if not data_tars:
-        return {}
     has_ens = any("ens" in da.dims for da in data_preds.values())
     # the plotted channels only: the data may hold many more (all the stream's channels)
     data_tars = {fs: da.sel(channel=plot_chs) for fs, da in data_tars.items()}

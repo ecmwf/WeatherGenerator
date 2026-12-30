@@ -18,7 +18,6 @@ import omegaconf as oc
 
 # Third-party
 import xarray as xr
-from numpy.typing import NDArray
 
 from weathergen.evaluate.utils.derived_channels import is_derivable_channel
 
@@ -148,14 +147,10 @@ class Reader(ABC):
         entries = {
             "regrid": stream_cfg.get("regrid"),
             "ensemble": stream_cfg.get("evaluation", {}).get("ensemble"),
-            "utc_hours": {
-                name: hours
-                for name in ("sample", "forecast_step")
-                if (hours := self.get_utc_hours(stream, "evaluation", name))
-            },
             "rank": self.eval_cfg.get("rank"),
             "agg_dims": self.eval_cfg.get("agg_dims"),
             "derived_channels": stream_cfg.get("derived_channels"),
+            "utc_hours": self.get_utc_hours(stream, "evaluation"),
         }
         # Defaults that should not trigger cache invalidation
         defaults = {"ensemble": "all", "rank": "all", "agg_dims": "ipoint"}
@@ -173,6 +168,40 @@ class Reader(ABC):
         settings["forecast_steps"] = sorted(int(f) for f in self.get_forecast_steps())
 
         return settings
+
+    def get_utc_hours(self, stream: str, mode: str) -> dict[str, list[int]]:
+        """The ``forecast_step`` / ``sample`` of the config's *mode* block given as UTC hours
+        (``["00UTC", "12UTC"]``); the ones given as indices are left out."""
+        hours = {}
+        for name in ("forecast_step", "sample"):
+            values = (self.get_stream(stream).get(mode) or {}).get(name)
+            if not oc.OmegaConf.is_list(values) or "UTC" not in str(values):
+                continue
+            if not all(re.fullmatch(r"([01]?\d|2[0-4])UTC", str(v)) for v in values):
+                raise ValueError(f"{stream}: {mode}.{name} mixes or misspells UTC hours: {values}")
+            hours[name] = sorted({int(v[:-3]) % 24 for v in values})
+        return hours
+
+    def select_utc_hours(self, data: ReaderOutput, stream: str, mode: str) -> ReaderOutput:
+        """*data* valid (``forecast_step``) and initialised (``sample``) at the UTC hours of the
+        config's *mode* block.  The rest is dropped for the scores and blanked for the plots,
+        which need the same samples at every step; steps with nothing left are dropped."""
+        hours = self.get_utc_hours(stream, mode)
+        if not hours:
+            return data
+        selected = ReaderOutput({}, {})
+        for fstep, target in data.target.items():
+            keep = xr.ones_like(target.valid_time, dtype=bool)
+            if "forecast_step" in hours:
+                keep = keep & target.valid_time.dt.hour.isin(hours["forecast_step"])
+            if "sample" in hours:
+                keep = keep & target.init_times.dt.hour.isin(hours["sample"])
+            if keep.any():
+                drop = mode == "evaluation"
+                selected.target[fstep] = target.where(keep, drop=drop)
+                selected.prediction[fstep] = data.prediction[fstep].where(keep, drop=drop)
+        _logger.info(f"{stream}: {mode} at UTC hours {hours}: steps {list(selected.target)}")
+        return selected
 
     def get_stream(self, stream: str):
         """
@@ -230,45 +259,13 @@ class Reader(ABC):
         """
         return True
 
-    def get_utc_hours(self, stream: str, mode: str, name: str) -> list[int] | None:
-        """The hours of a ``sample`` / ``forecast_step`` given as ``["00UTC", "12UTC"]`` in the
-        config's *mode* block, None if it is given as indices."""
-        value = (self.get_stream(stream).get(mode) or {}).get(name)
-        values = [value] if isinstance(value, str | int | None) else list(value)
-        if not any("UTC" in str(v) for v in values):
-            return None
-        for v in values:
-            if not re.match(r"^([01]?\d|2[0-4])UTC$", str(v)):
-                raise ValueError(
-                    f"{stream}: {mode}.{name} must be a list of UTC hours only, "
-                    f"e.g. ['00UTC', '12UTC'], got {values}."
-                )
-        return sorted({int(str(v)[:-3]) % 24 for v in values})
-
-    def get_init_times(self, stream: str, samples: list[int]) -> dict[int, np.datetime64]:
-        """The initialisation time per sample (readers of zarr data only)."""
-        raise NotImplementedError
-
-    @staticmethod
-    def at_utc_hours(times: NDArray, hours: list[int]) -> NDArray:
-        """Whether each of the datetimes *times* is at one of the full UTC *hours*."""
-        day = np.timedelta64(24, "h")
-        time_of_day = (times - np.datetime64(0, "ns")) % day
-        return np.isin(time_of_day, np.array(hours) * np.timedelta64(1, "h"))
-
-    def substep_labels(self, stream: str, fsteps: list[int], mode: str | None = None) -> list[int]:
+    def substep_labels(self, stream: str, fsteps: list[int]) -> list[int]:
         """The forecast-step labels of the data and scores of the forecast steps *fsteps*.
 
         A reader that splits a forecast step into sub-steps overrides this; here the data
-        keeps the forecast steps of the config.  With *mode*, only the labels valid at the UTC
-        hours of that config block for one of its samples (readers of zarr data only).
+        keeps the forecast steps of the config.
         """
         return [int(f) for f in fsteps]
-
-    def select_valid_hours(self, data: ReaderOutput, stream: str, mode: str) -> ReaderOutput:
-        """*data* with, at each forecast step, only the samples valid at the UTC hours of the
-        ``forecast_step`` of the config's *mode* block (readers of zarr data only)."""
-        return data
 
     @abstractmethod
     def load_scores(
@@ -380,8 +377,9 @@ class Reader(ABC):
         for name in ["channel", "fstep", "sample", "ensemble"]:
             if requested[name] is None:
                 # Default to all in Zarr (or to cached score coords if available)
-                if available_data is not None and available[name] and name != "fstep":
-                    # Trust the cached score's coordinates.  Validity is guaranteed
+                if available_data is not None and available[name]:
+                    # Trust the cached score's coordinates (may include expanded
+                    # sub-steps beyond zarr base fsteps).  Validity is guaranteed
                     # by the eval_settings check in load_single_score.
                     requested[name] = available[name]
                 else:
@@ -419,13 +417,8 @@ class Reader(ABC):
                     requested[name] = requested[name] - missing
                     corrected = True
 
-            # Must be a subset of available_data (if provided); its forecast steps are
-            # sub-step labels, which load_scores checks
-            if (
-                available_data is not None
-                and name != "fstep"
-                and not requested[name] <= available[name]
-            ):
+            # Must be a subset of available_data (if provided)
+            if available_data is not None and not requested[name] <= available[name]:
                 missing = requested[name] - available[name]
                 _logger.info(
                     f"{name.capitalize()}(s) {missing} missing in previous "
@@ -515,6 +508,10 @@ class Reader(ABC):
 
         samples = stream_cfg[mode].get("sample", None)
         fsteps = stream_cfg[mode].get("forecast_step", None)
+        # UTC hours are selected on the loaded data (select_utc_hours)
+        hours = self.get_utc_hours(stream, mode)
+        samples = None if "sample" in hours else samples
+        fsteps = None if "forecast_step" in hours else fsteps
         if window is not None:
             samples = list(window["sample"]) if "sample" in window else samples
             fsteps = list(window["forecast_step"]) if "forecast_step" in window else fsteps
@@ -526,50 +523,13 @@ class Reader(ABC):
         elif ensemble == "std":
             ensemble = ["std"]
 
-        # UTC hours select from all the steps / samples, below; a window is cut from that
-        valid_hours = "forecast_step" not in (window or {}) and self.get_utc_hours(
-            stream, mode, "forecast_step"
-        )
-        init_hours = "sample" not in (window or {}) and self.get_utc_hours(stream, mode, "sample")
-        fsteps = None if valid_hours else fsteps
-        samples = None if init_hours else samples
-
         fsteps = _parse_range_list(fsteps, "forecast_step")
         samples = _parse_range_list(samples, "sample")
-        fsteps, samples = normalize(fsteps), normalize(samples)
-
-        if (valid_hours or init_hours) and self.eval_cfg.get("type") in (
-            "csv",
-            "json",
-            "jsonmerge",
-        ):
-            _logger.warning(
-                f"RUN {self.run_id} - {stream}: the UTC hours of {mode} are not applied to "
-                f"type {self.eval_cfg.get('type')}."
-            )
-            valid_hours = init_hours = None
-        if init_hours:
-            init_times = self.get_init_times(stream, sorted(self.get_samples()))
-            samples = [s for s, t in init_times.items() if self.at_utc_hours(t, init_hours)]
-            if not samples:
-                starts = sorted({str(t)[11:16] for t in init_times.values()})
-                raise ValueError(
-                    f"RUN {self.run_id} - {stream}: no sample of {mode} starts at {init_hours} "
-                    f"UTC; the samples start at {starts} UTC."
-                )
-        if valid_hours:
-            fsteps = sorted(int(f) for f in self.get_forecast_steps())
-            fsteps = [f for f in fsteps if self.substep_labels(stream, [f], mode)]
-            if not fsteps:
-                raise ValueError(
-                    f"RUN {self.run_id} - {stream}: no forecast step of {mode} is valid at "
-                    f"{valid_hours} UTC."
-                )
 
         return DataAvailability(
             score_availability=True,
             channels=normalize(channels),
-            fsteps=fsteps,
-            samples=samples,
+            fsteps=normalize(fsteps),
+            samples=normalize(samples),
             ensemble=normalize(ensemble),
         )

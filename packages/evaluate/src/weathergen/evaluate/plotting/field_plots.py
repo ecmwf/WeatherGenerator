@@ -213,6 +213,7 @@ def plot_data(
             ensemble=available_data.ensemble,
         )
 
+    model_output = reader.select_utc_hours(model_output, stream, "plotting")
     da_tars = model_output.target
     da_preds = model_output.prediction
 
@@ -228,18 +229,13 @@ def plot_data(
 
     if plot_fstep_set is not None:
         # the requested steps are zarr steps; the data is keyed by sub-step label
-        plot_fstep_set = set(reader.substep_labels(stream, sorted(plot_fstep_set), "plotting"))
+        plot_fstep_set = set(reader.substep_labels(stream, sorted(plot_fstep_set)))
         da_tars = {fs: da for fs, da in da_tars.items() if fs in plot_fstep_set}
         da_preds = {fs: da for fs, da in da_preds.items() if fs in plot_fstep_set}
 
     if not da_tars:
         _logger.info(f"Skipping Plot Data for {stream}. No matching fsteps after filtering.")
         return {}
-
-    # the plots across samples need the same samples at every step: from all_*, blanked below
-    all_tars, all_preds = da_tars, da_preds
-    valid = reader.select_valid_hours(ReaderOutput(da_tars, da_preds), stream, "plotting")
-    da_tars, da_preds = valid.target, valid.prediction
 
     if not isinstance(global_plotting_opts.get(stream), oc.DictConfig):
         global_plotting_opts[stream] = oc.DictConfig({})
@@ -275,6 +271,8 @@ def plot_data(
         for sample in plot_samples:
             sample_tars = select_samples(tars, [sample])
             sample_preds = select_samples(preds, [sample])
+            if sample_preds.isnull().all():  # not at the UTC hours selected
+                continue
             sample_bias = select_samples(bias_data, [sample]) if plot_bias else None
             for channel in plot_chs:
                 tasks.append(
@@ -311,13 +309,13 @@ def plot_data(
     # the plots across samples: per-sample quantities of the plotting samples, drawn once
     # all the samples of all runs are there (plot_evaluation)
     statistics = {}
-    first = next(iter(all_tars.values()))
+    first = next(iter(da_tars.values()))
     samples = filter_set(list(np.unique(first.sample.values)), plot_sample_set)
     channels = filter_set(list(np.atleast_1d(first.channel.values)), plot_channel_set)
     if "across_samples" in spec.histograms:
         statistics["histogram_counts"] = histogram_counts(
-            all_tars,
-            all_preds,
+            da_tars,
+            da_preds,
             samples,
             channels,
             plotter_cfg["regions"],
@@ -327,22 +325,7 @@ def plot_data(
         ).assign_attrs(runplot_dir=str(reader.runplot_dir))
     if plot_timeseries:
         statistics["region_means"] = Timeseries(
-            {fs: select_samples(da, samples) for fs, da in all_preds.items()},
-            {fs: select_samples(da, samples) for fs, da in all_tars.items()},
+            {fs: select_samples(da, samples) for fs, da in da_preds.items()},
+            {fs: select_samples(da, samples) for fs, da in da_tars.items()},
         ).region_means(plotter_cfg["regions"], channels)
-    if statistics and reader.get_utc_hours(stream, "plotting", "forecast_step"):
-        shown = xr.DataArray(
-            [[s in da.sample.values for da in da_tars.values()] for s in samples],
-            coords={"sample": samples, "forecast_step": list(da_tars)},
-        )
-        if "histogram_counts" in statistics:
-            counts = statistics["histogram_counts"]
-            # as _mergeable_statistics of no values
-            empty = xr.DataArray([0.0, np.nan, np.nan, 0.0, 0.0, 0.0], dims="stat")
-            statistics["histogram_counts"] = counts.assign(
-                counts=counts.counts.where(shown, 0.0),
-                statistics=counts.statistics.where(shown, empty),
-            )
-        if "region_means" in statistics:
-            statistics["region_means"] = statistics["region_means"].where(shown)
     return statistics

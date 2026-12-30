@@ -166,7 +166,7 @@ def plot_timeseries(
 
 def _runs_at(by_run: dict[str, xr.Dataset], init_time) -> dict[str, xr.Dataset]:
     """The sample of *init_time* in each run that has it (the first when a run has several),
-    without the forecast steps that a selection by UTC hour left blank."""
+    without its blank forecast steps (not at the UTC hours selected)."""
     at = {
         run_id: ds.isel(sample=int(np.flatnonzero(ds.init_times.values == init_time)[0]))
         for run_id, ds in by_run.items()

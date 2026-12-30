@@ -95,6 +95,8 @@ class DistStats:
     ) -> "DistStats":
         """From the count, min, max and the sums of the values, squares and cubes (exact,
         mergeable over chunks of samples); *median* is read off the merged histogram."""
+        if not count:  # no value: the caller skips the figure
+            return cls(0, *[float("nan")] * 6)
         mean = s1 / count
         var = max(s2 / count - mean**2, 0.0)
         m3 = s3 / count - 3 * mean * s2 / count + 2 * mean**3

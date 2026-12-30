@@ -12,7 +12,6 @@ import logging
 from pathlib import Path
 
 # Third-party
-import numpy as np
 import xarray as xr
 
 # Local application / package
@@ -333,17 +332,9 @@ class WeatherGenMergeReader(Reader):
         _logger.debug(f"Checking regular spacing for stream {stream}...")
         return all(reader.is_gridded_data(stream) for reader in self.readers)
 
-    def get_init_times(self, stream: str, samples: list[int]) -> dict[int, np.datetime64]:
-        """The initialisation time per sample, which the merged runs share."""
-        return self.readers[0].get_init_times(stream, samples)
-
-    def select_valid_hours(self, data: ReaderOutput, stream: str, mode: str) -> ReaderOutput:
-        """As for one run: the merged runs share the initialisation times."""
-        return self.readers[0].select_valid_hours(data, stream, mode)
-
-    def substep_labels(self, stream: str, fsteps: list[int], mode: str | None = None) -> list[int]:
+    def substep_labels(self, stream: str, fsteps: list[int]) -> list[int]:
         """The forecast-step labels of the merged data: those of the readers, which must agree."""
-        labels = [reader.substep_labels(stream, fsteps, mode) for reader in self.readers]
+        labels = [reader.substep_labels(stream, fsteps) for reader in self.readers]
         if any(lab != labels[0] for lab in labels):
             raise ValueError(
                 f"RUN {self.run_id} - {stream}: the merged runs {self.run_ids} do not split "
