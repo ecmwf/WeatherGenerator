@@ -396,7 +396,7 @@ def detect_grid_type(
 
 @functools.lru_cache(maxsize=16)
 def _spherical_harmonic_transform(
-    lons_per_lat: tuple[int, ...], truncation: int
+    lons_per_lat: tuple[int, ...], truncation: int, grid_type: str
 ) -> SphericalHarmonicTransform:
     """``SphericalHarmonicTransform(lons_per_lat, truncation)``, built once per process for
     each grid and truncation.
@@ -415,12 +415,18 @@ def _spherical_harmonic_transform(
         the cache key must be hashable).
     truncation : int
         Spectral truncation of the transform.
+    grid_type : str
+        Detected grid type, for the log message (shown once per grid, not once per field).
 
     Returns
     -------
     SphericalHarmonicTransform
         The transform, shared by the callers of this process with the same arguments.
     """
+    _logger.info(
+        f"PSD (SHT): detected {grid_type} grid with {len(lons_per_lat)} latitudes and "
+        f"{sum(lons_per_lat)} points, truncation {truncation}."
+    )
     return SphericalHarmonicTransform(lons_per_lat=list(lons_per_lat), truncation=truncation)
 
 
@@ -474,7 +480,7 @@ def sht_psd(
 
     trunc = truncation or nlat // 2 - 1
     with SphericalHarmonicTransform.build_lock:
-        sht = _spherical_harmonic_transform(tuple(lons_per_lat), trunc)
+        sht = _spherical_harmonic_transform(tuple(lons_per_lat), trunc, grid_type)
 
     assert n_points == sht.n_grid_points, (
         f"Input points={n_points} != expected grid points={sht.n_grid_points} "
