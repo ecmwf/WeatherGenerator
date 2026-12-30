@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import threading
 
 import numpy as np
 from scipy.interpolate import griddata
@@ -103,6 +104,9 @@ class SphericalHarmonicTransform:
     truncation : int
         Maximum total wavenumber to retain.
     """
+
+    # one thread builds a transform at a time, the others then find it in the cache
+    build_lock = threading.Lock()
 
     def __init__(self, lons_per_lat: list[int], truncation: int) -> None:
         self.lons_per_lat = lons_per_lat
@@ -469,7 +473,8 @@ def sht_psd(
         raise ValueError(f"Unknown grid_type: {grid_type!r}")
 
     trunc = truncation or nlat // 2 - 1
-    sht = _spherical_harmonic_transform(tuple(lons_per_lat), trunc)
+    with SphericalHarmonicTransform.build_lock:
+        sht = _spherical_harmonic_transform(tuple(lons_per_lat), trunc)
 
     assert n_points == sht.n_grid_points, (
         f"Input points={n_points} != expected grid points={sht.n_grid_points} "
