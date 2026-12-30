@@ -228,7 +228,7 @@ def plot_data(
 
     if plot_fstep_set is not None:
         # the requested steps are zarr steps; the data is keyed by sub-step label
-        plot_fstep_set = set(reader.substep_labels(stream, sorted(plot_fstep_set)))
+        plot_fstep_set = set(reader.substep_labels(stream, sorted(plot_fstep_set), "plotting"))
         da_tars = {fs: da for fs, da in da_tars.items() if fs in plot_fstep_set}
         da_preds = {fs: da for fs, da in da_preds.items() if fs in plot_fstep_set}
 

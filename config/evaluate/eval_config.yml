@@ -113,6 +113,9 @@ default_streams:
     evaluation:
       forecast_step: "all"
       sample: "all"
+      # or by time, also under plotting:
+      # forecast_step: "12h"       #every 12 h of lead time; ["12h", "36h"]: only these two
+      # sample: ["00UTC", "12UTC"] #the forecasts initialised at 00 and 12 UTC
       ensemble: "all" #supported: "all", "mean", [0,1,2]
     plotting:
       sample: [1, 3]
