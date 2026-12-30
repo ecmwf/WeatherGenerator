@@ -1,21 +1,30 @@
-"""Tests for vectorized get_target_coords_local.
+"""Tests for TargetCoords, the features of the target coordinates.
 
-Equivalence cases compare against the frozen split/cat path. The standalone
-two-cell case asserts hand-checked columns and does not call the original.
+Without normalization the features are compared against the frozen implementation that was used
+before TargetCoords. There is no such reference with normalization, so this is tested by its
+properties.
 """
 
 import numpy as np
 import pytest
 import torch
 from astropy_healpix.healpy import ang2pix
+from omegaconf import OmegaConf
 
-from weathergen.datasets.tokenizer import Tokenizer
-from weathergen.datasets.tokenizer_utils import (
-    _rotate_points_per_cell,
-    get_target_coords_local,
-    theta_phi_to_standard_coords,
-)
-from weathergen.datasets.utils import s2tor3, vecs_to_rots
+from weathergen.datasets.target_coords import TargetCoords, _rotate_points_per_cell
+from weathergen.datasets.tokenizer_utils import theta_phi_to_standard_coords
+from weathergen.datasets.utils import healpix_verts_rots, s2tor3, vecs_to_rots
+
+HEALPIX_LEVEL = 2
+NUM_CELLS = 12 * 4**HEALPIX_LEVEL
+# position of the cell points within the healpix cell
+CELL_POINTS = {
+    "south_vertex": (0.0, 0.0),
+    "east_vertex": (1.0, 0.0),
+    "north_vertex": (1.0, 1.0),
+    "west_vertex": (0.0, 1.0),
+    "center": (0.5, 0.5),
+}
 
 
 def _locs_to_cell_coords_ctrs(healpix_centers_rots: torch.Tensor, locs: list[torch.Tensor]):
@@ -145,188 +154,205 @@ def _get_target_coords_local_original(
     return a
 
 
-def _pack_coords_by_cell(coords: torch.Tensor, hl: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """Order points by nested healpix cell, matching TokenizerMasking packing."""
+def _encode_original(target_coords, stream_id, points_per_cell, coords, geoinfos, times):
+    """Old implementation with the healpix geometry of TargetCoords.
+
+    Two differences to TargetCoords are intended: the old implementation writes the stream id only
+    to the first point, and it overwrites columns 95-98 with sin/cos of lat/lon. The stream id is
+    set for all points here, and the overwritten columns are set to NaN and not compared.
+    """
+    original = _get_target_coords_local_original(
+        stream_id,
+        HEALPIX_LEVEL,
+        points_per_cell,
+        coords,
+        geoinfos,
+        times,
+        [target_coords.cell_points_rots[p] for p in CELL_POINTS],
+        target_coords.hpy_verts_local_target.flatten(2, 3),
+        target_coords.hpy_nctrs_target,
+    )
+    original[:, 0] = stream_id
+    original[:, 95:99] = torch.nan
+    return original
+
+
+def _assert_identical(features, original):
+    """Identical values in all columns that are not NaN in the old implementation"""
+    assert features.shape == original.shape
+    columns = ~original.isnan().any(dim=0)
+    assert torch.equal(features[:, columns], original[:, columns])
+
+
+def _stream_info(num_geoinfos=0, abs_coords=False, **local_coords):
+    return OmegaConf.create(
+        {
+            "stream_id": 3,
+            "geoinfo_channels": [f"geoinfo_{i}" for i in range(num_geoinfos)],
+            "target_coords": {"abs_coords": abs_coords, "local_coords": local_coords},
+        }
+    )
+
+
+def _random_points(num_points, num_geoinfos=0, seed=0):
+    """Random target points ordered by healpix cell: points per cell, lat/lon, geoinfos, times"""
+    rng = np.random.default_rng(seed)
+    lats, lons = rng.uniform(-89.0, 89.0, num_points), rng.uniform(-180.0, 180.0, num_points)
+    coords = torch.tensor(np.stack([lats, lons], axis=1), dtype=torch.float32)
+
     thetas, phis = theta_phi_to_standard_coords(coords)
-    hpy = ang2pix(2**hl, np.asarray(thetas), np.asarray(phis), nest=True)
-    order = np.argsort(hpy, kind="stable")
-    packed = coords[torch.as_tensor(order, dtype=torch.long)]
-    counts = np.bincount(hpy, minlength=12 * 4**hl)
-    return packed, torch.from_numpy(counts.astype(np.int32))
+    cells = ang2pix(2**HEALPIX_LEVEL, thetas.numpy(), phis.numpy(), nest=True)
+    points_per_cell = torch.from_numpy(np.bincount(cells, minlength=NUM_CELLS).astype(np.int32))
+
+    geoinfos = torch.tensor(rng.normal(size=(num_points, num_geoinfos)), dtype=torch.float32)
+    times = torch.tensor(rng.normal(size=(num_points, 5)), dtype=torch.float32)
+    return points_per_cell, coords[np.argsort(cells, kind="stable")], geoinfos, times
 
 
-def _random_latlon(n: int, seed: int) -> torch.Tensor:
-    rng = np.random.default_rng(seed)
-    lat = rng.uniform(-89.0, 89.0, n).astype(np.float32)
-    lon = rng.uniform(-180.0, 180.0, n).astype(np.float32)
-    return torch.tensor(np.stack([lat, lon], axis=1))
-
-
-def _geo_times(n: int, n_geo: int, seed: int) -> tuple[torch.Tensor, torch.Tensor]:
-    rng = np.random.default_rng(seed)
-    geo = torch.tensor(rng.normal(size=(n, n_geo)).astype(np.float32))
-    times = torch.tensor(rng.normal(size=(n, 5)).astype(np.float32))
-    return geo, times
+def _points_at_cell_points(cell_point):
+    """One target point per cell, at the given cell point, without geoinfos and with zero times"""
+    points, _ = healpix_verts_rots(HEALPIX_LEVEL, *CELL_POINTS[cell_point])
+    lats = torch.rad2deg(torch.asin(points[:, 2]))
+    lons = torch.rad2deg(torch.atan2(points[:, 1], points[:, 0])) - 180.0
+    return (
+        torch.ones(NUM_CELLS, dtype=torch.int32),
+        torch.stack([lats, lons], dim=1).to(torch.float32),
+        torch.zeros((NUM_CELLS, 0)),
+        torch.zeros((NUM_CELLS, 5)),
+    )
 
 
 @pytest.fixture(scope="module")
-def target_geometry():
-    hl = 2
-    tok = Tokenizer(hl)
-    return {
-        "hl": hl,
-        "verts_rots": tok.hpy_verts_rots_target,
-        "verts_local": tok.hpy_verts_local_target,
-        "nctrs": tok.hpy_nctrs_target,
-    }
+def target_coords():
+    return TargetCoords(HEALPIX_LEVEL)
 
 
-def test_rotate_points_per_cell_toy_example():
+def test_rotate_points_per_cell():
     """4 cells / 5 points: empty, two in cell 1, empty, three in cell 3."""
-    r1 = torch.eye(3, dtype=torch.float32)
-    r3 = torch.tensor(
-        [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
-        dtype=torch.float32,
-    )
+    r1 = torch.eye(3)
+    r3 = torch.tensor([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
     cell_rots = torch.stack([torch.eye(3), r1, torch.eye(3), r3])
-    points = torch.tensor(
-        [
-            [1.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            [1.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            [0.0, 0.0, 1.0],
-        ]
-    )
-    counts = torch.tensor([0, 2, 0, 3], dtype=torch.int32)
+    points = torch.eye(3)[[0, 1, 0, 1, 2]]
+    points_per_cell = torch.tensor([0, 2, 0, 3], dtype=torch.int32)
 
-    got = _rotate_points_per_cell(cell_rots, points, counts)
-    expected = torch.stack(
-        [
-            r1 @ points[0],
-            r1 @ points[1],
-            r3 @ points[2],
-            r3 @ points[3],
-            r3 @ points[4],
-        ]
-    )
-    assert torch.equal(got, expected)
+    rotated = _rotate_points_per_cell(cell_rots, points, points_per_cell)
+
+    expected = [r1 @ points[0], r1 @ points[1], r3 @ points[2], r3 @ points[3], r3 @ points[4]]
+    assert torch.equal(rotated, torch.stack(expected))
 
 
-def test_get_target_coords_local_known_two_cells():
-    """Two packed points, identity vertex frames, north-pole neighbor centers.
+@pytest.mark.parametrize(
+    "num_points, num_geoinfos",
+    [
+        pytest.param(1, 0, id="one_point"),
+        pytest.param(7, 2, id="sparse"),
+        pytest.param(200, 0, id="dense_no_geoinfos"),
+        # with 5 geoinfos the columns that are not compared are other features than without
+        pytest.param(200, 5, id="dense_with_geoinfos"),
+    ],
+)
+def test_matches_original(target_coords, num_points, num_geoinfos):
+    """All local coords without normalization are identical to the old implementation"""
+    points = _random_points(num_points, num_geoinfos)
+    stream_info = _stream_info(num_geoinfos, normalization=False)
 
-    Does not call the frozen original. Geometry is synthetic (2 cells), not Tokenizer.
+    features = target_coords.encode(stream_info, *points)
 
-      row 0 / cell 0: lat=0, lon=-180  ->  p = (1, 0, 0)
-      row 1 / cell 1: lat=90, lon=0    ->  p = (0, 0, 1)
+    assert features.shape == (num_points, TargetCoords.get_size(stream_info))
+    _assert_identical(features, _encode_original(target_coords, 3, *points))
 
-    Vertex rotations are I, so each vertex offset is ``ref - p`` with ref=(1,0,0).
-    Neighbor centers are (0,0,1); ``vecs_to_rots`` then maps (x,y,z) -> (z,y,-x),
-    so the 8 neighbor offsets are ``ref - (z, y, -x)``.
-    ``verts_local`` is 0.1 in cell 0 and 0.2 in cell 1 (copied into each vertex block).
-    """
-    coords = torch.tensor([[0.0, -180.0], [90.0, 0.0]], dtype=torch.float32)
-    counts = torch.tensor([1, 1], dtype=torch.int32)
-    n_cells = 2
-    times = torch.tensor(
-        [[1.0, 2.0, 3.0, 4.0, 5.0], [6.0, 7.0, 8.0, 9.0, 10.0]],
-        dtype=torch.float32,
-    )
-    geo = torch.zeros((2, 0), dtype=torch.float32)
-    ident = torch.eye(3, dtype=torch.float32).unsqueeze(0).repeat(n_cells, 1, 1)
-    verts_rots = [ident.clone() for _ in range(5)]
-    verts_local = torch.zeros((n_cells, 5, 12), dtype=torch.float32)
-    verts_local[0] = 0.1
-    verts_local[1] = 0.2
-    nctrs = torch.tensor([0.0, 0.0, 1.0]).expand(8, n_cells, 3).contiguous()
 
-    got = get_target_coords_local(
-        stream_id=7.0,
-        hlc=0,
-        masked_points_per_cell=counts,
-        coords=coords,
-        target_geoinfos=geo,
-        target_times=times,
-        verts_rots=verts_rots,
-        verts_local=verts_local,
-        nctrs=nctrs,
+@pytest.mark.parametrize("abs_coords", [False, True])
+@pytest.mark.parametrize("relative_to_nbors", [False, True])
+@pytest.mark.parametrize("cell_shape", [False, True])
+@pytest.mark.parametrize("ref_points", [False, "all", ["south_vertex", "center"]])
+def test_config_options_match_original(
+    target_coords, ref_points, cell_shape, relative_to_nbors, abs_coords
+):
+    """Each config option selects the respective columns of the old implementation"""
+    points = _random_points(200, num_geoinfos=2)
+    stream_info = _stream_info(
+        num_geoinfos=2,
+        abs_coords=abs_coords,
+        relative_to_reference_point=ref_points,
+        cell_shape=cell_shape,
+        relative_to_nbors=relative_to_nbors,
+        normalization=False,
     )
 
-    p = s2tor3(*theta_phi_to_standard_coords(coords))
-    torch.testing.assert_close(p[0], torch.tensor([1.0, 0.0, 0.0]), atol=1e-5, rtol=0)
-    torch.testing.assert_close(p[1], torch.tensor([0.0, 0.0, 1.0]), atol=1e-5, rtol=0)
+    features = target_coords.encode(stream_info, *points)
 
-    assert got.shape == (2, 105)
-    assert got[0, 0].item() == 7.0
-    assert got[1, 0].item() == 0.0
-    torch.testing.assert_close(got[:, 1:6], times)
+    # stream id, times and geoinfos
+    original = _encode_original(target_coords, 3, *points)
+    original, original_local = original[:, :8], original[:, 8:]
+    expected = [original]
+    if abs_coords:
+        lats, lons = torch.deg2rad(points[1]).split(1, dim=1)
+        expected += [torch.sin(lats), torch.cos(lats), torch.sin(lons), torch.cos(lons)]
+    for i, cell_point in enumerate(CELL_POINTS):
+        if ref_points == "all" or (ref_points and cell_point in ref_points):
+            expected.append(original_local[:, 15 * i : 15 * i + 3])
+        if cell_shape:
+            expected.append(original_local[:, 15 * i + 3 : 15 * i + 15])
+    if relative_to_nbors:
+        expected.append(original_local[:, 75:])
 
-    ref = torch.tensor([1.0, 0.0, 0.0])
-    vertex_off = ref - p
-    neighbor_off = ref - torch.stack(
-        [torch.tensor([p[i, 2], p[i, 1], -p[i, 0]]) for i in range(2)]
+    assert features.shape == (200, TargetCoords.get_size(stream_info))
+    _assert_identical(features, torch.cat(expected, dim=1))
+
+
+@pytest.mark.parametrize("cell_point", CELL_POINTS)
+def test_points_at_cell_points(target_coords, cell_point):
+    """The offset of a target point at a cell point is zero to this cell point, and to the other
+    ones it is the offset of this cell point in the cell shape. This does not use the old
+    implementation and also checks the order of the cell points in the cell shape."""
+    stream_info = _stream_info(normalization=False, relative_to_nbors=False)
+
+    features = target_coords.encode(stream_info, *_points_at_cell_points(cell_point))
+
+    # <cells, cell points, target point and the 4 other cell points, xyz>, after stream id and time
+    local_coords = features[:, 6:].reshape(NUM_CELLS, 5, 5, 3)
+    for i, ref_point in enumerate(CELL_POINTS):
+        offset, cell_shape = local_coords[:, i, 0], local_coords[:, i, 1:]
+        others = [p for p in CELL_POINTS if p != ref_point]
+        if ref_point == cell_point:
+            expected = torch.zeros(NUM_CELLS, 3)
+        else:
+            expected = cell_shape[:, others.index(cell_point)]
+        torch.testing.assert_close(offset, expected, atol=1e-6, rtol=0)
+
+
+def test_normalization_cell_shape(target_coords):
+    """With one point per cell the normalized cell shape has mean 0 and standard deviation 1"""
+    stream_info = _stream_info(relative_to_reference_point=False, relative_to_nbors=False)
+
+    features = target_coords.encode(stream_info, *_points_at_cell_points("center"))
+
+    cell_shape = features[:, 6:].reshape(-1, 3)
+    torch.testing.assert_close(cell_shape.mean(dim=0), torch.zeros(3), atol=1e-5, rtol=0)
+    torch.testing.assert_close(cell_shape.std(dim=0), torch.ones(3), atol=1e-5, rtol=0)
+
+
+def test_normalization_undone(target_coords):
+    """Undoing the normalization gives the features without normalization. It is on by default,
+    and the offsets to the neighbors are normalized with twice the mean and spread."""
+    points = _random_points(200, num_geoinfos=2)
+    normalized = target_coords.encode(_stream_info(num_geoinfos=2), *points)
+    original = target_coords.encode(_stream_info(num_geoinfos=2, normalization=False), *points)
+
+    # stream id, times and geoinfos are not normalized
+    assert torch.equal(normalized[:, :8], original[:, :8])
+
+    mean, std = target_coords.hpy_verts_diff_mean, target_coords.hpy_verts_diff_std
+    local_coords = normalized[:, 8:].reshape(200, -1, 3)
+    undone = torch.cat(
+        [local_coords[:, :25] * std + mean, local_coords[:, 25:] * 2 * std + 2 * mean], dim=1
     )
-    for row, cell in ((0, 0), (1, 1)):
-        local = torch.full((12,), 0.1 if cell == 0 else 0.2)
-        for base in (6, 21, 36, 51, 66):
-            torch.testing.assert_close(got[row, base : base + 3], vertex_off[row], atol=1e-5, rtol=0)
-            torch.testing.assert_close(got[row, base + 3 : base + 15], local, atol=0, rtol=0)
-        # First four neighbor triples (81:93). Columns 95-98 are then overwritten
-        # with sin/cos of lat/lon (production layout).
-        for k in range(4):
-            col = 81 + 3 * k
-            torch.testing.assert_close(got[row, col : col + 3], neighbor_off[row], atol=1e-5, rtol=0)
-
-    # Production overwrites these four columns after the neighbor block.
-    torch.testing.assert_close(got[:, 98], torch.sin(coords[:, 0]))
-    torch.testing.assert_close(got[:, 97], torch.cos(coords[:, 0]))
-    torch.testing.assert_close(got[:, 96], torch.sin(coords[:, 1]))
-    torch.testing.assert_close(got[:, 95], torch.cos(coords[:, 1]))
-
-
-def test_get_target_coords_local_empty():
-    empty = torch.zeros((0, 2))
-    counts = torch.zeros(12 * 4**2, dtype=torch.int32)
-    dummy_rots = [torch.eye(3).unsqueeze(0).repeat(counts.shape[0], 1, 1) for _ in range(5)]
-    verts_local = torch.zeros((counts.shape[0], 5, 12))
-    nctrs = torch.zeros((8, counts.shape[0], 3))
-    geo, times = torch.zeros((0, 0)), torch.zeros((0, 5))
-
-    got = get_target_coords_local(1.0, 2, counts, empty, geo, times, dummy_rots, verts_local, nctrs)
-    old = _get_target_coords_local_original(
-        1.0, 2, counts, empty, geo, times, dummy_rots, verts_local, nctrs
+    torch.testing.assert_close(
+        undone.flatten(1).to(torch.float32), original[:, 8:], atol=1e-6, rtol=0
     )
-    assert got.numel() == 0
-    assert old.numel() == 0
 
 
-CASES = [
-    pytest.param(1, 0, 0, id="one_point"),
-    pytest.param(200, 0, 0, id="dense_no_geoinfos"),
-    pytest.param(200, 3, 1, id="dense_with_geoinfos"),
-    pytest.param(7, 2, 2, id="sparse"),
-]
-
-
-@pytest.mark.parametrize("n_points, n_geo, seed", CASES)
-def test_get_target_coords_local_matches_original(target_geometry, n_points, n_geo, seed):
-    hl = target_geometry["hl"]
-    coords, counts = _pack_coords_by_cell(_random_latlon(n_points, seed), hl)
-    geo, times = _geo_times(coords.shape[0], n_geo, seed + 10)
-
-    kwargs = dict(
-        stream_id=3.0,
-        hlc=hl,
-        masked_points_per_cell=counts,
-        coords=coords,
-        target_geoinfos=geo,
-        target_times=times,
-        verts_rots=target_geometry["verts_rots"],
-        verts_local=target_geometry["verts_local"],
-        nctrs=target_geometry["nctrs"],
-    )
-    old = _get_target_coords_local_original(**kwargs)
-    new = get_target_coords_local(**kwargs)
-    assert old.shape == new.shape
-    torch.testing.assert_close(new, old, atol=0.0, rtol=0.0, equal_nan=True)
+def test_no_points(target_coords):
+    features = target_coords.encode(_stream_info(), *_random_points(0))
+    assert features.numel() == 0

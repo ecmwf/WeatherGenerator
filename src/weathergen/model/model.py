@@ -947,10 +947,10 @@ class Model(torch.nn.Module):
         # remove register  and class tokens
         tokens = tokens[:, self.num_aux_tokens :]
 
-        # get 1-ring neighborhood for prediction
         # Derive the effective batch size from the token tensor so that the ensemble branch
         # can pass all N members stacked on dim 0 without a separate loop.
         batch_size = tokens.shape[0]
+        # get 1-ring neighborhood for prediction
         s = [batch_size, self.num_healpix_cells, self.cf.ae_local_num_queries, tokens.shape[-1]]
         # Add per-member batch offsets so that member i looks up its own rows in the
         # flattened (batch_size * H, Q, D) tensor.  Without the offset every member
@@ -1025,7 +1025,7 @@ class Model(torch.nn.Module):
                 if self.cf.decoder_type == "Linear":
                     pred = self.target_token_engines[stream_name](
                         tc_tokens,
-                        tokens.reshape(-1, s[-1]),  # collapse the batch and token dimensions
+                        tokens.reshape(-1, tokens.shape[-1]),
                         tcs_lens,
                     ).unsqueeze(0)  # add ensemble dim: shape is then [1, preds_per_coord, channels]
                 else:
