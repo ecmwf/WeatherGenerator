@@ -3,7 +3,7 @@
 # Make sure your python includes cpython (if you do not use uv's python)
 
 # install uv 
-# The project needs uv 0.13.15 or newer (required-version in pyproject.toml).
+# The project needs uv 0.14.0 or newer (required-version in pyproject.toml).
 # Suggested solution for HPC systems:
 %>curl -LsSf https://astral.sh/uv/install.sh | sh
 # If your uv is older, update it (Homebrew: brew upgrade uv):
