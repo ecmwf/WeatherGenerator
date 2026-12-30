@@ -26,6 +26,7 @@ from weathergen.model.attention import (
     MultiSelfAttentionHead,
     MultiSelfAttentionHeadLocal,
     MultiSelfAttentionHeadVarlen,
+    set_attention_backend,
 )
 from weathergen.model.layers import MLP
 from weathergen.model.model import Model, ModelParams
@@ -507,6 +508,7 @@ def get_model(cf: Config, training_mode: TrainingMode, dataset, overrides):
     targets_coords_size = dataset.get_targets_coords_size()
 
     cf_with_overrides = merge_configs(cf, overrides)
+    set_attention_backend(cf_with_overrides.get("attention_backend", "auto"))
     return Model(
         cf_with_overrides, sources_size, targets_num_channels, targets_coords_size
     ).create()

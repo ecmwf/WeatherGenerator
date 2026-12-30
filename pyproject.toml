@@ -91,6 +91,9 @@ cpu = [
 
 gpu = [
   "torch==2.15.0; sys_platform == 'linux'",
+  # FlashAttention-4: pure-Python wheel, kernels are compiled at run time (CuTe DSL).
+  # Forward on sm_80+, backward (training) only on sm_90+ (Hopper, Blackwell).
+  "flash-attn-4[cu13]==4.0.0b43; sys_platform == 'linux'",
 ]
 
 
@@ -179,6 +182,8 @@ link-mode = "symlink"
 # Bump it about every two months, to a date a week or two in the past, so that
 # broken releases have had time to be yanked.
 exclude-newer = "2026-11-16T00:00:00Z"
+# flash-attn-4 4.0.0b43 was released after the cutoff above.
+exclude-newer-package = { flash-attn-4 = "2026-12-10T00:00:00Z" }
 
 required-version = ">=0.13.15"
 
