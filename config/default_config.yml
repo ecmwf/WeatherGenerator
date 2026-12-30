@@ -86,6 +86,9 @@ with_flash_attention: True
 compile_model: False
 # compiles decoder blocks, about 1.2-1.3x faster AE training, no change to model or checkpoints
 compile_decoder: False
+# use cuDNN attention instead of flash_attn for faster training in encoder global, aggregation
+# and forecast engine, same checkpoints. Only without dropout, else flash_attn is used
+attention_cudnn: False
 with_fsdp: True
 attention_dtype: bf16
 mixed_precision_dtype: bf16
