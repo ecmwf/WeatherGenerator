@@ -104,11 +104,14 @@ def compute_scores_by_init_hour(
         )
         if not per_fstep:
             continue
-        scores = xr.concat(
-            [c for _, c, _ in per_fstep], dim="forecast_step", coords="different", compat="equals"
-        )
-        if "init_hour" not in scores.dims:  # a single init hour: get_score does not group
-            scores = scores.expand_dims(init_hour=[int(hours[fsteps[0]].values[0])])
+        # a step with a single sample: get_score does not group
+        per_fstep = [
+            c
+            if "init_hour" in c.dims
+            else c.expand_dims(init_hour=[int(np.atleast_1d(hours[fs].values)[0])])
+            for fs, c, _ in per_fstep
+        ]
+        scores = xr.concat(per_fstep, dim="forecast_step", coords="different", compat="equals")
         # same dim order as MetricResult.score, with init_hour in place of sample; only the
         # dimension coordinates (a lead_time coordinate of the data is not JSON-serialisable)
         scores = scores.transpose("init_hour", "forecast_step", ...).reset_coords(drop=True)

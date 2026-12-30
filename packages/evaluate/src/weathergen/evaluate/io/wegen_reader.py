@@ -445,6 +445,7 @@ class WeatherGenZarrReader(WeatherGenReader):
         self._cached_is_gridded: dict[str, bool] = {}
         self._cached_substep_times: dict[str, set[str]] = {}
         self._cached_init_times: dict[int, np.datetime64] = {}
+        self._cached_start_times: dict[tuple[str, str], NDArray] = {}
         self._cached_lead_times: dict[str, tuple[list, np.timedelta64]] = {}
         self._rank_sample_map: dict[Path, tuple[list[int], int]] = {}
         self._cached_coords_meta: dict[tuple[Path, str], tuple] = {}
@@ -877,7 +878,7 @@ class WeatherGenZarrReader(WeatherGenReader):
         interval = group.attrs.get("source_interval")
         if not interval:
             raise ValueError(
-                f"{group.path} has no source_interval, which the evaluation frequency needs."
+                f"{group.path} has no source_interval, which a selection by UTC hour needs."
             )
         return np.datetime64(interval["start"], "ns"), np.datetime64(interval["end"], "ns")
 
@@ -941,7 +942,8 @@ class WeatherGenZarrReader(WeatherGenReader):
         ``get_data`` splits a step of a gridded stream into its sub-steps (one per valid
         time) and labels sub-step ``i`` of step ``fs`` as ``(fs - 1) * n_sub + i + 1``
         (``io_orchestration._store_substep``); a stream without sub-steps keeps its steps.
-        With *mode*, only the labels at the ``frequency.forecast_step`` of that config block.
+        With *mode*, only the labels valid at the UTC hours of the ``forecast_step`` of that
+        config block for at least one of its samples.
         """
         n_sub = (
             len(self.get_forecast_substep_valid_times(stream))
@@ -949,16 +951,45 @@ class WeatherGenZarrReader(WeatherGenReader):
             else 1
         )
         n_sub = max(1, n_sub)
-        frequency = self.get_frequency(stream, mode, "forecast_step") if mode else None
-        if frequency is None:
-            return [(f - 1) * n_sub + i + 1 for f in fsteps for i in range(n_sub)]
-        leads, step = self._get_lead_times(stream)
+        labels = [(f - 1) * n_sub + i + 1 for f in fsteps for i in range(n_sub)]
+        hours = self.get_utc_hours(stream, mode, "forecast_step") if mode else None
+        if hours is None:
+            return labels
+        if (stream, mode) not in self._cached_start_times:
+            # the samples of the config; a window without steps, which are selected with these
+            block = self._get_channels_fsteps_samples(stream, mode, {"forecast_step": []})
+            samples = self.get_samples()
+            if block.samples is not None:
+                samples = samples & set(block.samples)
+            init_times = np.array(list(self.get_init_times(stream, sorted(samples)).values()))
+            self._cached_start_times[stream, mode] = np.unique(init_times)
+        starts = self._cached_start_times[stream, mode]
         return [
-            (f - 1) * n_sub + i + 1
-            for f in fsteps
-            for i in range(n_sub)
-            if (leads[i] + (f - 1) * step) % frequency == 0
+            label
+            for label in labels
+            if self.at_utc_hours(starts + self._lead_time(stream, label), hours).any()
         ]
+
+    def _lead_time(self, stream: str, label: int) -> np.timedelta64:
+        """The lead time of a forecast-step label (``substep_labels``)."""
+        leads, step = self._get_lead_times(stream)
+        return leads[(label - 1) % len(leads)] + (label - 1) // len(leads) * step
+
+    def select_valid_hours(self, data: ReaderOutput, stream: str, mode: str) -> ReaderOutput:
+        """*data* with, at each forecast step, only the samples valid at the UTC hours of the
+        ``forecast_step`` of the config's *mode* block; a step may be left without samples."""
+        hours = self.get_utc_hours(stream, mode, "forecast_step")
+        if hours is None:
+            return data
+        selected = ReaderOutput({}, {})
+        for label, da in data.target.items():
+            init_times = self.get_init_times(stream, np.unique(da.sample.values).tolist())
+            lead_time = self._lead_time(stream, label)
+            samples = [s for s, t in init_times.items() if self.at_utc_hours(t + lead_time, hours)]
+            step = data.subset(samples, [label])
+            selected.target.update(step.target)
+            selected.prediction.update(step.prediction)
+        return selected
 
     def get_ensemble(self, stream: str | None = None) -> list[str]:
         """Get the list of ensemble member names for a given stream.

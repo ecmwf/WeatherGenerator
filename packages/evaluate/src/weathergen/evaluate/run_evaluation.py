@@ -340,16 +340,18 @@ def _process_stream(
             if (
                 load_samples != available_data.samples
                 or load_fsteps != score_fsteps
-                or reader.get_frequency(stream, "evaluation", "forecast_step")
+                or reader.get_utc_hours(stream, "evaluation", "forecast_step")
             ):
                 scoring_data = output_data.subset(
                     available_data.samples,
                     reader.substep_labels(stream, score_fsteps, "evaluation"),
                 )
+                scoring_data = reader.select_valid_hours(scoring_data, stream, "evaluation")
             if plot_fsteps:
                 plotting_data = output_data.subset(
                     plotting.samples, reader.substep_labels(stream, plot_fsteps, "plotting")
                 )
+                plotting_data = reader.select_valid_hours(plotting_data, stream, "plotting")
 
     # the colour ranges of the plotting samples of this chunk, per plotting forecast step:
     # the chunked run merges them over the chunks (_run_stream_in_chunks)
@@ -674,12 +676,22 @@ def _run_stream_in_chunks(
             reader, stream, task["regions"], task["metrics"], plot_score_options, True
         )
         if metrics_to_compute:
+            if reader.get_utc_hours(stream, "evaluation", "forecast_step") and (
+                plot_score_options.get("plot_score_maps", False)
+                or plot_score_options.get("plot_score_init_hour", False)
+                or any(m in ("psd", "qq_analysis", "rank_histogram") for m in task["metrics"])
+            ):
+                # the samples may differ between the forecast steps, and the merge of these
+                # over chunks of samples weighs all the steps of a chunk alike
+                sample_size_scoring = None
+            else:
+                sample_size_scoring = sample_size
             tasks = chunking.build_scoring_chunk_tasks(
                 task,
                 available.samples,
                 available.fsteps,
                 metrics_to_compute,
-                sample_size,
+                sample_size_scoring,
                 fstep_size,
             )
             collect = bool(stream_cfg.get("plotting"))

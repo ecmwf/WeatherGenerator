@@ -113,9 +113,9 @@ default_streams:
     evaluation:
       forecast_step: "all"
       sample: "all"
-      # frequency:             #optional, also under plotting: thin the selection above in time
-      #   forecast_step: 6h    #lead times 0, 6, 12, ... h (sub-steps included)
-      #   sample: 12h          #forecasts initialised at 00 and 12 UTC
+      # or by UTC hour, also under plotting (sub-steps included):
+      # forecast_step: ["00UTC", "12UTC"] #the output valid at 00 and 12 UTC
+      # sample: ["00UTC"]                 #the forecasts initialised at 00 UTC
       ensemble: "all" #supported: "all", "mean", [0,1,2]
     plotting:
       sample: [1, 3]

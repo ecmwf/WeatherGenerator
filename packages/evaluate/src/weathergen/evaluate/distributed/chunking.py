@@ -212,4 +212,5 @@ def chunk_colour_ranges(
     data = reader.get_data(
         stream, fsteps=fsteps, samples=samples, channels=channels, ensemble=ensemble
     )
+    data = reader.select_valid_hours(data, stream, "plotting")
     return data_colour_ranges(data.target, data.prediction, channels)
