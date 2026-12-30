@@ -90,6 +90,9 @@ with_fsdp: True
 attention_dtype: bf16
 mixed_precision_dtype: bf16
 mlp_norm_eps: 1e-5
+# pad swiglu MLP hidden width to a multiple of 64 for faster training, same checkpoints,
+# results equal up to bf16 rounding
+mlp_pad_hidden: False
 norm_eps: 1e-4
 
 latent_noise_kl_weight: 0.0 # 1e-5
