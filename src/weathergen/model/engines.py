@@ -7,7 +7,6 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 import dataclasses
-import math
 
 import torch
 import torch.nn as nn
@@ -784,6 +783,16 @@ class ForecastingEngine(ForecastEngineBase):
                 if i in self.cf.get("fe_layer_norm_after_blocks", []):
                     self.fe_blocks.append(KwargLayerNorm(_inner_dim, elementwise_affine=False))
 
+        self.reset_parameters()
+
+        # For concatenate_hiddendim: project 2D -> D after the full forward pass
+        self.out_proj = (
+            torch.nn.Linear(_inner_dim, _diffusion_latent_dim, bias=False) if _concat_hd else None
+        )
+
+    def reset_parameters(self):
+        """All Linear layers of the blocks N(0, 0.001)."""
+
         def init_weights_final(m):
             if isinstance(m, torch.nn.Linear):
                 torch.nn.init.normal_(m.weight, mean=0, std=0.001)
@@ -792,11 +801,6 @@ class ForecastingEngine(ForecastEngineBase):
 
         for block in self.fe_blocks:
             block.apply(init_weights_final)
-
-        # For concatenate_hiddendim: project 2D -> D after the full forward pass
-        self.out_proj = (
-            torch.nn.Linear(_inner_dim, _diffusion_latent_dim, bias=False) if _concat_hd else None
-        )
 
     def forward(
         self,
@@ -1208,6 +1212,9 @@ class TargetPredictionEngine(nn.Module):
                     f"{self.cf.decoder_type} is not implemented for prediction heads"
                 )
 
+    def reset_parameters(self):
+        nn.init.zeros_(self.pos_embed)
+
     def forward(self, latent, output, latent_lens, output_lens, coordinates):
         latent = (
             self.dropout(self.latent_in_norm(latent + self.pos_embed))
@@ -1430,15 +1437,13 @@ class EfficientBilinear(torch.nn.Module):
         super().__init__()
         self.weight = nn.Parameter(torch.randn(out, in_dim_lhs, in_dim_rhs))
         self.bias = nn.Parameter(torch.zeros(out)) if bias else 0.0
-        self.total_in = in_dim_lhs * in_dim_rhs
 
     def forward(self, x_lhs, x_rhs):
         return torch.einsum("bi,oij,bj->bo", x_lhs, self.weight, x_rhs) + self.bias
 
     def reset_parameters(self):
-        if isinstance(self.weight, nn.Parameter):
-            bound = math.sqrt(2.0 / self.total_in)
-            nn.init.uniform_(self.weight, -bound, bound)
+        # N(0, 1) weight and zero bias, as constructed
+        nn.init.normal_(self.weight)
         if isinstance(self.bias, nn.Parameter):
             nn.init.zeros_(self.bias)
 

@@ -70,6 +70,9 @@ class SelfAttentionBlock(nn.Module):
             self.ln_mlp = nn.LayerNorm(norm_eps=kwargs["attention_kwargs"]["norm_eps"])
             self.mlp_block = lambda x, _, **kwargs: self.mlp(self.ln_mlp(x)) + x
 
+        self.reset_parameters()
+
+    def reset_parameters(self):
         self.initialise_weights()
         if self.with_adanorm:
             # Has to happen after the basic weight init to ensure it is zero!
@@ -168,6 +171,9 @@ class CrossAttentionBlock(nn.Module):
         else:
             self.mlp_block = lambda x, _, **kwargs: x
 
+        self.reset_parameters()
+
+    def reset_parameters(self):
         self.initialise_weights()
         if self.with_adanorm:
             # Has to happen after the basic weight init to ensure it is zero!
