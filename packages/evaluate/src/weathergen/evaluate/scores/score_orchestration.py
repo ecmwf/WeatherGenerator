@@ -108,8 +108,6 @@ def get_next_fstep_data(fstep, da_preds, da_tars, fsteps):
     if next_fstep is not None:
         preds_next = da_preds.get(next_fstep, None)
         tars_next = da_tars.get(next_fstep, None)
-        if not np.array_equal(da_preds[fstep].sample, preds_next.sample):
-            preds_next, tars_next = None, None  # other samples: selected by UTC hour
     else:
         preds_next = None
         tars_next = None

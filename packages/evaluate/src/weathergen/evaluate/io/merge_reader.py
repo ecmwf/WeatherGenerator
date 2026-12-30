@@ -332,9 +332,13 @@ class WeatherGenMergeReader(Reader):
         _logger.debug(f"Checking regular spacing for stream {stream}...")
         return all(reader.is_gridded_data(stream) for reader in self.readers)
 
-    def substep_labels(self, stream: str, fsteps: list[int]) -> list[int]:
+    def get_init_hours(self, stream: str) -> dict[int, int]:
+        """The initialisation hour of the samples, which the merged runs share."""
+        return self.readers[0].get_init_hours(stream)
+
+    def substep_labels(self, stream: str, fsteps: list[int], mode: str | None = None) -> list[int]:
         """The forecast-step labels of the merged data: those of the readers, which must agree."""
-        labels = [reader.substep_labels(stream, fsteps) for reader in self.readers]
+        labels = [reader.substep_labels(stream, fsteps, mode) for reader in self.readers]
         if any(lab != labels[0] for lab in labels):
             raise ValueError(
                 f"RUN {self.run_id} - {stream}: the merged runs {self.run_ids} do not split "

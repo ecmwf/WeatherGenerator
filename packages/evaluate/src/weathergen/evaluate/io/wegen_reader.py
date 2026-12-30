@@ -26,6 +26,7 @@ from weathergen.common.config import (
     get_path_results,
     load_merge_configs,
     load_run_config,
+    parse_timedelta,
 )
 from weathergen.common.io import zarrio_reader
 from weathergen.evaluate.io.data.dataarray_builders import EnsembleSelect
@@ -229,9 +230,7 @@ class WeatherGenReader(Reader):
                 else:
                     available_data = self.check_availability(stream, score, mode="evaluation")
                     # the scores are kept per sub-step label, the config asks for zarr steps
-                    labels = available_data.fsteps or []
-                    if "forecast_step" not in self.get_utc_hours(stream, "evaluation"):
-                        labels = self.substep_labels(stream, labels)
+                    labels = self.substep_labels(stream, available_data.fsteps or [], "evaluation")
                     in_file = set(int(f) for f in score.forecast_step.values)
                     if available_data.score_availability and set(labels) <= in_file:
                         score = score.sel(
@@ -445,6 +444,8 @@ class WeatherGenZarrReader(WeatherGenReader):
         self._cached_ensemble: dict[str, list[str]] = {}
         self._cached_is_gridded: dict[str, bool] = {}
         self._cached_substep_times: dict[str, set[str]] = {}
+        self._cached_lead_hours: dict[str, tuple[NDArray, float]] = {}
+        self._cached_init_hours: dict[int, int] = {}
         self._rank_sample_map: dict[Path, tuple[list[int], int]] = {}
         self._cached_coords_meta: dict[tuple[Path, str], tuple] = {}
 
@@ -869,12 +870,56 @@ class WeatherGenZarrReader(WeatherGenReader):
             self._cached_substep_times[stream] = set(str(lt) for lt in unique_lead)
         return self._cached_substep_times[stream]
 
-    def substep_labels(self, stream: str, fsteps: list[int]) -> list[int]:
+    def _read_init_hours(self, rank_file: Path, stream: str, samples: list[int]) -> list[int]:
+        """The UTC hour at the end of the source window of the local *samples* of a file."""
+        fstep = min(self.get_forecast_steps())
+        with zarrio_reader(rank_file) as zio:
+            groups = [zio.data_root[f"{s}/{stream}/{fstep}/prediction"] for s in samples]
+            return [int(g.attrs["source_interval"]["end"][11:13]) for g in groups]
+
+    def get_init_hours(self, stream: str) -> dict[int, int]:
+        """The UTC hour of the initialisation of every (global) sample, read once."""
+        if not self._cached_init_hours:
+            files = self._get_rank_sample_map()
+            with ThreadPoolExecutor(max_workers=self._num_io_workers) as pool:
+                calls = [
+                    pool.submit(self._read_init_hours, f, stream, local)
+                    for f, (local, _) in files.items()
+                ]
+            hours = [h for call in calls for h in call.result()]  # in the order of the samples
+            self._cached_init_hours = dict(enumerate(hours))
+        return self._cached_init_hours
+
+    def _get_lead_hours(self, stream: str) -> tuple[NDArray, float]:
+        """The lead times of the sub-steps of the first forecast step and the time between two
+        steps, in hours.  A step of observations counts from the start of its window."""
+        if stream not in self._cached_lead_hours:
+            steps = [int(f) for f in self._meta_zio.forecast_steps[:2]]
+            groups = [self._metadata_group(stream, 0, i) for i in range(2)]
+            start, init = (
+                np.datetime64(groups[0].attrs["source_interval"][k], "ns") for k in ("start", "end")
+            )
+            if self.is_gridded_data(stream):
+                times, next_times = (np.unique(np.asarray(g["times"])) for g in groups)
+                step = (next_times[0] - times[0]) / (steps[-1] - steps[0] or 1)
+            else:
+                stages = ("test_config", "validation_config", "training_config")
+                forecasts = [(self.inference_cfg.get(s) or {}).get("forecast") for s in stages]
+                step = parse_timedelta(
+                    next(f.time_step for f in forecasts if f and "time_step" in f)
+                )
+                times = np.array([start + steps[0] * step])
+            hour = np.timedelta64(1, "h")
+            self._cached_lead_hours[stream] = ((times - init) / hour, step / hour)
+        return self._cached_lead_hours[stream]
+
+    def substep_labels(self, stream: str, fsteps: list[int], mode: str | None = None) -> list[int]:
         """The forecast-step labels of the data of the zarr forecast steps *fsteps*.
 
         ``get_data`` splits a step of a gridded stream into its sub-steps (one per valid
         time) and labels sub-step ``i`` of step ``fs`` as ``(fs - 1) * n_sub + i + 1``
         (``io_orchestration._store_substep``); a stream without sub-steps keeps its steps.
+        With *mode*, only the labels at the lead times that this config block selects.
         """
         n_sub = (
             len(self.get_forecast_substep_valid_times(stream))
@@ -882,7 +927,13 @@ class WeatherGenZarrReader(WeatherGenReader):
             else 1
         )
         n_sub = max(1, n_sub)
-        return [(f - 1) * n_sub + i + 1 for f in fsteps for i in range(n_sub)]
+        labels = [(f - 1) * n_sub + i + 1 for f in fsteps for i in range(n_sub)]
+        if mode is None or self.at_hours(stream, mode, "forecast_step") is None:
+            return labels
+        first, step = self._get_lead_hours(stream)
+        leads = [h + (f - min(self.get_forecast_steps())) * step for f in fsteps for h in first]
+        selected = self.at_hours(stream, mode, "forecast_step", leads)
+        return [label for label, keep in zip(labels, selected, strict=True) if keep]
 
     def get_ensemble(self, stream: str | None = None) -> list[str]:
         """Get the list of ensemble member names for a given stream.

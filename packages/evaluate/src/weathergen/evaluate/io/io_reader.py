@@ -18,6 +18,7 @@ import omegaconf as oc
 
 # Third-party
 import xarray as xr
+from numpy.typing import NDArray
 
 from weathergen.evaluate.utils.derived_channels import is_derivable_channel
 
@@ -150,7 +151,6 @@ class Reader(ABC):
             "rank": self.eval_cfg.get("rank"),
             "agg_dims": self.eval_cfg.get("agg_dims"),
             "derived_channels": stream_cfg.get("derived_channels"),
-            "utc_hours": self.get_utc_hours(stream, "evaluation"),
         }
         # Defaults that should not trigger cache invalidation
         defaults = {"ensemble": "all", "rank": "all", "agg_dims": "ipoint"}
@@ -168,40 +168,6 @@ class Reader(ABC):
         settings["forecast_steps"] = sorted(int(f) for f in self.get_forecast_steps())
 
         return settings
-
-    def get_utc_hours(self, stream: str, mode: str) -> dict[str, list[int]]:
-        """The ``forecast_step`` / ``sample`` of the config's *mode* block given as UTC hours
-        (``["00UTC", "12UTC"]``); the ones given as indices are left out."""
-        hours = {}
-        for name in ("forecast_step", "sample"):
-            values = (self.get_stream(stream).get(mode) or {}).get(name)
-            if not oc.OmegaConf.is_list(values) or "UTC" not in str(values):
-                continue
-            if not all(re.fullmatch(r"([01]?\d|2[0-4])UTC", str(v)) for v in values):
-                raise ValueError(f"{stream}: {mode}.{name} mixes or misspells UTC hours: {values}")
-            hours[name] = sorted({int(v[:-3]) % 24 for v in values})
-        return hours
-
-    def select_utc_hours(self, data: ReaderOutput, stream: str, mode: str) -> ReaderOutput:
-        """*data* valid (``forecast_step``) and initialised (``sample``) at the UTC hours of the
-        config's *mode* block.  The rest is dropped for the scores and blanked for the plots,
-        which need the same samples at every step; steps with nothing left are dropped."""
-        hours = self.get_utc_hours(stream, mode)
-        if not hours:
-            return data
-        selected = ReaderOutput({}, {})
-        for fstep, target in data.target.items():
-            keep = xr.ones_like(target.valid_time, dtype=bool)
-            if "forecast_step" in hours:
-                keep = keep & target.valid_time.dt.hour.isin(hours["forecast_step"])
-            if "sample" in hours:
-                keep = keep & target.init_times.dt.hour.isin(hours["sample"])
-            if keep.any():
-                drop = mode == "evaluation"
-                selected.target[fstep] = target.where(keep, drop=drop)
-                selected.prediction[fstep] = data.prediction[fstep].where(keep, drop=drop)
-        _logger.info(f"{stream}: {mode} at UTC hours {hours}: steps {list(selected.target)}")
-        return selected
 
     def get_stream(self, stream: str):
         """
@@ -259,11 +225,29 @@ class Reader(ABC):
         """
         return True
 
-    def substep_labels(self, stream: str, fsteps: list[int]) -> list[int]:
+    def at_hours(self, stream: str, mode: str, name: str, hours=()) -> NDArray | None:
+        """Which of *hours* the config's *mode* block selects, None if it does not select by
+        time.  For ``forecast_step`` lead times: ``"12h"`` every 12 h, ``["12h", "36h"]`` these
+        two.  For ``sample`` initialisation hours: ``["00UTC", "12UTC"]``."""
+        value = (self.get_stream(stream).get(mode) or {}).get(name)
+        entries = [str(v) for v in (value if oc.OmegaConf.is_list(value) else [value])]
+        unit = "h" if name == "forecast_step" else "UTC"
+        if not any(v.endswith(unit) for v in entries):
+            return None
+        every = name == "forecast_step" and isinstance(value, str)
+        if not all(re.fullmatch(rf"\d+{unit}", v) for v in entries) or value == "0h":
+            raise ValueError(f"{stream}: {mode}.{name} is not a list of times in {unit}: {value}")
+        wanted = [int(v.removesuffix(unit)) for v in entries]
+        if every:
+            return np.asarray(hours) % wanted[0] == 0
+        return np.isin(hours, wanted if unit == "h" else [h % 24 for h in wanted])
+
+    def substep_labels(self, stream: str, fsteps: list[int], mode: str | None = None) -> list[int]:
         """The forecast-step labels of the data and scores of the forecast steps *fsteps*.
 
         A reader that splits a forecast step into sub-steps overrides this; here the data
-        keeps the forecast steps of the config.
+        keeps the forecast steps of the config.  With *mode*, only the labels at the lead
+        times that this config block selects, if it does (``at_hours``).
         """
         return [int(f) for f in fsteps]
 
@@ -417,8 +401,10 @@ class Reader(ABC):
                     requested[name] = requested[name] - missing
                     corrected = True
 
-            # Must be a subset of available_data (if provided)
-            if available_data is not None and not requested[name] <= available[name]:
+            # Must be a subset of available_data (if provided); load_scores checks the forecast
+            # steps, whose labels there are those of the sub-steps
+            in_file = name == "fstep" or requested[name] <= available[name]
+            if available_data is not None and not in_file:
                 missing = requested[name] - available[name]
                 _logger.info(
                     f"{name.capitalize()}(s) {missing} missing in previous "
@@ -508,10 +494,6 @@ class Reader(ABC):
 
         samples = stream_cfg[mode].get("sample", None)
         fsteps = stream_cfg[mode].get("forecast_step", None)
-        # UTC hours are selected on the loaded data (select_utc_hours)
-        hours = self.get_utc_hours(stream, mode)
-        samples = None if "sample" in hours else samples
-        fsteps = None if "forecast_step" in hours else fsteps
         if window is not None:
             samples = list(window["sample"]) if "sample" in window else samples
             fsteps = list(window["forecast_step"]) if "forecast_step" in window else fsteps
@@ -522,6 +504,23 @@ class Reader(ABC):
             ensemble = ["mean"]
         elif ensemble == "std":
             ensemble = ["std"]
+
+        # times become the forecast steps and samples at these times; a window has them already
+        by_lead = self.at_hours(stream, mode, "forecast_step") is not None
+        by_init = self.at_hours(stream, mode, "sample") is not None
+        if (by_lead or by_init) and self.eval_cfg.get("type") in ("csv", "json", "jsonmerge"):
+            _logger.warning(f"RUN {self.run_id} - {stream}: cannot select by time, using all.")
+            fsteps, samples = None if by_lead else fsteps, None if by_init else samples
+            by_lead = by_init = False
+        if by_lead and "forecast_step" not in (window or {}):
+            fsteps = sorted(int(f) for f in self.get_forecast_steps())
+            fsteps = [f for f in fsteps if self.substep_labels(stream, [f], mode)]
+        if by_init and "sample" not in (window or {}):
+            init_hours = self.get_init_hours(stream)
+            selected = self.at_hours(stream, mode, "sample", list(init_hours.values()))
+            samples = [s for s, keep in zip(init_hours, selected, strict=True) if keep]
+        if (by_lead and not fsteps) or (by_init and not samples):
+            raise ValueError(f"RUN {self.run_id} - {stream}: nothing at the times of {mode}.")
 
         fsteps = _parse_range_list(fsteps, "forecast_step")
         samples = _parse_range_list(samples, "sample")
