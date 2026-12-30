@@ -333,7 +333,20 @@ class WeatherGenMergeReader(Reader):
         return all(reader.is_gridded_data(stream) for reader in self.readers)
 
     def samples_at_hours(self, stream: str, value) -> list[int] | None:
-        """The samples starting at the UTC hours *value*, the same in all merged runs."""
+        """The samples starting at the given UTC hours, the same in all merged runs.
+
+        Parameters
+        ----------
+        stream : str
+            The stream name.
+        value : str | list[str]
+            The ``sample`` entry of the config, e.g. ``["00UTC", "12UTC"]``.
+
+        Returns
+        -------
+        list[int] | None
+            The sample indices, None for all samples.
+        """
         return self.readers[0].samples_at_hours(stream, value)
 
     def substep_labels(self, stream: str, fsteps: list[int], mode: str | None = None) -> list[int]:

@@ -227,13 +227,25 @@ class Reader(ABC):
 
     @staticmethod
     def at_hours(value, unit: str, hours=()) -> NDArray | None:
-        """Tell which *hours* match *value*, a ``forecast_step`` or ``sample`` of the config.
+        """Tell which hours match a ``forecast_step`` or ``sample`` entry of the config.
 
-        - ``"12h"`` (unit "h"): lead times 0, 12, 24, ...
-        - ``["12h", "36h"]`` (unit "h"): lead times 12 and 36 only
-        - ``["00UTC", "12UTC"]`` (unit "UTC"): forecasts starting at 00 or 12 UTC
+        Parameters
+        ----------
+        value : str | int | list | None
+            The entry of the config:
 
-        Returns one bool per hour, or None if *value* holds no hours ("all", indices, "1-50").
+            - ``"12h"``: lead times 0, 12, 24, ...
+            - ``["12h", "36h"]``: lead times 12 and 36 only
+            - ``["00UTC", "12UTC"]``: forecasts starting at 00 or 12 UTC
+        unit : str
+            The unit the entry must have: "h" for forecast steps, "UTC" for samples.
+        hours : list[float]
+            The lead times or the UTC start hours to check.
+
+        Returns
+        -------
+        NDArray | None
+            One bool per hour, or None if *value* holds no hours ("all", indices, "1-50").
         """
         entries = [str(v) for v in (value if isinstance(value, list | oc.ListConfig) else [value])]
         if not any(v.endswith(("h", "UTC")) for v in entries):
@@ -246,7 +258,21 @@ class Reader(ABC):
         return np.isin(hours, [h % 24 for h in wanted] if unit == "UTC" else wanted)
 
     def samples_at_hours(self, stream: str, value) -> list[int] | None:
-        """The samples starting at the UTC hours *value*; None (all) without zarr files."""
+        """The samples starting at the given UTC hours.  Override in subclass: a reader without
+        the start times of its samples cannot select them and keeps all.
+
+        Parameters
+        ----------
+        stream : str
+            The stream name.
+        value : str | list[str]
+            The ``sample`` entry of the config, e.g. ``["00UTC", "12UTC"]``.
+
+        Returns
+        -------
+        list[int] | None
+            The sample indices, None for all samples.
+        """
         _logger.warning(f"RUN {self.run_id} - {stream}: cannot select {value}, using all samples.")
         return None
 
