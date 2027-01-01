@@ -24,10 +24,7 @@ from torch.utils.checkpoint import checkpoint
 from weathergen.common.config import Config
 from weathergen.datasets.batch import BatchSamples
 from weathergen.datasets.utils import healpix_verts_rots, r3tos2
-from weathergen.model.diffusion import (
-    DiffusionForecastEngine,
-    DiffusionRegisters,
-)
+from weathergen.model.diffusion import DiffusionForecastEngine
 from weathergen.model.encoder import EncoderModule
 from weathergen.model.engines import (
     BilinearDecoder,
@@ -42,7 +39,7 @@ from weathergen.model.engines import (
     TargetPredictionEngine,
     TargetPredictionEngineClassic,
 )
-from weathergen.model.layers import MLP, NamedLinear
+from weathergen.model.layers import MLP, NamedLinear, RegisterTokens
 from weathergen.model.model_output import ModelOutput
 from weathergen.model.norms import AdaLayerNorm
 from weathergen.model.utils import get_num_parameters
@@ -643,7 +640,7 @@ class Model(torch.nn.Module):
 
     def reset_parameters(self):
         def _reset_params(module):
-            if isinstance(module, AdaLayerNorm | nn.Linear | nn.LayerNorm | DiffusionRegisters):
+            if isinstance(module, AdaLayerNorm | nn.Linear | nn.LayerNorm | RegisterTokens):
                 module.reset_parameters()
             else:
                 pass
