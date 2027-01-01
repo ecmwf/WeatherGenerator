@@ -15,6 +15,7 @@ from typing import override
 import anemoi.datasets as anemoi_datasets
 import numpy as np
 from anemoi.datasets.usage.dataset import Dataset
+from anemoi.utils.dates import frequency_to_timedelta
 from earthkit.data.utils.dates import to_datetime
 from numpy.typing import NDArray
 from omegaconf import OmegaConf
@@ -75,12 +76,9 @@ class DataReaderAnemoiRT(DataReaderTimestep):
             if is_root():
                 _logger.info("Ignoring filename and using _anemoi_config option.")
 
+        # set output frequency since there's no target file to determine it
         assert stream_info.get("frequency") is not None, "stream_info must contain 'frequency' key"
-        # self.frequency = np.timedelta64( timedelta_to_str(stream_info["frequency"]))
-        # TODO, TODO, TODO
-        self.frequency = np.timedelta64(
-            1, "h"
-        )  # np.timedelta64( timedelta_to_str(stream_info["frequency"]))
+        self.frequency = np.timedelta64(frequency_to_timedelta(stream_info["frequency"]))
 
         # open  dataset to peak that it is compatible with requested parameters
         ds: Dataset = anemoi_datasets.open_dataset(filename)
@@ -97,6 +95,7 @@ class DataReaderAnemoiRT(DataReaderTimestep):
         # caches lats and lons
         self.latitudes = _clip_lat(ds.latitudes)
         self.longitudes = _clip_lon(ds.longitudes)
+        self.latlon = np.column_stack((self.latitudes, self.longitudes))
 
         # channels and geoinfos are taken from stream_info
 
@@ -180,16 +179,8 @@ class DataReaderAnemoiRT(DataReaderTimestep):
                 num_data_fields=len(channels_idx), num_geo_fields=len(self.geoinfo_idx)
             )
 
-        # construct lat/lon coords
-        latlon = np.concatenate(
-            [
-                np.expand_dims(self.latitudes, 0),
-                np.expand_dims(self.longitudes, 0),
-            ],
-            axis=0,
-        ).transpose()
         # repeat latlon len(t_idxs) times
-        coords = np.vstack(list((latlon,) * len(t_idxs)))
+        coords = np.tile(self.latlon, (len(t_idxs), 1))
 
         # use time_window and frequency to compute required time information
         datetimes = []
