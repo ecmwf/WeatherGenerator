@@ -44,5 +44,9 @@ def get_extra_reader(stream_type: str) -> object | None:
             from weathergen.readers_extra.data_reader_radklim import DataReaderRadklim
 
             return DataReaderRadklim
+        case "latent":
+            from weathergen.readers_extra.data_reader_latent import DataReaderLatent
+
+            return DataReaderLatent
         case _:
             return None
